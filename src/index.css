@@ -1,0 +1,168 @@
+@import "tailwindcss";
+
+:root {
+  /* Premium Mocha Brown, Champagne Gold & Burnt Amber Palette */
+  --mocha-brown: #5B4632;
+  --mocha-brown-dark: #3F3021;
+  --mocha-brown-light: #725941;
+  --mocha-brown-deep: #2A1F15;
+
+  --champagne-gold: #F4D9A0;
+  --champagne-gold-light: #FBF0D8;
+  --champagne-gold-warm: #E6C580;
+  --champagne-gold-pale: #FDF9EE;
+
+  --burnt-amber: #C8792C;
+  --burnt-amber-hover: #B46A21;
+  --burnt-amber-dark: #9A5615;
+  --burnt-amber-light: #E09247;
+  --burnt-amber-glow: rgba(200, 121, 44, 0.25);
+
+  --cream-bg: #FAF7F2;
+  --cream-card: #FFFFFF;
+}
+
+@theme {
+  --color-mocha-50: #F9F6F2;
+  --color-mocha-100: #EFE8DF;
+  --color-mocha-200: #DFCFC0;
+  --color-mocha-300: #C7B09C;
+  --color-mocha-400: #9C7E63;
+  --color-mocha-500: #7A5F45;
+  --color-mocha-600: #5B4632;
+  --color-mocha-700: #4B3929;
+  --color-mocha-800: #3D2D1F;
+  --color-mocha-900: #2E2116;
+  --color-mocha-950: #1B130D;
+
+  --color-gold-50: #FDFBF4;
+  --color-gold-100: #FBF4E2;
+  --color-gold-200: #F7E5BD;
+  --color-gold-300: #F4D9A0;
+  --color-gold-400: #ECC775;
+  --color-gold-500: #DEB34A;
+  --color-gold-600: #C59830;
+  --color-gold-700: #9E7722;
+  --color-gold-800: #785A1C;
+  --color-gold-900: #543E15;
+
+  --color-burnt-50: #FCF6EF;
+  --color-burnt-100: #F8E9DA;
+  --color-burnt-200: #F1D1B2;
+  --color-burnt-300: #E7B385;
+  --color-burnt-400: #D89253;
+  --color-burnt-500: #C8792C;
+  --color-burnt-600: #B26521;
+  --color-burnt-700: #914E19;
+  --color-burnt-800: #743E17;
+  --color-burnt-900: #593014;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    scroll-snap-type: y proximity;
+    scroll-padding-top: 5.25rem;
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: #FAF7F2;
+    color: #3D2D1F;
+  }
+  
+  h1, h2, h3, .font-serif-heading {
+    font-family: 'Playfair Display', Georgia, serif;
+  }
+}
+
+/* Hide scrollbars cleanly while keeping smooth touch scrolling */
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* Tabular numbers for price and metrics */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Warm artisanal kitchen & countertop texture with Mocha & Champagne nuances */
+.bg-artisanal-kitchen {
+  background-color: #FAF7F2;
+  background-image:
+    radial-gradient(at 100% 0%, rgba(200, 121, 44, 0.05) 0px, transparent 55%),
+    radial-gradient(at 0% 100%, rgba(91, 70, 50, 0.06) 0px, transparent 55%),
+    radial-gradient(rgba(91, 70, 50, 0.12) 0.85px, transparent 0.85px),
+    linear-gradient(to bottom, #FAF7F2 0%, #F5EFE6 100%);
+  background-size: 100% 100%, 100% 100%, 22px 22px, 100% 100%;
+  background-attachment: fixed;
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-slide-up {
+  animation: slideUp 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes trackOrderPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(244, 217, 160, 0.38);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(244, 217, 160, 0);
+  }
+}
+
+.animate-track-pulse {
+  animation: trackOrderPulse 2.4s ease-in-out infinite;
+}
+
+@keyframes locationModalIn {
+  from {
+    opacity: 0;
+    transform: scale(0.94) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-location-modal-in {
+  animation: locationModalIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes androidSheetUp {
+  from {
+    opacity: 0;
+    transform: translateY(36px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-android-sheet-up {
+  animation: androidSheetUp 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-location-modal-in,
+  .animate-android-sheet-up {
+    animation: none;
+  }
+}

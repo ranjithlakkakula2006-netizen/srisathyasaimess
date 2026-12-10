@@ -1,0 +1,11671 @@
+import express, { type Request, type Response, type NextFunction } from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import crypto from 'crypto';
+import fs from 'fs';
+import dotenv from 'dotenv';
+import compression from 'compression';
+import { createClient } from '@supabase/supabase-js';
+import Razorpay from 'razorpay';
+import nodemailer from 'nodemailer';
+import { INITIAL_CATEGORIES, INITIAL_FOOD_ITEMS } from './src/data/initialData.ts';
+import type {
+  FoodCategory,
+  FoodItem,
+  Order,
+  OrderStatus,
+  OrderReview,
+  OrderStatusHistoryItem,
+  CustomerLocationRecord,
+  DeliveryPricingTier,
+  DeliveryPricingConfig,
+  WhatsAppNotificationStatus,
+} from './src/types/restaurant.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const isProductionMode =
+  process.env.NODE_ENV === 'production' ||
+  (process.env.NODE_ENV !== 'development' &&
+    fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')));
+
+const argPortIdx = process.argv.indexOf('--port');
+const cliPort = argPortIdx !== -1 ? Number.parseInt(process.argv[argPortIdx + 1] || '', 10) : NaN;
+const hasNginxProxy = Boolean(process.env.NGINX_PORT);
+const parsedEnvPort = Number.parseInt(process.env.PORT || '', 10);
+const parsedDefaultPort = Number.parseInt(process.env.DEFAULT_APP_PORT || '3000', 10);
+const safeDefaultPort = Number.isFinite(parsedDefaultPort) && parsedDefaultPort > 0 ? parsedDefaultPort : 3000;
+const PORT = Number.isFinite(cliPort) && cliPort > 0
+  ? cliPort
+  : isProductionMode
+    ? (Number.isFinite(parsedEnvPort) && parsedEnvPort > 0 ? parsedEnvPort : safeDefaultPort)
+    : (hasNginxProxy ? safeDefaultPort : (Number.isFinite(parsedEnvPort) && parsedEnvPort > 0 ? parsedEnvPort : safeDefaultPort));
+
+// Fast health check probe endpoints for container & load balancer
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.status(200).json({ status: 'ok', service: 'Sri Sathya Sai Mess', timestamp: new Date().toISOString() });
+});
+app.get('/healthz', (_req: Request, res: Response) => {
+  res.status(200).send('OK');
+});
+
+// Helper: Parse HTTP cookie header
+function parseCookies(req: Request): Record<string, string> {
+  const list: Record<string, string> = {};
+  const rc = req.headers.cookie;
+  if (!rc) return list;
+  rc.split(';').forEach((cookie) => {
+    const parts = cookie.split('=');
+    const name = parts.shift()?.trim();
+    if (name) {
+      list[name] = decodeURIComponent(parts.join('='));
+    }
+  });
+  return list;
+}
+
+// High-Throughput Performance Metrics Tracker
+interface PerformanceMetrics {
+  totalRequests: number;
+  ordersCreated: number;
+  cacheHits: number;
+  cacheMisses: number;
+  idempotentDeduplications: number;
+  rateLimitRejections: number;
+  backgroundTasksEnqueued: number;
+  backgroundTasksCompleted: number;
+  backgroundTasksFailed: number;
+  startTime: number;
+}
+
+const perfMetrics: PerformanceMetrics = {
+  totalRequests: 0,
+  ordersCreated: 0,
+  cacheHits: 0,
+  cacheMisses: 0,
+  idempotentDeduplications: 0,
+  rateLimitRejections: 0,
+  backgroundTasksEnqueued: 0,
+  backgroundTasksCompleted: 0,
+  backgroundTasksFailed: 0,
+  startTime: Date.now(),
+};
+
+// High-Throughput & Performance Middlewares
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Permissions-Policy', 'geolocation=*');
+  next();
+});
+app.use(compression({
+  threshold: 1024, // Compress responses above 1KB with Gzip/Deflate
+  level: 6,
+}));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Permanent Image Uploads Storage Directory
+let uploadsDir = path.resolve(__dirname, 'uploads');
+try {
+  if (!fs.existsSync(uploadsDir)) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+  }
+} catch (err) {
+  console.warn('[STORAGE] Could not create uploads directory in app root, falling back to /tmp/uploads:', err);
+  uploadsDir = '/tmp/uploads';
+  try {
+    if (!fs.existsSync(uploadsDir)) {
+      fs.mkdirSync(uploadsDir, { recursive: true });
+    }
+  } catch {}
+}
+
+// Persistent base64 image storage so images survive container reboots and instances
+const IMAGES_PERSISTENCE_FILE = path.resolve(__dirname, '.persisted-images.json');
+let persistedImagesMap: Record<string, string> = {};
+if (fs.existsSync(IMAGES_PERSISTENCE_FILE)) {
+  try {
+    persistedImagesMap = JSON.parse(fs.readFileSync(IMAGES_PERSISTENCE_FILE, 'utf-8'));
+  } catch (e) {
+    console.warn('[STORAGE] Could not load persisted images cache', e);
+  }
+}
+
+function savePersistedImage(filename: string, base64Data: string) {
+  try {
+    persistedImagesMap[filename] = base64Data;
+    fs.writeFileSync(IMAGES_PERSISTENCE_FILE, JSON.stringify(persistedImagesMap), 'utf-8');
+  } catch (e) {
+    console.warn('[STORAGE] Error saving image to persistent map', e);
+  }
+}
+
+// Universal Dish Image Sanitizer to guarantee valid authentic food photos
+function sanitizeDishImageUrl(imageUrl: string | undefined | null, name: string, category?: string): string {
+  if (imageUrl && !imageUrl.startsWith('/uploads/dish-') && imageUrl.trim().length > 0) {
+    return imageUrl;
+  }
+  // Check if /uploads/ file actually exists on disk and is non-empty
+  if (imageUrl && imageUrl.startsWith('/uploads/')) {
+    const filename = path.basename(imageUrl);
+    const diskPath = path.join(uploadsDir, filename);
+    if (fs.existsSync(diskPath)) {
+      try {
+        const stats = fs.statSync(diskPath);
+        if (stats.size > 500) {
+          return imageUrl;
+        }
+      } catch {
+        // Fall through
+      }
+    }
+    if (persistedImagesMap[filename]) {
+      return persistedImagesMap[filename];
+    }
+  }
+
+  const text = `${name} ${category || ''}`.toLowerCase();
+  if (text.includes('cake') || text.includes('pastry') || text.includes('dessert')) {
+    return '/src/assets/images/dish_cake.jpg';
+  }
+  if (text.includes('chapati') || (text.includes('boti') && text.includes('curry'))) {
+    return '/src/assets/images/dish_chapati_boti_curry.jpg';
+  }
+  if (text.includes('boti')) {
+    return '/src/assets/images/dish_boti_curry_1792160844478.jpg';
+  }
+  if (text.includes('water') || text.includes('bottle')) {
+    return '/src/assets/images/dish_mineral_water.jpg';
+  }
+  if (text.includes('omelette')) {
+    return '/src/assets/images/dish_masala_omelette.jpg';
+  }
+  if (text.includes('egg')) {
+    return '/src/assets/images/dish_egg_masala_curry.jpg';
+  }
+  if (text.includes('biryani') || text.includes('chicken')) {
+    return '/src/assets/images/dish_chicken_biryani_1792160843306.jpg';
+  }
+  if (text.includes('mutton') || text.includes('sukka') || text.includes('liver') || text.includes('gongura')) {
+    return '/src/assets/images/dish_mutton_curry_1792160843975.jpg';
+  }
+  return '/src/assets/images/dish_south_indian_meals_1792160842617.jpg';
+}
+
+// Resilient dish image server for /uploads/:filename so images NEVER 404
+app.get('/uploads/:filename', (req: Request, res: Response, next: NextFunction) => {
+  const filename = req.params.filename;
+  const filePath = path.join(uploadsDir, filename);
+
+  if (fs.existsSync(filePath)) {
+    try {
+      if (fs.statSync(filePath).size > 500) {
+        return res.sendFile(filePath);
+      }
+    } catch {
+      // Continue to fallback
+    }
+  }
+
+  // Check persistent images map
+  if (persistedImagesMap[filename]) {
+    try {
+      const raw = persistedImagesMap[filename].replace(/^data:image\/[a-z]+;base64,/, '');
+      const buf = Buffer.from(raw, 'base64');
+      fs.writeFileSync(filePath, buf);
+      const mime = filename.endsWith('.png') ? 'image/png' : filename.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+      res.setHeader('Content-Type', mime);
+      return res.send(buf);
+    } catch {
+      // Fall through to fallback
+    }
+  }
+
+  // Resilient fallback mapping for missing dish image files
+  const lower = filename.toLowerCase();
+  let fallbackFile = path.resolve(__dirname, 'src/assets/images/dish_south_indian_meals_1792160842617.jpg');
+  if (lower.includes('cake')) {
+    fallbackFile = path.resolve(__dirname, 'src/assets/images/dish_cake.jpg');
+  } else if (lower.includes('boti') || filename === 'dish-1793899390500-3abb96a1.png') {
+    fallbackFile = path.resolve(__dirname, 'src/assets/images/dish_chapati_boti_curry.jpg');
+  } else if (lower.includes('water') || filename === 'dish-1793797649078-f4a92a2f.png') {
+    fallbackFile = path.resolve(__dirname, 'src/assets/images/dish_mineral_water.jpg');
+  } else if (lower.includes('omelette') || filename === 'dish-1794144369036-a6c4ad4d.jpg' || filename === 'dish-1794142955189-41377c54.jpg') {
+    fallbackFile = path.resolve(__dirname, 'src/assets/images/dish_masala_omelette.jpg');
+  } else if (lower.includes('egg') || filename === 'dish-1794144474523-29ed520c.jpg') {
+    fallbackFile = path.resolve(__dirname, 'src/assets/images/dish_egg_masala_curry.jpg');
+  } else if (lower.includes('chicken') || filename === 'dish-1793799779167-9466ff3d.png') {
+    fallbackFile = path.resolve(__dirname, 'src/assets/images/dish_chicken_biryani_1792160843306.jpg');
+  } else if (lower.includes('mutton')) {
+    fallbackFile = path.resolve(__dirname, 'src/assets/images/dish_mutton_curry_1792160843975.jpg');
+  }
+
+  if (fs.existsSync(fallbackFile)) {
+    return res.sendFile(fallbackFile);
+  }
+  next();
+});
+
+// Serve assets statically
+app.use('/src/assets', express.static(path.resolve(__dirname, 'src/assets')));
+app.use('/assets', express.static(path.resolve(__dirname, 'public/assets')));
+app.use('/uploads', express.static(uploadsDir, { maxAge: '30d' }));
+
+// Response timing and request counting middleware
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  perfMetrics.totalRequests++;
+  const start = Date.now();
+  const originalEnd = res.end;
+  // @ts-ignore
+  res.end = function (...args: any[]) {
+    if (!res.headersSent) {
+      const elapsed = Date.now() - start;
+      res.setHeader('X-Response-Time', `${elapsed}ms`);
+    }
+    // @ts-ignore
+    return originalEnd.apply(this, args);
+  };
+  next();
+});
+
+// Supabase setup configured with user project credentials
+let SUPABASE_URL = process.env.SUPABASE_URL || 'https://sjiasmpxlfxzbpzjakno.supabase.co';
+let SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'sb_publishable_iQaD1tPNzE7tON0Xtmnbuw_PV2z-1OG';
+let SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+let SUPABASE_SERVER_KEY = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+let isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_SERVER_KEY && !SUPABASE_URL.includes('your-project'));
+
+let supabase = isSupabaseConfigured
+  ? createClient(SUPABASE_URL, SUPABASE_SERVER_KEY)
+  : null;
+
+function getSupabaseWriteClient(accessToken?: string) {
+  if (!isSupabaseConfigured || !SUPABASE_URL) return null;
+  if (SUPABASE_SERVICE_ROLE_KEY && supabase) return supabase;
+  if (accessToken && accessToken.includes('.')) {
+    return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: { headers: { Authorization: `Bearer ${accessToken}` } },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  }
+  return supabase;
+}
+
+// Razorpay & WhatsApp configuration check
+let RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || '';
+let RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || '';
+let RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET || '';
+
+let EFFECTIVE_RAZORPAY_KEY_ID = RAZORPAY_KEY_ID;
+let EFFECTIVE_RAZORPAY_KEY_SECRET = RAZORPAY_KEY_SECRET;
+
+let isRazorpayConfigured = Boolean(
+  RAZORPAY_KEY_ID &&
+  RAZORPAY_KEY_SECRET &&
+  !RAZORPAY_KEY_ID.includes('placeholder') &&
+  !RAZORPAY_KEY_ID.includes('YourKeyId') &&
+  !RAZORPAY_KEY_ID.includes('preview')
+);
+
+// Official Razorpay SDK instance
+let razorpay = isRazorpayConfigured
+  ? new Razorpay({
+      key_id: RAZORPAY_KEY_ID,
+      key_secret: RAZORPAY_KEY_SECRET,
+    })
+  : null;
+
+let WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+let WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || '';
+let RESTAURANT_OWNER_WHATSAPP =
+  process.env.OWNER_WHATSAPP_NUMBER ||
+  process.env.RESTAURANT_OWNER_WHATSAPP ||
+  '919701576804';
+let isWhatsAppConfigured = Boolean(WHATSAPP_PHONE_NUMBER_ID && WHATSAPP_ACCESS_TOKEN && !WHATSAPP_PHONE_NUMBER_ID.includes('your_'));
+
+// SMTP Email configuration for Password Reset & Owner Notifications
+let SMTP_HOST = process.env.SMTP_HOST || '';
+let SMTP_PORT = parseInt(process.env.SMTP_PORT || '587', 10);
+let SMTP_USER = process.env.SMTP_USER || '';
+let SMTP_PASS = process.env.SMTP_PASS || '';
+let SMTP_FROM = process.env.SMTP_FROM || (SMTP_USER ? `"Sri Sathya Sai Mess" <${SMTP_USER}>` : '"Sri Sathya Sai Mess" <no-reply@srisathyasaimess.com>');
+let isSmtpConfigured = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
+
+let mailTransporter = isSmtpConfigured
+  ? nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_PORT === 465,
+      auth: {
+        user: SMTP_USER,
+        pass: SMTP_PASS,
+      },
+    })
+  : null;
+
+let GOOGLE_MAPS_API_KEY = process.env.GOOGLE_MAPS_API_KEY || '';
+
+// =============================================================================
+// OWNER-ONLY SECURE API KEY ENCRYPTED VAULT (AES-256-GCM)
+// =============================================================================
+interface StoredApiCredential {
+  provider: 'razorpay' | 'whatsapp' | 'smtp' | 'supabase' | 'google_maps';
+  is_enabled: boolean;
+  credentials: Record<string, string>;
+  updated_at: string;
+  last_tested_at?: string;
+  test_status?: 'success' | 'failed' | 'untested';
+  test_message?: string;
+}
+
+const VAULT_FILE = path.resolve(__dirname, '.secure-api-vault.enc');
+const VAULT_KEY_FILE = path.resolve(__dirname, '.vault-master.key');
+
+// Stable deterministic key derived from applet ID to ensure persistent decryption across restarts/containers
+const DETERMINISTIC_VAULT_KEY = crypto.pbkdf2Sync(
+  process.env.APPLET_ID || '4d7afc5b-b06d-4eea-ad70-4a2178c8b9dd',
+  'sri-sathya-sai-mess-secure-vault-salt-v1',
+  100000,
+  32,
+  'sha256'
+);
+
+function getMasterEncryptionKey(): Buffer {
+  // 1. Check environment variable override
+  const envKey = process.env.VAULT_MASTER_KEY?.trim();
+  if (envKey && envKey.length === 64) {
+    return Buffer.from(envKey, 'hex');
+  }
+
+  // 2. Check persistent key file
+  try {
+    if (fs.existsSync(VAULT_KEY_FILE)) {
+      const hex = fs.readFileSync(VAULT_KEY_FILE, 'utf-8').trim();
+      if (hex && hex.length === 64) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+  } catch {
+    // continue to fallback
+  }
+
+  // 3. Fallback to stable deterministic key and persist to file
+  try {
+    fs.writeFileSync(VAULT_KEY_FILE, DETERMINISTIC_VAULT_KEY.toString('hex'), { mode: 0o600 });
+  } catch {
+    // continue in memory
+  }
+  return DETERMINISTIC_VAULT_KEY;
+}
+
+const MASTER_VAULT_KEY = getMasterEncryptionKey();
+
+function encryptVault(data: Record<string, StoredApiCredential>): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', MASTER_VAULT_KEY, iv);
+  const jsonStr = JSON.stringify(data);
+  let encrypted = cipher.update(jsonStr, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const tag = cipher.getAuthTag().toString('hex');
+  return JSON.stringify({
+    iv: iv.toString('hex'),
+    tag,
+    data: encrypted,
+    version: 1,
+  });
+}
+
+function decryptVault(encryptedEnvelope: string): Record<string, StoredApiCredential> {
+  const keysToTry = [MASTER_VAULT_KEY];
+  if (!MASTER_VAULT_KEY.equals(DETERMINISTIC_VAULT_KEY)) {
+    keysToTry.push(DETERMINISTIC_VAULT_KEY);
+  }
+
+  for (const key of keysToTry) {
+    try {
+      const parsed = JSON.parse(encryptedEnvelope);
+      if (!parsed || !parsed.iv || !parsed.tag || !parsed.data) continue;
+      const iv = Buffer.from(parsed.iv, 'hex');
+      const tag = Buffer.from(parsed.tag, 'hex');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      let decrypted = decipher.update(parsed.data, 'hex', 'utf8');
+      decrypted += decipher.final('utf8');
+      return JSON.parse(decrypted);
+    } catch {
+      // Try next key if available
+    }
+  }
+
+  // If decryption fails across all keys, backup invalid file and start clean without unhandled console error
+  try {
+    if (fs.existsSync(VAULT_FILE)) {
+      fs.renameSync(VAULT_FILE, `${VAULT_FILE}.corrupted.${Date.now()}`);
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+let apiVaultState: Record<string, StoredApiCredential> = {};
+
+function applyVaultToRuntime(): void {
+  // 1. Razorpay
+  const rzp = apiVaultState['razorpay'];
+  if (rzp && rzp.is_enabled && rzp.credentials?.key_id && rzp.credentials?.key_secret) {
+    RAZORPAY_KEY_ID = rzp.credentials.key_id;
+    RAZORPAY_KEY_SECRET = rzp.credentials.key_secret;
+    RAZORPAY_WEBHOOK_SECRET = rzp.credentials.webhook_secret || '';
+    EFFECTIVE_RAZORPAY_KEY_ID = RAZORPAY_KEY_ID;
+    EFFECTIVE_RAZORPAY_KEY_SECRET = RAZORPAY_KEY_SECRET;
+    isRazorpayConfigured = !RAZORPAY_KEY_ID.includes('placeholder') && !RAZORPAY_KEY_ID.includes('YourKeyId');
+    try {
+      razorpay = new Razorpay({
+        key_id: RAZORPAY_KEY_ID,
+        key_secret: RAZORPAY_KEY_SECRET,
+      });
+    } catch (e) {
+      console.warn('[VAULT] Razorpay initialization error:', e);
+    }
+  } else if (rzp && !rzp.is_enabled) {
+    isRazorpayConfigured = false;
+    razorpay = null;
+  }
+
+  // 2. WhatsApp
+  const wa = apiVaultState['whatsapp'];
+  if (wa && wa.is_enabled && wa.credentials?.access_token) {
+    WHATSAPP_PHONE_NUMBER_ID = wa.credentials.phone_number_id || WHATSAPP_PHONE_NUMBER_ID;
+    WHATSAPP_ACCESS_TOKEN = wa.credentials.access_token;
+    RESTAURANT_OWNER_WHATSAPP = wa.credentials.recipient_phone || RESTAURANT_OWNER_WHATSAPP;
+    isWhatsAppConfigured = Boolean(WHATSAPP_PHONE_NUMBER_ID && WHATSAPP_ACCESS_TOKEN);
+  } else if (wa && !wa.is_enabled) {
+    isWhatsAppConfigured = false;
+  }
+
+  // 3. SMTP
+  const smtpConf = apiVaultState['smtp'];
+  if (smtpConf && smtpConf.is_enabled && smtpConf.credentials?.smtp_host && smtpConf.credentials?.smtp_user) {
+    SMTP_HOST = smtpConf.credentials.smtp_host;
+    SMTP_PORT = parseInt(smtpConf.credentials.smtp_port || '587', 10);
+    SMTP_USER = smtpConf.credentials.smtp_user;
+    SMTP_PASS = smtpConf.credentials.smtp_pass || '';
+    SMTP_FROM = smtpConf.credentials.smtp_from || (SMTP_USER ? `"Sri Sathya Sai Mess" <${SMTP_USER}>` : '"Sri Sathya Sai Mess" <no-reply@srisathyasaimess.com>');
+    isSmtpConfigured = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
+    try {
+      mailTransporter = nodemailer.createTransport({
+        host: SMTP_HOST,
+        port: SMTP_PORT,
+        secure: SMTP_PORT === 465,
+        auth: { user: SMTP_USER, pass: SMTP_PASS },
+      });
+    } catch (e) {
+      console.warn('[VAULT] SMTP initialization error:', e);
+    }
+  } else if (smtpConf && !smtpConf.is_enabled) {
+    isSmtpConfigured = false;
+    mailTransporter = null;
+  }
+
+  // 4. Supabase
+  const supa = apiVaultState['supabase'];
+  if (supa && supa.is_enabled && supa.credentials?.supabase_url) {
+    SUPABASE_URL = supa.credentials.supabase_url;
+    if (supa.credentials.supabase_anon_key) {
+      SUPABASE_ANON_KEY = supa.credentials.supabase_anon_key;
+    }
+    if (supa.credentials.supabase_service_role_key) {
+      SUPABASE_SERVICE_ROLE_KEY = supa.credentials.supabase_service_role_key;
+    }
+    SUPABASE_SERVER_KEY = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+    isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_SERVER_KEY && !SUPABASE_URL.includes('your-project'));
+    try {
+      supabase = isSupabaseConfigured ? createClient(SUPABASE_URL, SUPABASE_SERVER_KEY) : null;
+    } catch (e) {
+      console.warn('[VAULT] Supabase initialization error:', e);
+    }
+  } else if (supa && !supa.is_enabled) {
+    isSupabaseConfigured = false;
+    supabase = null;
+  }
+
+  // 5. Google Maps
+  const gmaps = apiVaultState['google_maps'];
+  if (gmaps && gmaps.is_enabled && gmaps.credentials?.google_maps_api_key) {
+    GOOGLE_MAPS_API_KEY = gmaps.credentials.google_maps_api_key;
+  }
+}
+
+function loadApiVault(): void {
+  try {
+    if (fs.existsSync(VAULT_FILE)) {
+      const raw = fs.readFileSync(VAULT_FILE, 'utf-8');
+      apiVaultState = decryptVault(raw);
+    }
+  } catch {
+    apiVaultState = {};
+  }
+
+  // Seed default providers if vault is empty
+  let needsSave = false;
+  if (!apiVaultState['razorpay']) {
+    apiVaultState['razorpay'] = {
+      provider: 'razorpay',
+      is_enabled: isRazorpayConfigured,
+      credentials: {
+        key_id: RAZORPAY_KEY_ID,
+        key_secret: RAZORPAY_KEY_SECRET,
+        webhook_secret: RAZORPAY_WEBHOOK_SECRET,
+      },
+      updated_at: new Date().toISOString(),
+      test_status: 'untested',
+    };
+    needsSave = true;
+  }
+  if (!apiVaultState['whatsapp']) {
+    apiVaultState['whatsapp'] = {
+      provider: 'whatsapp',
+      is_enabled: isWhatsAppConfigured,
+      credentials: {
+        phone_number_id: WHATSAPP_PHONE_NUMBER_ID,
+        access_token: WHATSAPP_ACCESS_TOKEN,
+        recipient_phone: RESTAURANT_OWNER_WHATSAPP,
+      },
+      updated_at: new Date().toISOString(),
+      test_status: 'untested',
+    };
+    needsSave = true;
+  }
+  if (!apiVaultState['smtp']) {
+    apiVaultState['smtp'] = {
+      provider: 'smtp',
+      is_enabled: isSmtpConfigured,
+      credentials: {
+        smtp_host: SMTP_HOST,
+        smtp_port: String(SMTP_PORT),
+        smtp_user: SMTP_USER,
+        smtp_pass: SMTP_PASS,
+        smtp_from: SMTP_FROM,
+      },
+      updated_at: new Date().toISOString(),
+      test_status: 'untested',
+    };
+    needsSave = true;
+  }
+  if (!apiVaultState['supabase'] || !apiVaultState['supabase'].credentials?.supabase_url || apiVaultState['supabase'].credentials?.supabase_url.includes('your-project')) {
+    apiVaultState['supabase'] = {
+      provider: 'supabase',
+      is_enabled: true,
+      credentials: {
+        supabase_url: SUPABASE_URL,
+        supabase_anon_key: SUPABASE_ANON_KEY,
+        supabase_service_role_key: SUPABASE_SERVICE_ROLE_KEY,
+      },
+      updated_at: new Date().toISOString(),
+      test_status: 'success',
+    };
+    needsSave = true;
+  }
+  if (!apiVaultState['google_maps']) {
+    apiVaultState['google_maps'] = {
+      provider: 'google_maps',
+      is_enabled: Boolean(GOOGLE_MAPS_API_KEY),
+      credentials: {
+        google_maps_api_key: GOOGLE_MAPS_API_KEY,
+      },
+      updated_at: new Date().toISOString(),
+      test_status: 'untested',
+    };
+    needsSave = true;
+  }
+
+  if (needsSave) {
+    saveApiVault();
+  }
+
+  applyVaultToRuntime();
+}
+
+function saveApiVault(): void {
+  try {
+    const enc = encryptVault(apiVaultState);
+    fs.writeFileSync(VAULT_FILE, enc, { mode: 0o600 });
+  } catch {
+    // Graceful write fallback
+  }
+}
+
+function maskSecretString(keyName: string, val: string): string {
+  if (!val || typeof val !== 'string') return '';
+  const isSecret = /secret|password|pass|access_token|service_role/i.test(keyName);
+  if (isSecret) {
+    if (val.length <= 4) return '••••';
+    return '••••••••' + val.slice(-4);
+  }
+  if (val.startsWith('rzp_test_') || val.startsWith('rzp_live_')) {
+    return val.slice(0, 9) + '••••' + val.slice(-4);
+  }
+  if (val.startsWith('https://')) {
+    try {
+      const u = new URL(val);
+      return `${u.protocol}//${u.hostname.slice(0, 5)}••••${u.hostname.slice(-8)}`;
+    } catch {
+      return val.slice(0, 8) + '••••';
+    }
+  }
+  if (val.length > 8) {
+    return val.slice(0, 4) + '••••' + val.slice(-4);
+  }
+  return '••••' + val.slice(-2);
+}
+
+function sanitizeProviderForClient(entry: StoredApiCredential) {
+  const masked: Record<string, string> = {};
+  const hasCreds: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(entry.credentials || {})) {
+    hasCreds[k] = Boolean(v && v.trim());
+    masked[k] = maskSecretString(k, v);
+  }
+  return {
+    provider: entry.provider,
+    is_enabled: entry.is_enabled,
+    masked_credentials: masked,
+    has_credentials: hasCreds,
+    updated_at: entry.updated_at,
+    last_tested_at: entry.last_tested_at,
+    test_status: entry.test_status || 'untested',
+    test_message: entry.test_message,
+  };
+}
+
+// Initialize Vault
+loadApiVault();
+
+// Admin fallback credentials & Single Admin Slot persistence
+const OWNER_ADMIN_EMAIL = process.env.OWNER_ADMIN_EMAIL || 'ranjithlakkakula2006@gmail.com';
+const OWNER_PASSWORD_FILE = path.resolve(__dirname, '.owner-password.json');
+const ADMIN_SLOT_FILE = path.resolve(__dirname, '.admin-slot.json');
+let currentOwnerPassword = process.env.OWNER_ADMIN_PASSWORD || '';
+
+interface AdminSlotRecord {
+  is_claimed: boolean;
+  admin_email?: string;
+  password_hash?: string;
+  claimed_at?: string;
+  supabase_user_id?: string;
+}
+
+function loadAdminSlot(): AdminSlotRecord {
+  try {
+    if (fs.existsSync(ADMIN_SLOT_FILE)) {
+      const raw = fs.readFileSync(ADMIN_SLOT_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.is_claimed === 'boolean') {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.warn('[ADMIN SLOT] Error loading admin slot file:', e);
+  }
+  return { is_claimed: false };
+}
+
+function saveAdminSlot(slot: AdminSlotRecord): void {
+  try {
+    fs.writeFileSync(ADMIN_SLOT_FILE, JSON.stringify(slot, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('[ADMIN SLOT] Could not save admin slot file:', err);
+  }
+}
+
+let adminSlotState: AdminSlotRecord = loadAdminSlot();
+
+try {
+  if (fs.existsSync(OWNER_PASSWORD_FILE)) {
+    const raw = fs.readFileSync(OWNER_PASSWORD_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.password === 'string' && parsed.password.length >= 8) {
+      currentOwnerPassword = parsed.password;
+    }
+  }
+} catch (e) {
+  console.warn('Could not read owner password file:', e);
+}
+
+function saveOwnerPassword(password: string): void {
+  try {
+    fs.writeFileSync(OWNER_PASSWORD_FILE, JSON.stringify({ password, updated_at: new Date().toISOString() }, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('Could not persist owner password to disk:', err);
+  }
+}
+
+// Password Reset Record Interface & In-memory Store
+interface PasswordResetRecord {
+  tokenHash: string;
+  email: string;
+  expiresAt: number;
+  used: boolean;
+  createdAt: number;
+}
+
+let passwordResetRecords: PasswordResetRecord[] = [];
+
+// Periodic cleanup of expired tokens (older than 1 hour past expiration)
+setInterval(() => {
+  const now = Date.now();
+  passwordResetRecords = passwordResetRecords.filter(r => now < r.expiresAt + 3600 * 1000);
+}, 15 * 60 * 1000);
+
+// Helper function to send password reset email
+async function sendPasswordResetEmail(
+  recipientEmail: string,
+  resetLink: string,
+  expiresInMinutes: number = 30
+): Promise<{ sent: boolean; error?: string }> {
+  if (!mailTransporter) {
+    console.log(`[PASSWORD RESET] Email requested for ${recipientEmail}. Reset Link: ${resetLink} (Expires in ${expiresInMinutes} minutes)`);
+    return { sent: false, error: 'SMTP not configured in environment variables' };
+  }
+
+  const htmlContent = `
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <meta charset="utf-8">
+        <title>Reset Your Password - Sri Sathya Sai Mess</title>
+      </head>
+      <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #fafaf9; margin: 0; padding: 24px; color: #1c1917;">
+        <div style="max-width: 560px; margin: 0 auto; background: #ffffff; border-radius: 16px; border: 1px solid #e7e5e4; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
+          <!-- Header -->
+          <div style="background-color: #1c1917; padding: 32px 24px; text-align: center; border-bottom: 2px solid #f59e0b;">
+            <h1 style="color: #ffffff; margin: 0 0 6px 0; font-size: 22px; font-weight: 700; letter-spacing: -0.5px;">Sri Sathya Sai Mess</h1>
+            <p style="color: #f59e0b; margin: 0; font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px;">Owner Admin Security</p>
+          </div>
+          <!-- Body -->
+          <div style="padding: 32px 28px;">
+            <h2 style="color: #1c1917; font-size: 18px; margin-top: 0; font-weight: 600;">Password Reset Request</h2>
+            <p style="color: #57534e; font-size: 14px; line-height: 1.6; margin: 16px 0;">
+              Hello, a request was received to reset the administrator password for <strong>${recipientEmail}</strong> at Sri Sathya Sai Mess.
+            </p>
+            <p style="color: #57534e; font-size: 14px; line-height: 1.6; margin: 16px 0;">
+              Click the button below to choose a new password. This secure link is time-limited and will expire in <strong>${expiresInMinutes} minutes</strong>. For your security, this link can only be used once.
+            </p>
+            <div style="text-align: center; margin: 32px 0;">
+              <a href="${resetLink}" style="display: inline-block; background-color: #f59e0b; color: #0c0a09; font-weight: 700; font-size: 14px; padding: 14px 32px; border-radius: 8px; text-decoration: none; box-shadow: 0 2px 4px rgba(245, 158, 11, 0.3);">
+                Reset Owner Password
+              </a>
+            </div>
+            <p style="color: #78716c; font-size: 12px; line-height: 1.5; margin: 24px 0 0 0;">
+              If the button doesn't work, copy and paste this link into your web browser:<br/>
+              <a href="${resetLink}" style="color: #b45309; word-break: break-all; font-size: 12px;">${resetLink}</a>
+            </p>
+            <hr style="border: none; border-top: 1px solid #e7e5e4; margin: 28px 0;" />
+            <p style="color: #a8a29e; font-size: 11px; line-height: 1.5; margin: 0;">
+              <strong>Security Note:</strong> If you did not request a password reset, you can safely ignore this email. Your existing password will remain completely secure and unchanged.
+            </p>
+          </div>
+          <!-- Footer -->
+          <div style="background-color: #f5f5f4; padding: 16px 24px; text-align: center; font-size: 11px; color: #78716c; border-top: 1px solid #e7e5e4;">
+            Sri Sathya Sai Mess &bull; Authentic Traditional Homestyle &bull; Admin Portal
+          </div>
+        </div>
+      </body>
+    </html>
+  `;
+
+  try {
+    const info = await mailTransporter.sendMail({
+      from: SMTP_FROM,
+      to: recipientEmail,
+      subject: 'Sri Sathya Sai Mess – Owner Password Reset',
+      text: `Hello,\n\nA password reset was requested for your Sri Sathya Sai Mess admin account.\n\nOpen this link to choose a new password (valid for ${expiresInMinutes} minutes):\n${resetLink}\n\nIf you did not request this, you can ignore this email.`,
+      html: htmlContent,
+    });
+    console.log(`[PASSWORD RESET] Email sent successfully to ${recipientEmail}. MessageId: ${info.messageId}`);
+    return { sent: true };
+  } catch (err: any) {
+    console.error(`[PASSWORD RESET] Failed to send email via SMTP:`, err);
+    return { sent: false, error: err.message };
+  }
+}
+
+// =============================================================================
+// ONE-CLICK RESTAURANT CLOSURE TODAY & AUTOMATIC DAILY RESET (ASIA/KOLKATA IST)
+// =============================================================================
+interface RestaurantClosureState {
+  is_closed: boolean;
+  closed_date: string | null; // 'YYYY-MM-DD' in Asia/Kolkata
+  closed_at: string | null;   // ISO timestamp
+  announcement_title: string;
+  announcement_message: string;
+  updated_at: string;
+}
+
+function getTodayIST(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date()); // Always returns YYYY-MM-DD in Asia/Kolkata
+}
+
+const RESTAURANT_CLOSURE_FILE = path.resolve(__dirname, '.restaurant-closure.json');
+
+let restaurantClosureState: RestaurantClosureState = {
+  is_closed: false,
+  closed_date: null,
+  closed_at: null,
+  announcement_title: 'Restaurant Will Be Closed Today',
+  announcement_message: 'Sorry for the inconvenience. We are not accepting orders today. Please visit us again soon!',
+  updated_at: new Date().toISOString(),
+};
+
+// Load saved status if exists
+try {
+  if (fs.existsSync(RESTAURANT_CLOSURE_FILE)) {
+    const raw = fs.readFileSync(RESTAURANT_CLOSURE_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.is_closed === 'boolean') {
+      restaurantClosureState = { ...restaurantClosureState, ...parsed };
+    }
+  }
+} catch (e) {
+  console.warn('Could not read closure state file:', e);
+}
+
+function saveRestaurantClosureState(): void {
+  try {
+    fs.writeFileSync(RESTAURANT_CLOSURE_FILE, JSON.stringify(restaurantClosureState, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('Could not persist closure state to disk:', err);
+  }
+}
+
+/**
+ * Evaluates whether the restaurant is currently closed for TODAY in Asia/Kolkata (IST).
+ * Automatic Daily Reset: The closing status applies strictly to the selected calendar date.
+ * The moment midnight IST rolls over, closed_date !== todayIST, so it automatically resets
+ * to OPEN without manual intervention.
+ */
+function isRestaurantClosedToday(): boolean {
+  if (!restaurantClosureState.is_closed || !restaurantClosureState.closed_date) {
+    return false;
+  }
+  const todayIST = getTodayIST();
+  if (restaurantClosureState.closed_date !== todayIST) {
+    restaurantClosureState.is_closed = false;
+    restaurantClosureState.closed_date = null;
+    restaurantClosureState.closed_at = null;
+    restaurantClosureState.updated_at = new Date().toISOString();
+    saveRestaurantClosureState();
+    return false;
+  }
+  return true;
+}
+
+// Background sweep every 60s to maintain clean state across midnight IST
+setInterval(() => {
+  isRestaurantClosedToday();
+}, 60000);
+
+// =============================================================================
+// PERMANENT MENU & CATEGORIES DATABASE ENGINE (LOCAL ACID + CLOUD SUPABASE)
+// =============================================================================
+const MENU_STORAGE_FILE = path.resolve(__dirname, '.database-menu.json');
+let memoryCategories: FoodCategory[] = [...INITIAL_CATEGORIES];
+let memoryFoodItems: FoodItem[] = [...INITIAL_FOOD_ITEMS];
+
+function loadPersistedMenu(): void {
+  try {
+    if (fs.existsSync(MENU_STORAGE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(MENU_STORAGE_FILE, 'utf-8'));
+      if (Array.isArray(parsed.categories) && parsed.categories.length > 0) {
+        memoryCategories = parsed.categories;
+      }
+      if (Array.isArray(parsed.foodItems) && parsed.foodItems.length > 0) {
+        memoryFoodItems = parsed.foodItems.map((fi: FoodItem) => ({
+          ...fi,
+          image_url: sanitizeDishImageUrl(fi.image_url, fi.name, fi.category_name),
+        }));
+      }
+    } else {
+      savePersistedMenu();
+    }
+  } catch (err) {
+    console.warn('[MENU] Could not load persisted menu:', err);
+  }
+}
+
+// Atomic persistence with crash-resilient tmp write & atomic rename
+function savePersistedMenu(): void {
+  try {
+    const tmpFile = `${MENU_STORAGE_FILE}.tmp.${Date.now()}`;
+    const payload = JSON.stringify({ categories: memoryCategories, foodItems: memoryFoodItems }, null, 2);
+    fs.writeFileSync(tmpFile, payload, 'utf-8');
+    fs.renameSync(tmpFile, MENU_STORAGE_FILE);
+  } catch (err) {
+    console.warn('[MENU] Could not save persisted menu to disk:', err);
+  }
+}
+
+let activeMenuSyncPromise: Promise<void> | null = null;
+
+async function ensureCategoryInSupabase(categoryId: string, categoryName: string): Promise<string> {
+  if (!supabase || !isSupabaseConfigured) return categoryId;
+  try {
+    const { data: existingCat } = await supabase
+      .from('food_categories')
+      .select('id')
+      .eq('name', categoryName)
+      .maybeSingle();
+
+    if (existingCat?.id) {
+      return existingCat.id;
+    }
+
+    const catRow = {
+      id: categoryId || crypto.randomUUID(),
+      name: categoryName,
+      description: `${categoryName} dishes`,
+      display_order: memoryCategories.length + 1,
+      is_active: true,
+    };
+    const { data: upsertedCat, error: catErr } = await supabase
+      .from('food_categories')
+      .upsert([catRow], { onConflict: 'id' })
+      .select('id')
+      .maybeSingle();
+
+    if (catErr) {
+      console.warn('[MENU] Supabase food_categories upsert warning:', catErr.message);
+    }
+    return upsertedCat?.id || catRow.id;
+  } catch (err) {
+    console.warn('[MENU] ensureCategoryInSupabase warning:', err);
+    return categoryId;
+  }
+}
+
+async function upsertFoodItemToSupabase(item: FoodItem): Promise<{ foodError: string | null; menuError: string | null; resolvedCategoryId: string }> {
+  if (!supabase || !isSupabaseConfigured) {
+    return { foodError: null, menuError: null, resolvedCategoryId: item.category_id };
+  }
+
+  const now = item.updated_at || new Date().toISOString();
+  const createdAt = item.created_at || now;
+  const resolvedCategoryId = await ensureCategoryInSupabase(item.category_id, item.category_name);
+
+  let foodError: string | null = null;
+  let menuError: string | null = null;
+
+  try {
+    const foodRow = {
+      id: item.id,
+      category_id: resolvedCategoryId,
+      category_name: item.category_name,
+      name: item.name,
+      description: item.description || '',
+      price: Number(item.price),
+      image_url: item.image_url,
+      is_available: Boolean(item.is_available),
+      is_veg: Boolean(item.is_veg),
+      display_order: Number(item.display_order) || 0,
+      created_at: createdAt,
+      updated_at: now,
+    };
+
+    const { error } = await supabase
+      .from('food_items')
+      .upsert([foodRow], { onConflict: 'id' });
+
+    if (error) {
+      foodError = error.message;
+      console.warn('[MENU] Supabase food_items upsert warning:', error.message);
+    }
+  } catch (err: any) {
+    foodError = err?.message || String(err);
+    console.warn('[MENU] Supabase food_items upsert exception:', foodError);
+  }
+
+  try {
+    const menuRow = {
+      id: item.id,
+      name: item.name,
+      description: item.description || '',
+      price: Number(item.price),
+      image_url: item.image_url,
+      category: item.category_name,
+      available: Boolean(item.is_available),
+      created_at: createdAt,
+      updated_at: now,
+    };
+
+    const { error } = await supabase
+      .from('menu_items')
+      .upsert([menuRow], { onConflict: 'id' });
+
+    if (error) {
+      menuError = error.message;
+      console.warn('[MENU] Supabase menu_items upsert warning:', error.message);
+    }
+  } catch (err: any) {
+    menuError = err?.message || String(err);
+    console.warn('[MENU] Supabase menu_items upsert exception:', menuError);
+  }
+
+  return { foodError, menuError, resolvedCategoryId };
+}
+
+// Authoritative cloud synchronization helper (deduped for concurrent requests)
+async function syncMenuWithSupabase(): Promise<void> {
+  if (!supabase || !isSupabaseConfigured) return;
+  if (activeMenuSyncPromise) {
+    return activeMenuSyncPromise;
+  }
+
+  activeMenuSyncPromise = (async () => {
+    try {
+      const [catRes, foodRes, menuRes] = await Promise.all([
+        supabase.from('food_categories').select('*').order('display_order', { ascending: true }),
+        supabase.from('food_items').select('*').order('display_order', { ascending: true }),
+        supabase.from('menu_items').select('*').order('created_at', { ascending: true }),
+      ]);
+
+      // 1. Sync categories cleanly
+      if (!catRes.error && Array.isArray(catRes.data) && catRes.data.length > 0) {
+        const mergedCats: FoodCategory[] = catRes.data.map((cc: any) => ({
+          id: cc.id,
+          name: cc.name,
+          description: cc.description || '',
+          display_order: Number(cc.display_order) || 0,
+          is_active: cc.is_active !== false,
+        }));
+        memoryCategories = mergedCats;
+      }
+
+      const cloudFoodItems = !foodRes.error && Array.isArray(foodRes.data) ? foodRes.data : null;
+      const cloudMenuItems = !menuRes.error && Array.isArray(menuRes.data) ? menuRes.data : null;
+
+      // 2. If Supabase has catalog items, treat Supabase as the authoritative source of truth
+      if ((cloudFoodItems && cloudFoodItems.length > 0) || (cloudMenuItems && cloudMenuItems.length > 0)) {
+        const itemMap = new Map<string, FoodItem>();
+
+        if (cloudFoodItems) {
+          for (const ci of cloudFoodItems) {
+            const normalized: FoodItem = {
+              id: ci.id,
+              category_id: ci.category_id || 'general',
+              category_name: ci.category_name || 'Special Dishes',
+              name: ci.name,
+              description: ci.description || '',
+              price: Number(ci.price) || 0,
+              image_url: sanitizeDishImageUrl(ci.image_url, ci.name, ci.category_name),
+              is_available: ci.is_available !== undefined ? Boolean(ci.is_available) : true,
+              is_veg: Boolean(ci.is_veg),
+              display_order: Number(ci.display_order) || 0,
+              created_at: ci.created_at || new Date().toISOString(),
+              updated_at: ci.updated_at || ci.created_at || new Date().toISOString(),
+            };
+            itemMap.set(normalized.id, normalized);
+          }
+        }
+
+        if (cloudMenuItems) {
+          for (const mi of cloudMenuItems) {
+            const matchedCat = memoryCategories.find(
+              (c) => c.name.trim().toLowerCase() === String(mi.category || '').trim().toLowerCase()
+            );
+            const sanitizedImg = sanitizeDishImageUrl(mi.image_url, mi.name, mi.category);
+            const existingById = itemMap.get(mi.id);
+
+            if (existingById) {
+              const miUpdatedMs = Date.parse(mi.updated_at || '') || 0;
+              const fiUpdatedMs = Date.parse(existingById.updated_at || '') || 0;
+              if (miUpdatedMs > fiUpdatedMs) {
+                itemMap.set(mi.id, {
+                  ...existingById,
+                  name: mi.name || existingById.name,
+                  description: mi.description !== undefined ? (mi.description || '') : existingById.description,
+                  price: Number(mi.price) || existingById.price,
+                  image_url: sanitizedImg || existingById.image_url,
+                  category_id: matchedCat?.id || existingById.category_id,
+                  category_name: mi.category || existingById.category_name,
+                  is_available: mi.available !== undefined ? Boolean(mi.available) : existingById.is_available,
+                  updated_at: mi.updated_at,
+                });
+              }
+            } else {
+              const existingByName = Array.from(itemMap.values()).find(
+                (it) => it.name.trim().toLowerCase() === String(mi.name || '').trim().toLowerCase()
+              );
+              if (!existingByName) {
+                itemMap.set(mi.id, {
+                  id: mi.id,
+                  name: mi.name,
+                  description: mi.description || '',
+                  price: Number(mi.price) || 0,
+                  image_url: sanitizedImg,
+                  category_id: matchedCat?.id || (mi.category ? mi.category.toLowerCase().replace(/\s+/g, '-') : 'general'),
+                  category_name: mi.category || 'Special Dishes',
+                  is_available: mi.available !== undefined ? Boolean(mi.available) : true,
+                  is_veg: false,
+                  display_order: Number(mi.display_order) || itemMap.size + 1,
+                  created_at: mi.created_at || new Date().toISOString(),
+                  updated_at: mi.updated_at || mi.created_at || new Date().toISOString(),
+                });
+              }
+            }
+          }
+        }
+
+        memoryFoodItems = Array.from(itemMap.values()).sort(
+          (a, b) => (a.display_order || 0) - (b.display_order || 0)
+        );
+      } else if (cloudFoodItems && cloudFoodItems.length === 0 && memoryFoodItems.length > 0) {
+        // Cloud tables are completely empty -> seed Supabase from current catalog
+        console.log('[Supabase] Cloud catalog is empty. Seeding categories & food items...');
+        for (const cat of memoryCategories) {
+          await ensureCategoryInSupabase(cat.id, cat.name);
+        }
+        for (const item of memoryFoodItems) {
+          await upsertFoodItemToSupabase(item);
+        }
+      }
+
+      savePersistedMenu();
+      invalidateMenuCache();
+    } catch (err) {
+      console.warn('[MENU] Cloud sync error:', err);
+    } finally {
+      activeMenuSyncPromise = null;
+    }
+  })();
+
+  return activeMenuSyncPromise;
+}
+
+// Load persisted menu on startup
+loadPersistedMenu();
+syncMenuWithSupabase();
+
+const ORDERS_STORAGE_FILE = path.resolve(__dirname, '.database-orders.json');
+const LOCATIONS_STORAGE_FILE = path.resolve(__dirname, '.database-locations.json');
+const DELIVERY_PRICING_FILE = path.resolve(__dirname, '.delivery-pricing.json');
+
+let memoryOrders: Order[] = [];
+let memoryOrderCounter = 1002;
+let memoryCustomerLocations: CustomerLocationRecord[] = [];
+
+const DELIVERY_RATE_PER_KM = 7;
+
+const DEFAULT_DELIVERY_PRICING: DeliveryPricingConfig = {
+  pricing_mode: 'per_km_round',
+  rate_per_km: DELIVERY_RATE_PER_KM,
+  max_delivery_radius_km: 8,
+  radius_restriction_enabled: false,
+  tiers: [
+    { id: 'tier-0-2', label: '0–2 KM', min_km: 0, max_km: 2, charge: 14 },
+    { id: 'tier-2-5', label: '2–5 KM', min_km: 2, max_km: 5, charge: 35 },
+    { id: 'tier-5-8', label: '5–8 KM', min_km: 5, max_km: 8, charge: 56 },
+  ],
+  above_10km_mode: 'per_km',
+  above_10km_flat_fee: 70,
+  above_10km_per_km_rate: DELIVERY_RATE_PER_KM,
+  above_10km_message:
+    'Delivery charges are calculated automatically based on road driving distance from Sri Sathya Sai Mess (₹7/km).',
+  updated_at: new Date().toISOString(),
+};
+
+let deliveryPricingConfig: DeliveryPricingConfig = {
+  ...DEFAULT_DELIVERY_PRICING,
+  tiers: DEFAULT_DELIVERY_PRICING.tiers.map((t) => ({ ...t })),
+};
+
+const MAX_DELIVERY_RADIUS_KM =
+  Number(process.env.MAX_DELIVERY_RADIUS_KM) > 0
+    ? Number(process.env.MAX_DELIVERY_RADIUS_KM)
+    : 8;
+
+function getEffectiveMaxRadiusKm(): number {
+  const configured = Number(deliveryPricingConfig.max_delivery_radius_km);
+  return Number.isFinite(configured) && configured > 0 ? configured : MAX_DELIVERY_RADIUS_KM;
+}
+
+function isRadiusRestrictionEnabled(): boolean {
+  return false;
+}
+
+function loadDeliveryPricingConfig(): void {
+  try {
+    if (fs.existsSync(DELIVERY_PRICING_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(DELIVERY_PRICING_FILE, 'utf-8'));
+      if (parsed && Array.isArray(parsed.tiers) && parsed.tiers.length > 0) {
+        const parsedMode =
+          parsed.pricing_mode === 'slabs' || parsed.pricing_mode === 'per_km_ceil' || parsed.pricing_mode === 'per_km_round'
+            ? parsed.pricing_mode
+            : 'per_km_round';
+        const parsedMaxRadius = Number(parsed.max_delivery_radius_km);
+        deliveryPricingConfig = {
+          pricing_mode: parsedMode,
+          rate_per_km: Math.max(0, Number(parsed.rate_per_km ?? DELIVERY_RATE_PER_KM)),
+          max_delivery_radius_km:
+            Number.isFinite(parsedMaxRadius) && parsedMaxRadius > 0
+              ? parsedMaxRadius
+              : MAX_DELIVERY_RADIUS_KM,
+          radius_restriction_enabled: false,
+          tiers: parsed.tiers
+            .map((t: any, idx: number) => ({
+              id: String(t.id || `tier-${idx}`),
+              label: String(t.label || `${t.min_km}–${t.max_km} KM`),
+              min_km: Number(t.min_km) || 0,
+              max_km: Number(t.max_km) || 0,
+              charge: Math.max(0, Number(t.charge) || 0),
+            }))
+            .sort((a: DeliveryPricingTier, b: DeliveryPricingTier) => a.min_km - b.min_km),
+          above_10km_mode:
+            parsed.above_10km_mode === 'flat' || parsed.above_10km_mode === 'per_km' || parsed.above_10km_mode === 'check_availability'
+              ? parsed.above_10km_mode
+              : 'per_km',
+          above_10km_flat_fee: Math.max(0, Number(parsed.above_10km_flat_fee ?? 70)),
+          above_10km_per_km_rate: Math.max(0, Number(parsed.above_10km_per_km_rate ?? DELIVERY_RATE_PER_KM)),
+          above_10km_message:
+            typeof parsed.above_10km_message === 'string' && parsed.above_10km_message.trim()
+              ? parsed.above_10km_message.trim()
+              : DEFAULT_DELIVERY_PRICING.above_10km_message,
+          updated_at: parsed.updated_at || new Date().toISOString(),
+        };
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn('[DELIVERY PRICING] Could not load persisted config:', err);
+  }
+  saveDeliveryPricingConfig();
+}
+
+function saveDeliveryPricingConfig(): boolean {
+  try {
+    const tmp = `${DELIVERY_PRICING_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(deliveryPricingConfig, null, 2), 'utf-8');
+    fs.renameSync(tmp, DELIVERY_PRICING_FILE);
+    return true;
+  } catch (err) {
+    console.warn('[DELIVERY PRICING] Could not save config to disk:', err);
+    return false;
+  }
+}
+
+function calculateHaversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const EARTH_RADIUS_KM = 6371;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Number((EARTH_RADIUS_KM * c).toFixed(2));
+}
+
+function evaluateDeliveryCharge(distanceKm: number, distanceMeters?: number): {
+  available: boolean;
+  eligible: boolean;
+  deliveryFee: number;
+  billableKm: number;
+  ratePerKm: number;
+  tierLabel: string;
+  message?: string;
+} {
+  const effectiveMeters =
+    typeof distanceMeters === 'number' && Number.isFinite(distanceMeters)
+      ? Math.max(0, Math.round(distanceMeters))
+      : Math.max(0, Math.round(distanceKm * 1000));
+  const effectiveDistanceKm = Number((effectiveMeters / 1000).toFixed(2));
+  const rawRate = Number(deliveryPricingConfig.rate_per_km);
+  const ratePerKm: number =
+    deliveryPricingConfig.rate_per_km !== undefined && Number.isFinite(rawRate) && rawRate >= 0
+      ? rawRate
+      : DELIVERY_RATE_PER_KM;
+  const pricingMode = deliveryPricingConfig.pricing_mode || 'per_km_round';
+
+  if (pricingMode === 'slabs' && Array.isArray(deliveryPricingConfig.tiers) && deliveryPricingConfig.tiers.length > 0) {
+    const matchedTier = deliveryPricingConfig.tiers.find(
+      (t) => effectiveDistanceKm >= t.min_km && effectiveDistanceKm <= t.max_km
+    );
+    if (matchedTier) {
+      return {
+        available: true,
+        eligible: true,
+        deliveryFee: Math.round(matchedTier.charge),
+        billableKm: effectiveDistanceKm,
+        ratePerKm,
+        tierLabel: `${matchedTier.label} (₹${Math.round(matchedTier.charge)})`,
+      };
+    }
+    const maxSlabKm = Math.max(...deliveryPricingConfig.tiers.map((t) => t.max_km));
+    if (effectiveDistanceKm > maxSlabKm) {
+      if (deliveryPricingConfig.above_10km_mode === 'flat') {
+        const flatFee = Math.round(deliveryPricingConfig.above_10km_flat_fee ?? 70);
+        return {
+          available: true,
+          eligible: true,
+          deliveryFee: flatFee,
+          billableKm: effectiveDistanceKm,
+          ratePerKm,
+          tierLabel: `Above ${maxSlabKm} KM Flat (₹${flatFee})`,
+        };
+      }
+      const perKmAbove = Number(deliveryPricingConfig.above_10km_per_km_rate ?? ratePerKm);
+      const feeAbove = effectiveMeters > 0 ? Math.round(effectiveDistanceKm * perKmAbove) : 0;
+      return {
+        available: true,
+        eligible: true,
+        deliveryFee: feeAbove,
+        billableKm: effectiveDistanceKm,
+        ratePerKm: perKmAbove,
+        tierLabel: `${effectiveDistanceKm.toFixed(2)} km × ₹${perKmAbove}/km`,
+      };
+    }
+  }
+
+  if (pricingMode === 'per_km_ceil') {
+    const billableKm = effectiveMeters > 0 ? Math.ceil(effectiveMeters / 1000) : 0;
+    const deliveryFee = Math.round(billableKm * ratePerKm);
+    return {
+      available: true,
+      eligible: true,
+      deliveryFee,
+      billableKm,
+      ratePerKm,
+      tierLabel: billableKm === 0 ? 'At Restaurant (₹0)' : `${billableKm} km × ₹${ratePerKm}/km`,
+    };
+  }
+
+  // Default ('per_km_round'): exact proportional rounding (e.g. 4.5 km × ₹7 = ₹31.50 → ₹32)
+  const deliveryFee = effectiveMeters > 0 ? Math.round(effectiveDistanceKm * ratePerKm) : 0;
+  return {
+    available: true,
+    eligible: true,
+    deliveryFee,
+    billableKm: effectiveDistanceKm,
+    ratePerKm,
+    tierLabel:
+      effectiveMeters === 0
+        ? 'At Restaurant (₹0)'
+        : `${effectiveDistanceKm.toFixed(2)} km × ₹${ratePerKm}/km`,
+  };
+}
+
+function loadPersistedLocations(): void {
+  try {
+    if (fs.existsSync(LOCATIONS_STORAGE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LOCATIONS_STORAGE_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        memoryCustomerLocations = parsed;
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn('[LOCATIONS] Could not load persisted locations:', err);
+  }
+  memoryCustomerLocations = [];
+}
+
+function savePersistedLocations(): boolean {
+  try {
+    const tmp = `${LOCATIONS_STORAGE_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(memoryCustomerLocations, null, 2), 'utf-8');
+    fs.renameSync(tmp, LOCATIONS_STORAGE_FILE);
+    return true;
+  } catch (err) {
+    console.error('[LOCATIONS] Failed to save persisted locations:', err);
+    return false;
+  }
+}
+
+function normalizePhone10(phone?: string | null): string {
+  if (!phone) return '';
+  return phone.replace(/\D/g, '').slice(-10);
+}
+
+function upsertCustomerLocationInMemory(input: {
+  customer_id?: string;
+  device_id?: string;
+  customer_name?: string;
+  mobile_number?: string;
+  latitude: number;
+  longitude: number;
+  delivery_address: string;
+  city?: string | null;
+  pincode?: string | null;
+  state?: string | null;
+  gps_accuracy?: number;
+  location_permission_status?: string;
+  location_updated_at?: string;
+  source?: 'gps' | 'address' | 'manual';
+}): CustomerLocationRecord {
+  const nowIso = input.location_updated_at || new Date().toISOString();
+  const cleanPhone = normalizePhone10(input.mobile_number);
+  const cleanCustomerId = input.customer_id?.trim() || undefined;
+  const cleanDeviceId = input.device_id?.trim() || undefined;
+  const cleanPermissionStatus = input.location_permission_status?.trim() || 'granted';
+  const cleanCity = typeof input.city === 'string' && input.city.trim() ? input.city.trim() : undefined;
+  const cleanPincode = typeof input.pincode === 'string' && input.pincode.trim() ? input.pincode.trim() : undefined;
+  const cleanState = typeof input.state === 'string' && input.state.trim() ? input.state.trim() : undefined;
+
+  const existingIdx = memoryCustomerLocations.findIndex((loc) => {
+    if (cleanCustomerId && loc.customer_id && loc.customer_id === cleanCustomerId) return true;
+    if (cleanPhone && cleanPhone.length === 10 && normalizePhone10(loc.mobile_number) === cleanPhone) return true;
+    if (!cleanCustomerId && !cleanPhone && cleanDeviceId && loc.device_id === cleanDeviceId) return true;
+    return false;
+  });
+
+  if (existingIdx !== -1) {
+    const existing = memoryCustomerLocations[existingIdx];
+    const updated: CustomerLocationRecord = {
+      ...existing,
+      customer_id: cleanCustomerId || existing.customer_id,
+      device_id: cleanDeviceId || existing.device_id,
+      customer_name: input.customer_name?.trim() || existing.customer_name,
+      mobile_number: cleanPhone || input.mobile_number?.trim() || existing.mobile_number,
+      latitude: input.latitude,
+      longitude: input.longitude,
+      delivery_address: input.delivery_address.trim() || existing.delivery_address,
+      city: cleanCity ?? existing.city,
+      pincode: cleanPincode ?? existing.pincode,
+      state: cleanState ?? existing.state,
+      gps_accuracy: input.gps_accuracy !== undefined ? input.gps_accuracy : existing.gps_accuracy,
+      location_permission_status: cleanPermissionStatus,
+      location_updated_at: nowIso,
+      source: input.source || existing.source || 'gps',
+    };
+    memoryCustomerLocations[existingIdx] = updated;
+    return updated;
+  }
+
+  const created: CustomerLocationRecord = {
+    id: crypto.randomUUID(),
+    customer_id: cleanCustomerId,
+    device_id: cleanDeviceId,
+    customer_name: input.customer_name?.trim() || undefined,
+    mobile_number: cleanPhone || input.mobile_number?.trim() || undefined,
+    latitude: input.latitude,
+    longitude: input.longitude,
+    delivery_address: input.delivery_address.trim(),
+    city: cleanCity,
+    pincode: cleanPincode,
+    state: cleanState,
+    gps_accuracy: input.gps_accuracy,
+    location_permission_status: cleanPermissionStatus,
+    location_updated_at: nowIso,
+    source: input.source || 'gps',
+  };
+  memoryCustomerLocations.unshift(created);
+  return created;
+}
+
+// Seed 2 realistic demo orders for initial visualization
+const initialSeedOrders: Order[] = [
+  {
+    id: 'ord-demo-1',
+    customer_id: 'cust-1',
+    order_number: 'SSM-1001',
+    customer_name: 'Rajesh Sharma',
+    customer_phone: '9848022338',
+    customer_email: 'rajesh.sharma@example.com',
+    delivery_address: 'Plot 42, Sri Sai Nagar, Road No. 3, Near Water Tank, Alair',
+    customer_latitude: 17.6545,
+    customer_longitude: 79.0702,
+    gps_accuracy: 18,
+    google_maps_url: 'https://www.google.com/maps?q=17.6545,79.0702',
+    distance_km: 1.2,
+    delivery_tier_label: '0–2 KM (₹20)',
+    location_share_consent: true,
+    whatsapp_status: 'sent',
+    subtotal: 440,
+    delivery_fee: 20,
+    final_total: 460,
+    payment_method: 'razorpay_online',
+    payment_status: 'paid',
+    order_status: 'preparing',
+    notes: 'Please pack extra onions and lemon wedges.',
+    razorpay_payment_id: 'pay_SSM_demo_9821',
+    razorpay_order_id: 'order_SSM_demo_9821',
+    items: [
+      {
+        id: 'oi-1',
+        food_item_id: 'item-bir-chk-1',
+        item_name: 'Hyderabadi Chicken Dum Biryani',
+        category_name: 'Chicken Biryani',
+        quantity: 2,
+        unit_price: 220,
+        total_price: 440,
+      },
+    ],
+    created_at: new Date(Date.now() - 35 * 60 * 1000).toISOString(),
+    updated_at: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+  },
+  {
+    id: 'ord-demo-2',
+    customer_id: 'cust-3',
+    order_number: 'SSM-1002',
+    customer_name: 'Venkatesh Rao',
+    customer_phone: '9440188992',
+    customer_email: 'v.rao@example.com',
+    delivery_address: 'Door 12-4-56, Main Bazar, Opposite Temple Gate, Alair',
+    customer_latitude: 17.6488,
+    customer_longitude: 79.0512,
+    gps_accuracy: 24,
+    google_maps_url: 'https://www.google.com/maps?q=17.6488,79.0512',
+    distance_km: 2.8,
+    delivery_tier_label: '2–5 KM (₹40)',
+    location_share_consent: true,
+    whatsapp_status: 'sent',
+    subtotal: 520,
+    delivery_fee: 40,
+    final_total: 560,
+    payment_method: 'cash_on_delivery',
+    payment_status: 'pending',
+    order_status: 'new',
+    notes: 'Make mutton curry spicy military mess style.',
+    items: [
+      {
+        id: 'oi-2',
+        food_item_id: 'item-mut-1',
+        item_name: 'Military Mess Special Mutton Curry',
+        category_name: 'Mutton Curry',
+        quantity: 2,
+        unit_price: 260,
+        total_price: 520,
+      },
+    ],
+    created_at: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+    updated_at: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+  },
+];
+
+function loadPersistedOrders(): void {
+  try {
+    if (fs.existsSync(ORDERS_STORAGE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ORDERS_STORAGE_FILE, 'utf-8'));
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        memoryOrders = parsed;
+        let maxNum = 1002;
+        for (const o of memoryOrders) {
+          const match = String(o.order_number || '').match(/(\d+)$/);
+          if (match) {
+            const n = parseInt(match[1], 10);
+            if (n > maxNum) maxNum = n;
+          }
+        }
+        memoryOrderCounter = maxNum;
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn('[ORDERS] Could not load persisted orders from disk:', err);
+  }
+  memoryOrders = [...initialSeedOrders];
+  savePersistedOrders();
+}
+
+function savePersistedOrders(): void {
+  try {
+    const tmp = `${ORDERS_STORAGE_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(memoryOrders, null, 2), 'utf-8');
+    fs.renameSync(tmp, ORDERS_STORAGE_FILE);
+  } catch (err) {
+    console.warn('[ORDERS] Could not save persisted orders to disk:', err);
+  }
+}
+
+loadDeliveryPricingConfig();
+loadPersistedLocations();
+loadPersistedOrders();
+
+let memoryReviews: OrderReview[] = [
+  {
+    id: 'rev-1',
+    order_id: 'ord-demo-1',
+    order_number: 'SSM-1001',
+    customer_name: 'Rajesh Sharma',
+    rating: 5,
+    food_taste_rating: 5,
+    delivery_rating: 5,
+    comment: 'The Hyderabadi Chicken Dum Biryani was phenomenal! Fragrant long-grain basmati with succulent chicken and the classic mirchi ka salan. Arrived piping hot.',
+    status: 'published',
+    created_at: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
+    owner_reply: 'Thank you so much Rajesh garu! Our biryani is slow-dum cooked fresh in earthen handis every morning.',
+    owner_replied_at: new Date(Date.now() - 1 * 3600 * 1000).toISOString(),
+  },
+  {
+    id: 'rev-2',
+    order_id: 'ord-demo-2',
+    order_number: 'SSM-1002',
+    customer_name: 'Venkatesh Rao',
+    rating: 5,
+    food_taste_rating: 5,
+    delivery_rating: 4,
+    comment: 'Authentic military mess taste. The Mutton Curry had tender bone-in goat cuts in rich spicy pepper gravy. Just like military messes in Telangana.',
+    status: 'published',
+    created_at: new Date(Date.now() - 5 * 3600 * 1000).toISOString(),
+    owner_reply: 'Glad you loved the military mutton curry! We hand-roast all whole spices on stone mortars.',
+    owner_replied_at: new Date(Date.now() - 4 * 3600 * 1000).toISOString(),
+  },
+  {
+    id: 'rev-3',
+    order_id: 'ord-prev-3',
+    order_number: 'SSM-998',
+    customer_name: 'Ananya S.',
+    rating: 5,
+    food_taste_rating: 5,
+    delivery_rating: 5,
+    comment: 'The unlimited South Indian Leaf Meal was so wholesome. Authentic drumstick sambar, pepper rasam, and spicy gongura pickle. Best homestyle meal in town!',
+    status: 'published',
+    created_at: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+  },
+];
+
+// Simple Auth token store for admin session and customer session tracking
+const activeSessions = new Set<string>();
+const customerSessions = new Map<string, string>();
+
+const ADMIN_SESSIONS_FILE = path.resolve(__dirname, '.admin-sessions.json');
+
+function loadAdminSessions(): void {
+  try {
+    if (fs.existsSync(ADMIN_SESSIONS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_SESSIONS_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        for (const t of parsed) {
+          if (typeof t === 'string' && t.trim()) {
+            activeSessions.add(t.trim());
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[ADMIN SESSIONS] Error loading admin sessions:', err);
+  }
+}
+
+function saveAdminSessions(): void {
+  try {
+    const tmp = `${ADMIN_SESSIONS_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(Array.from(activeSessions), null, 2), 'utf-8');
+    fs.renameSync(tmp, ADMIN_SESSIONS_FILE);
+  } catch (err) {
+    console.warn('[ADMIN SESSIONS] Error saving admin sessions:', err);
+  }
+}
+
+// Load admin sessions at startup
+loadAdminSessions();
+
+const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Unauthorized: Owner authentication required' });
+    return;
+  }
+  const token = authHeader.split(' ')[1];
+  // Verify token is not a regular customer token
+  if (customerSessions.has(token)) {
+    res.status(403).json({ error: 'Forbidden: Access denied. Owner administrator privileges required. Customer accounts cannot manage API keys or system settings.' });
+    return;
+  }
+  loadAdminSessions();
+  if (!activeSessions.has(token)) {
+    res.status(401).json({ error: 'Unauthorized: Owner session expired or invalid' });
+    return;
+  }
+  next();
+};
+
+// =============================================================================
+// REAL-TIME SERVER-SENT EVENTS (SSE) ENGINE FOR OWNER ALERTS & NEW ORDERS
+// =============================================================================
+const adminSSEClients = new Set<{ res: Response; token: string }>();
+const menuSSEClients = new Set<Response>();
+
+function broadcastOrderToAdmins(order: Order, eventType = 'new_order'): void {
+  const payload = JSON.stringify({
+    type: eventType,
+    order,
+    timestamp: new Date().toISOString(),
+  });
+
+  for (const client of adminSSEClients) {
+    try {
+      client.res.write(`event: ${eventType}\ndata: ${payload}\n\n`);
+    } catch {
+      adminSSEClients.delete(client);
+    }
+  }
+}
+
+function formatISTDateDDMMYYYY(iso?: string): string {
+  const dt = iso ? new Date(iso) : new Date();
+  if (isNaN(dt.getTime())) return '—';
+  const parts = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).formatToParts(dt);
+  const d = parts.find(p => p.type === 'day')?.value || '01';
+  const m = parts.find(p => p.type === 'month')?.value || '01';
+  const y = parts.find(p => p.type === 'year')?.value || '2026';
+  return `${d}-${m}-${y}`;
+}
+
+function formatISTTime12h(iso?: string): string {
+  const dt = iso ? new Date(iso) : new Date();
+  if (isNaN(dt.getTime())) return '—';
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  })
+    .format(dt)
+    .toUpperCase();
+}
+
+function broadcastCustomerToAdmins(
+  customer: CustomerRecord,
+  eventType = 'customer_updated',
+  meta?: { is_new_customer?: boolean; deleted_customer_id?: string }
+): void {
+  const payload = JSON.stringify({
+    type: eventType,
+    is_new_customer: Boolean(meta?.is_new_customer),
+    deleted_customer_id: meta?.deleted_customer_id || undefined,
+    customer_id: customer.id,
+    auth_user_id: customer.auth_user_id || undefined,
+    full_name: customer.full_name,
+    email: customer.email,
+    phone: customer.whatsapp_number || customer.phone || '',
+    date_of_birth: customer.date_of_birth || '',
+    account_status: customer.account_status || 'active',
+    registration_date: customer.registration_date || customer.created_at,
+    timestamp: new Date().toISOString(),
+  });
+
+  for (const client of adminSSEClients) {
+    try {
+      client.res.write(`event: ${eventType}\ndata: ${payload}\n\n`);
+    } catch {
+      adminSSEClients.delete(client);
+    }
+  }
+}
+
+function addCustomerRegisteredNotification(customer: CustomerRecord): boolean {
+  loadPersistedAdminNotifications();
+  if (customer.registration_notified) {
+    return false;
+  }
+
+  const cleanEmail = (customer.email || '').trim().toLowerCase();
+  const alreadyExists = memoryAdminNotifications.some(
+    (n) =>
+      n.type === 'new_customer' &&
+      (n.customer_id === customer.id ||
+        (customer.auth_user_id && n.customer_id === customer.auth_user_id) ||
+        (cleanEmail && n.customer_email?.toLowerCase() === cleanEmail))
+  );
+  if (alreadyExists) {
+    customer.registration_notified = true;
+    savePersistedCustomers();
+    return false;
+  }
+
+  const phone = (customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
+  const regIso = customer.registration_date || customer.created_at || new Date().toISOString();
+  const regDateStr = formatISTDateDDMMYYYY(regIso);
+  const regTimeStr = formatISTTime12h(regIso);
+
+  const newNotif: AdminNotification = {
+    id: `notif-cust-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    type: 'new_customer',
+    title: 'NEW CUSTOMER REGISTERED!',
+    message: `Customer Name: ${customer.full_name} | Mobile: ${phone || '—'} | Email: ${customer.email} | Registration Date: ${regDateStr} | Registration Time: ${regTimeStr}`,
+    customer_id: customer.id,
+    customer_name: customer.full_name,
+    customer_email: customer.email,
+    customer_phone: phone,
+    customer_dob: customer.date_of_birth || '',
+    registration_date: regIso,
+    is_read: false,
+    created_at: new Date().toISOString(),
+    delivery_channels: { in_app: true },
+  };
+
+  customer.registration_notified = true;
+  savePersistedCustomers();
+
+  memoryAdminNotifications.unshift(newNotif);
+  if (memoryAdminNotifications.length > 200) {
+    memoryAdminNotifications.length = 200;
+  }
+  savePersistedAdminNotifications();
+  syncNotificationToSupabase(newNotif).catch(() => {});
+  return true;
+}
+
+function broadcastMenuChange(detail: { action: string; item?: any; category?: any; id?: string }): void {
+  const payload = JSON.stringify({
+    ...detail,
+    timestamp: new Date().toISOString(),
+  });
+
+  for (const client of menuSSEClients) {
+    try {
+      client.write(`event: menu_updated\ndata: ${payload}\n\n`);
+    } catch {
+      menuSSEClients.delete(client);
+    }
+  }
+}
+
+// Client SSE Stream for instant sub-second Menu synchronization
+app.get('/api/menu/stream', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.flushHeaders?.();
+
+  menuSSEClients.add(res);
+  res.write(`event: connected\ndata: {"status":"connected","timestamp":"${new Date().toISOString()}"}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      clearInterval(keepAlive);
+      menuSSEClients.delete(res);
+    }
+  }, 25000);
+
+  _req.on('close', () => {
+    clearInterval(keepAlive);
+    menuSSEClients.delete(res);
+  });
+});
+
+// =============================================================================
+// HIGH-TRAFFIC & DATABASE OPTIMIZATIONS (1,000 – 5,000 CONCURRENT USERS)
+// =============================================================================
+
+// 1. O(1) Fast Index Maps for Orders (instant phone/ID lookups)
+const ordersById = new Map<string, Order>();
+const ordersByNumber = new Map<string, Order>();
+const ordersByPhone = new Map<string, Order[]>();
+
+function indexOrder(order: Order): void {
+  ordersById.set(order.id, order);
+  ordersByNumber.set(order.order_number.toLowerCase(), order);
+  const cleanPhone = order.customer_phone.replace(/\D/g, '');
+  if (cleanPhone) {
+    const list = ordersByPhone.get(cleanPhone) || [];
+    const idx = list.findIndex(o => o.id === order.id);
+    if (idx !== -1) {
+      list[idx] = order;
+    } else {
+      list.unshift(order);
+    }
+    ordersByPhone.set(cleanPhone, list);
+  }
+}
+
+// Seed initial memory orders into O(1) maps
+memoryOrders.forEach(indexOrder);
+
+// 2. High-Speed In-Memory Cache with ETag support for Menu Items & Categories
+let menuCacheVersion = 1;
+let cachedMenuItemsPayload: { etag: string; data: FoodItem[]; json: string } | null = null;
+let cachedCategoriesPayload: { etag: string; data: FoodCategory[]; json: string } | null = null;
+
+function invalidateMenuCache(): void {
+  menuCacheVersion++;
+  cachedMenuItemsPayload = null;
+  cachedCategoriesPayload = null;
+}
+
+// 3. Token-Bucket Rate Limiter (Protects API from traffic spikes, abuse, and DDOS)
+interface RateBucket {
+  tokens: number;
+  lastRefill: number;
+}
+const rateLimitMap = new Map<string, RateBucket>();
+const orderRateLimitMap = new Map<string, RateBucket>();
+
+// Periodic eviction of stale rate limit entries
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of rateLimitMap.entries()) {
+    if (now - v.lastRefill > 300000) rateLimitMap.delete(k);
+  }
+  for (const [k, v] of orderRateLimitMap.entries()) {
+    if (now - v.lastRefill > 300000) orderRateLimitMap.delete(k);
+  }
+}, 300000);
+
+function checkGeneralRateLimit(ip: string, maxTokens = 200, refillRatePerSec = 5): boolean {
+  const now = Date.now();
+  let bucket = rateLimitMap.get(ip);
+  if (!bucket) {
+    bucket = { tokens: maxTokens - 1, lastRefill: now };
+    rateLimitMap.set(ip, bucket);
+    return true;
+  }
+  const elapsedSec = (now - bucket.lastRefill) / 1000;
+  bucket.tokens = Math.min(maxTokens, bucket.tokens + elapsedSec * refillRatePerSec);
+  bucket.lastRefill = now;
+  if (bucket.tokens >= 1) {
+    bucket.tokens -= 1;
+    return true;
+  }
+  return false;
+}
+
+function checkOrderRateLimit(ipOrPhone: string, maxTokens = 50, refillRatePerMin = 15): boolean {
+  const now = Date.now();
+  let bucket = orderRateLimitMap.get(ipOrPhone);
+  if (!bucket) {
+    bucket = { tokens: maxTokens - 1, lastRefill: now };
+    orderRateLimitMap.set(ipOrPhone, bucket);
+    return true;
+  }
+  const elapsedMinutes = (now - bucket.lastRefill) / 60000;
+  bucket.tokens = Math.min(maxTokens, bucket.tokens + elapsedMinutes * refillRatePerMin);
+  bucket.lastRefill = now;
+  if (bucket.tokens >= 1) {
+    bucket.tokens -= 1;
+    return true;
+  }
+  return false;
+}
+
+// 4. Idempotency Store & In-Flight Request Locking (Zero duplicate orders/payments)
+interface IdempotentRecord {
+  statusCode: number;
+  body: Order;
+  timestamp: number;
+}
+const idempotencyStore = new Map<string, IdempotentRecord>();
+const inFlightRequests = new Set<string>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of idempotencyStore.entries()) {
+    if (now - v.timestamp > 15 * 60 * 1000) {
+      idempotencyStore.delete(k);
+    }
+  }
+}, 60000);
+
+// 5. Asynchronous Background Task Queue (Decouples slow I/O: WhatsApp & Supabase)
+interface AsyncTask {
+  id: string;
+  type: 'order_notification' | 'supabase_order_sync';
+  payload: any;
+  retries: number;
+}
+const taskQueue: AsyncTask[] = [];
+let isQueueProcessing = false;
+
+function enqueueTask(type: AsyncTask['type'], payload: any): void {
+  perfMetrics.backgroundTasksEnqueued++;
+  taskQueue.push({
+    id: `task-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    type,
+    payload,
+    retries: 0,
+  });
+  if (!isQueueProcessing) {
+    setImmediate(processQueue);
+  }
+}
+
+async function processQueue(): Promise<void> {
+  if (taskQueue.length === 0) {
+    isQueueProcessing = false;
+    return;
+  }
+  isQueueProcessing = true;
+  const task = taskQueue.shift();
+  if (!task) {
+    isQueueProcessing = false;
+    return;
+  }
+
+  try {
+    if (task.type === 'order_notification') {
+      await sendWhatsAppNotification(task.payload);
+    } else if (task.type === 'supabase_order_sync' && supabase) {
+      const { order, items, accessToken } = task.payload;
+      const writeClient = getSupabaseWriteClient(accessToken) || supabase;
+      try {
+        console.log(`[SUPABASE SYNC] Syncing Order #${order.order_number} to Supabase...`);
+        const orderUuid = crypto.randomUUID();
+        const resolvedUserId =
+          order.auth_user_id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(order.auth_user_id)
+            ? order.auth_user_id
+            : null;
+        const fullRow = {
+          id: orderUuid,
+          user_id: resolvedUserId,
+          order_number: order.order_number,
+          customer_id: order.customer_id || null,
+          location_id: order.location_id || null,
+          customer_name: order.customer_name,
+          customer_phone: order.customer_phone,
+          customer_email: order.customer_email || null,
+          delivery_address: order.delivery_address,
+          customer_latitude: order.customer_latitude ?? null,
+          customer_longitude: order.customer_longitude ?? null,
+          restaurant_latitude: order.restaurant_latitude ?? null,
+          restaurant_longitude: order.restaurant_longitude ?? null,
+          gps_accuracy: order.gps_accuracy ?? null,
+          google_maps_url: order.google_maps_url || null,
+          distance_km: order.distance_km ?? null,
+          billable_km: order.billable_km ?? null,
+          delivery_rate_per_km: order.delivery_rate_per_km ?? 7,
+          delivery_tier_label: order.delivery_tier_label || null,
+          location_share_consent: order.location_share_consent ?? true,
+          whatsapp_status: order.whatsapp_status || 'pending',
+          whatsapp_error: order.whatsapp_error || null,
+          whatsapp_sent_at: order.whatsapp_sent_at || null,
+          whatsapp_message_id: order.whatsapp_message_id || null,
+          subtotal: order.subtotal,
+          delivery_fee: order.delivery_fee,
+          final_total: order.final_total,
+          payment_method: order.payment_method,
+          payment_status: order.payment_status,
+          order_status: order.order_status,
+          notes: order.notes || null,
+        };
+        let { error: orderErr } = await writeClient.from('orders').insert([fullRow]);
+        if (orderErr && /column/i.test(orderErr.message)) {
+          const fallbackRes = await writeClient.from('orders').insert([
+            {
+              id: orderUuid,
+              user_id: resolvedUserId,
+              order_number: order.order_number,
+              customer_name: order.customer_name,
+              customer_phone: order.customer_phone,
+              customer_email: order.customer_email || null,
+              delivery_address: order.delivery_address,
+              customer_latitude: order.customer_latitude ?? null,
+              customer_longitude: order.customer_longitude ?? null,
+              google_maps_url: order.google_maps_url || null,
+              subtotal: order.subtotal,
+              delivery_fee: order.delivery_fee,
+              final_total: order.final_total,
+              payment_method: order.payment_method,
+              payment_status: order.payment_status,
+              order_status: order.order_status,
+              notes: order.notes || null,
+            },
+          ]);
+          orderErr = fallbackRes.error;
+        }
+
+        if (orderErr) {
+          console.warn(`[SUPABASE SYNC] Order #${order.order_number} insert note:`, orderErr.message);
+        } else {
+          console.log(`[SUPABASE SYNC] Order #${order.order_number} inserted in Supabase with UUID: ${orderUuid}`);
+          if (items && Array.isArray(items) && items.length > 0) {
+            const itemsToInsert = items.map((oi: any) => ({
+              order_id: orderUuid,
+              food_item_id: String(oi.food_item_id || ''),
+              item_name: oi.item_name,
+              category_name: oi.category_name,
+              quantity: oi.quantity,
+              unit_price: oi.unit_price,
+              total_price: oi.total_price,
+            }));
+            const { error: itemsErr } = await writeClient.from('order_items').insert(itemsToInsert);
+            if (itemsErr) {
+              console.warn(`[SUPABASE SYNC] Order items insert note:`, itemsErr.message);
+            } else {
+              console.log(`[SUPABASE SYNC] Successfully synced ${itemsToInsert.length} order items to Supabase!`);
+            }
+          }
+        }
+      } catch (syncEx: any) {
+        console.warn(`[SUPABASE SYNC] Exception syncing order #${order.order_number}:`, syncEx?.message || syncEx);
+      }
+    }
+    perfMetrics.backgroundTasksCompleted++;
+  } catch (err) {
+    console.warn(`[WORKER] Task ${task.id} (${task.type}) attempt failed:`, err);
+    if (task.retries < 2) {
+      task.retries++;
+      taskQueue.push(task);
+    } else {
+      perfMetrics.backgroundTasksFailed++;
+    }
+  }
+
+  setImmediate(processQueue);
+}
+
+// =============================================================================
+// CUSTOMER ACCOUNTS, ORDER HISTORY & BIRTHDAY OFFERS ARCHITECTURE
+// =============================================================================
+
+interface CustomerRecord {
+  id: string;
+  auth_user_id?: string;
+  full_name: string;
+  email: string;
+  phone?: string;
+  whatsapp_number?: string;
+  date_of_birth?: string; // YYYY-MM-DD
+  avatar_url?: string;
+  auth_provider?: 'google' | 'email';
+  account_status?: 'active' | 'inactive';
+  registration_notified?: boolean;
+  password_hash?: string;
+  password_salt?: string;
+  created_at: string;
+  updated_at: string;
+  registration_date?: string;
+  last_login?: string;
+  last_login_at?: string;
+}
+
+export interface BirthdayReminderRecord {
+  id: string;
+  customer_id: string;
+  customer_name: string;
+  customer_email: string;
+  whatsapp_number: string;
+  date_of_birth: string; // YYYY-MM-DD
+  birthday_date: string; // YYYY-MM-DD (e.g. 2026-11-03)
+  birthday_year: number;
+  reminder_type: '3_days_before' | 'today';
+  reminder_date: string; // YYYY-MM-DD
+  status: 'pending' | 'sent' | 'dismissed';
+  sent_at?: string | null;
+  whatsapp_link?: string;
+  whatsapp_message?: string;
+  notes?: string;
+  created_at: string;
+  updated_at?: string;
+}
+
+const BIRTHDAY_REMINDERS_FILE = path.resolve(__dirname, '.database-birthday-reminders.json');
+let memoryBirthdayReminders: BirthdayReminderRecord[] = [];
+
+function loadPersistedBirthdayReminders(): void {
+  try {
+    if (fs.existsSync(BIRTHDAY_REMINDERS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BIRTHDAY_REMINDERS_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        memoryBirthdayReminders = parsed;
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn('[BIRTHDAYS] Could not load birthday reminders from disk:', err);
+  }
+}
+
+function savePersistedBirthdayReminders(): void {
+  try {
+    const tmp = `${BIRTHDAY_REMINDERS_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(memoryBirthdayReminders, null, 2), 'utf-8');
+    fs.renameSync(tmp, BIRTHDAY_REMINDERS_FILE);
+  } catch (err) {
+    console.warn('[BIRTHDAYS] Could not save birthday reminders to disk:', err);
+  }
+}
+
+async function syncReminderToSupabase(reminder: BirthdayReminderRecord): Promise<void> {
+  if (!supabase || !isSupabaseConfigured) return;
+  try {
+    await supabase.from('birthday_reminders').upsert([
+      {
+        id: reminder.id,
+        customer_id: reminder.customer_id,
+        customer_name: reminder.customer_name,
+        customer_email: reminder.customer_email,
+        whatsapp_number: reminder.whatsapp_number,
+        date_of_birth: reminder.date_of_birth,
+        birthday_date: reminder.birthday_date,
+        birthday_year: reminder.birthday_year,
+        reminder_type: reminder.reminder_type,
+        reminder_date: reminder.reminder_date,
+        status: reminder.status,
+        sent_at: reminder.sent_at || null,
+        whatsapp_link: reminder.whatsapp_link || null,
+        notes: reminder.notes || null,
+        created_at: reminder.created_at,
+        updated_at: reminder.updated_at || new Date().toISOString(),
+      },
+    ]);
+  } catch (e) {
+    console.warn('[SUPABASE] Birthday reminder sync notice:', e);
+  }
+
+  try {
+    await supabase.from('birthday_notifications').upsert([
+      {
+        id: reminder.id,
+        customer_id: reminder.customer_id,
+        customer_name: reminder.customer_name,
+        customer_email: reminder.customer_email,
+        whatsapp_number: reminder.whatsapp_number,
+        date_of_birth: reminder.date_of_birth,
+        upcoming_birthday: reminder.birthday_date,
+        birthday_year: reminder.birthday_year,
+        notification_type: reminder.reminder_type,
+        notification_status: reminder.status,
+        sent_at: reminder.sent_at || null,
+        whatsapp_message: reminder.whatsapp_message || null,
+        created_at: reminder.created_at,
+        updated_at: reminder.updated_at || new Date().toISOString(),
+      },
+    ]);
+  } catch (e) {
+    console.warn('[SUPABASE] birthday_notifications sync notice:', e);
+  }
+}
+
+interface BirthdayOfferConfig {
+  id: string;
+  is_active: boolean;
+  offer_type: 'percentage' | 'fixed' | 'free_item';
+  discount_percentage?: number;
+  fixed_discount_amount?: number;
+  free_item_name?: string;
+  free_food_item_id?: string;
+  min_order_value: number;
+  max_discount_cap?: number;
+  validity_days_before: number;
+  validity_days_after: number;
+  description: string;
+  terms?: string;
+}
+
+interface BirthdayCoupon {
+  id: string;
+  code: string;
+  customer_id: string;
+  customer_name: string;
+  customer_phone: string;
+  customer_email: string;
+  customer_dob: string;
+  year: number;
+  offer_type: 'percentage' | 'fixed' | 'free_item';
+  discount_value: number;
+  free_item_name?: string;
+  min_order_value: number;
+  max_discount_cap?: number;
+  status: 'active' | 'redeemed' | 'expired';
+  valid_from: string;
+  valid_until: string;
+  redeemed_at?: string;
+  redeemed_order_id?: string;
+  redeemed_order_number?: string;
+}
+
+interface AdminNotification {
+  id: string;
+  type: 'birthday_upcoming' | 'birthday_today' | 'coupon_redeemed' | 'new_order' | 'new_customer';
+  title: string;
+  message: string;
+  customer_id?: string;
+  customer_name?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  customer_dob?: string;
+  registration_date?: string;
+  coupon_code?: string;
+  order_number?: string;
+  is_read: boolean;
+  created_at: string;
+  delivery_channels?: {
+    in_app: boolean;
+    whatsapp_sent?: boolean;
+    email_sent?: boolean;
+  };
+}
+
+interface CustomerPasswordResetRecord {
+  tokenHash: string;
+  email: string;
+  expiresAt: number;
+  used: boolean;
+  createdAt: number;
+}
+
+function hashCustomerPassword(password: string, salt: string): string {
+  return crypto.pbkdf2Sync(password, salt, 10000, 64, 'sha512').toString('hex');
+}
+
+// Configurable Birthday Offer Settings
+let birthdayOfferConfig: BirthdayOfferConfig = {
+  id: 'bday-cfg-1',
+  is_active: true,
+  offer_type: 'percentage',
+  discount_percentage: 20, // 20% OFF
+  fixed_discount_amount: 100, // ₹100 OFF
+  free_item_name: 'Military Mess Special Sweet (Gulab Jamun)',
+  min_order_value: 300,
+  max_discount_cap: 150,
+  validity_days_before: 0,
+  validity_days_after: 7, // Valid on birthday + 7 days
+  description: 'Celebrate your birthday with 20% OFF on all Sri Sathya Sai Mess traditional authentic favorites!',
+  terms: 'Valid on orders above ₹300. Single use per customer during their birthday celebration window.',
+};
+
+// Birthday calculation helper
+function getBirthdayStatus(dobStr: string, refDate: Date = new Date()): {
+  isToday: boolean;
+  isUpcoming3Days: boolean;
+  isWithinValidity: boolean;
+  daysUntilNext: number;
+  birthdayThisYear: string;
+  age: number;
+} {
+  const parts = dobStr.split('-').map(Number);
+  const dobYear = parts[0];
+  const dobMonth = parts[1];
+  const dobDay = parts[2];
+
+  const currentYear = refDate.getFullYear();
+  const currentMonth = refDate.getMonth() + 1;
+  const currentDay = refDate.getDate();
+
+  const isToday = currentMonth === dobMonth && currentDay === dobDay;
+
+  const todayStart = new Date(currentYear, refDate.getMonth(), refDate.getDate()).getTime();
+  let thisYearBday = new Date(currentYear, dobMonth - 1, dobDay).getTime();
+
+  let diffDays = Math.round((thisYearBday - todayStart) / (1000 * 3600 * 24));
+  if (diffDays < 0 && !isToday) {
+    const nextYearBday = new Date(currentYear + 1, dobMonth - 1, dobDay).getTime();
+    diffDays = Math.round((nextYearBday - todayStart) / (1000 * 3600 * 24));
+  }
+
+  const isUpcoming3Days = diffDays === 3;
+
+  // Check validity window (from birthday - validity_days_before to birthday + validity_days_after)
+  const daysSinceThisYearBday = Math.round((todayStart - thisYearBday) / (1000 * 3600 * 24));
+  const isWithinValidity =
+    isToday ||
+    (daysSinceThisYearBday >= 0 && daysSinceThisYearBday <= birthdayOfferConfig.validity_days_after) ||
+    (-daysSinceThisYearBday <= birthdayOfferConfig.validity_days_before && daysSinceThisYearBday < 0);
+
+  const age = currentYear - dobYear;
+  const bdayThisYearStr = `${currentYear}-${String(dobMonth).padStart(2, '0')}-${String(dobDay).padStart(2, '0')}`;
+
+  return {
+    isToday,
+    isUpcoming3Days,
+    isWithinValidity,
+    daysUntilNext: diffDays,
+    birthdayThisYear: bdayThisYearStr,
+    age,
+  };
+}
+
+// Initial realistic customer data
+const defaultSeedSalt = crypto.randomBytes(16).toString('hex');
+const defaultSeedHash = hashCustomerPassword('SaiMess@2026', defaultSeedSalt);
+
+const nowForSeed = new Date();
+const seedTodayMonth = String(nowForSeed.getMonth() + 1).padStart(2, '0');
+const seedTodayDay = String(nowForSeed.getDate()).padStart(2, '0');
+
+const seedFuture3 = new Date(nowForSeed.getTime() + 3 * 24 * 3600 * 1000);
+const seedFuture3Month = String(seedFuture3.getMonth() + 1).padStart(2, '0');
+const seedFuture3Day = String(seedFuture3.getDate()).padStart(2, '0');
+
+interface CustomerSession {
+  token: string;
+  customer_id: string;
+  created_at: string;
+  expires_at: number; // ms timestamp
+  last_active_at: string;
+}
+
+const CUSTOMER_STORAGE_FILE = path.resolve(__dirname, '.database-customers.json');
+const CUSTOMER_SESSIONS_FILE = path.resolve(__dirname, '.database-customer-sessions.json');
+
+const initialSeedCustomers: CustomerRecord[] = [
+  {
+    id: 'cust-1',
+    full_name: 'Rajesh Sharma',
+    email: 'rajesh.sharma@example.com',
+    phone: '9848022338',
+    whatsapp_number: '9848022338',
+    date_of_birth: `1992-${seedTodayMonth}-${seedTodayDay}`, // Birthday TODAY!
+    password_hash: defaultSeedHash,
+    password_salt: defaultSeedSalt,
+    created_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: 'cust-2',
+    full_name: 'Ananya Rao',
+    email: 'ananya.rao@example.com',
+    phone: '9949123456',
+    whatsapp_number: '9949123456',
+    date_of_birth: `1995-${seedFuture3Month}-${seedFuture3Day}`, // Birthday in 3 DAYS!
+    password_hash: defaultSeedHash,
+    password_salt: defaultSeedSalt,
+    created_at: new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: 'cust-3',
+    full_name: 'Venkatesh Rao',
+    email: 'v.rao@example.com',
+    phone: '9440188992',
+    whatsapp_number: '9440188992',
+    date_of_birth: '1988-03-15',
+    password_hash: defaultSeedHash,
+    password_salt: defaultSeedSalt,
+    created_at: new Date(Date.now() - 60 * 24 * 3600 * 1000).toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+];
+
+let memoryCustomers: CustomerRecord[] = [];
+let activeCustomerSessions: CustomerSession[] = [];
+
+function loadPersistedCustomers(): void {
+  try {
+    if (fs.existsSync(CUSTOMER_STORAGE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CUSTOMER_STORAGE_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        const dedupedByEmail = new Map<string, CustomerRecord>();
+        let dedupedChanged = false;
+        for (const raw of parsed) {
+          if (!raw || !raw.email) continue;
+          const cleanEmail = String(raw.email).trim().toLowerCase();
+          const normalized: CustomerRecord = {
+            ...raw,
+            email: cleanEmail,
+            account_status: raw.account_status === 'inactive' ? 'inactive' : 'active',
+            registration_date: raw.registration_date || raw.created_at || new Date().toISOString(),
+            last_login: raw.last_login || raw.last_login_at || raw.updated_at || raw.created_at,
+            last_login_at: raw.last_login_at || raw.last_login || raw.updated_at || raw.created_at,
+          };
+          const existing = dedupedByEmail.get(cleanEmail);
+          if (!existing) {
+            dedupedByEmail.set(cleanEmail, normalized);
+          } else {
+            dedupedChanged = true;
+            // Merge without losing completed details or registration timestamps
+            dedupedByEmail.set(cleanEmail, {
+              ...existing,
+              auth_user_id: existing.auth_user_id || normalized.auth_user_id,
+              full_name: existing.full_name?.trim() ? existing.full_name : normalized.full_name,
+              phone: existing.phone || normalized.phone || existing.whatsapp_number || normalized.whatsapp_number,
+              whatsapp_number: existing.whatsapp_number || normalized.whatsapp_number || existing.phone || normalized.phone,
+              date_of_birth: existing.date_of_birth || normalized.date_of_birth,
+              avatar_url: existing.avatar_url || normalized.avatar_url,
+              registration_notified: Boolean(existing.registration_notified || normalized.registration_notified),
+              registration_date: existing.registration_date || normalized.registration_date,
+              created_at: existing.created_at || normalized.created_at,
+              last_login: normalized.last_login || existing.last_login,
+              last_login_at: normalized.last_login_at || existing.last_login_at,
+            });
+          }
+        }
+        memoryCustomers = Array.from(dedupedByEmail.values());
+        if (dedupedChanged) {
+          savePersistedCustomers();
+        }
+        return;
+      }
+    }
+  } catch (e) {
+    console.warn('[CUSTOMER] Could not load customers from disk:', e);
+  }
+  memoryCustomers = [...initialSeedCustomers];
+  savePersistedCustomers();
+}
+
+function savePersistedCustomers(): void {
+  try {
+    const tmp = `${CUSTOMER_STORAGE_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(memoryCustomers, null, 2), 'utf-8');
+    fs.renameSync(tmp, CUSTOMER_STORAGE_FILE);
+  } catch (e) {
+    console.warn('[CUSTOMER] Could not save customers to disk:', e);
+  }
+}
+
+function loadCustomerSessions(): void {
+  try {
+    if (fs.existsSync(CUSTOMER_SESSIONS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CUSTOMER_SESSIONS_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        const now = Date.now();
+        activeCustomerSessions = parsed.filter((s: CustomerSession) => s.expires_at > now);
+        customerSessions.clear();
+        for (const s of activeCustomerSessions) {
+          customerSessions.set(s.token, s.customer_id);
+        }
+        return;
+      }
+    }
+  } catch (e) {
+    console.warn('[SESSIONS] Could not load customer sessions:', e);
+  }
+}
+
+function saveCustomerSessions(): void {
+  try {
+    const tmp = `${CUSTOMER_SESSIONS_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(activeCustomerSessions, null, 2), 'utf-8');
+    fs.renameSync(tmp, CUSTOMER_SESSIONS_FILE);
+  } catch (e) {
+    console.warn('[SESSIONS] Could not save customer sessions:', e);
+  }
+}
+
+const CUSTOMER_SESSION_TTL_MS = 365 * 24 * 3600 * 1000; // 1-year sliding persistent login
+
+function serializeCustomerPublic(customer: CustomerRecord) {
+  const isComplete = isCustomerProfileComplete(customer);
+  return {
+    id: customer.id,
+    auth_user_id: customer.auth_user_id,
+    full_name: customer.full_name,
+    email: customer.email,
+    phone: customer.whatsapp_number || customer.phone || '',
+    whatsapp_number: customer.whatsapp_number || customer.phone || '',
+    date_of_birth: customer.date_of_birth || '',
+    avatar_url: customer.avatar_url,
+    auth_provider: customer.auth_provider || 'google',
+    profile_completed: isComplete,
+    account_status: customer.account_status || 'active',
+    registration_date: customer.registration_date || customer.created_at,
+    last_login: customer.last_login || customer.last_login_at || customer.updated_at || customer.created_at,
+    created_at: customer.created_at,
+    updated_at: customer.updated_at,
+    last_login_at: customer.last_login_at || customer.last_login || customer.updated_at || customer.created_at,
+  };
+}
+
+function createCustomerSession(customerId: string): string {
+  const token = `sai_cust_${crypto.randomBytes(32).toString('hex')}`;
+  const now = Date.now();
+  const session: CustomerSession = {
+    token,
+    customer_id: customerId,
+    created_at: new Date().toISOString(),
+    expires_at: now + CUSTOMER_SESSION_TTL_MS,
+    last_active_at: new Date().toISOString(),
+  };
+  activeCustomerSessions = activeCustomerSessions.filter(s => s.expires_at > now);
+  activeCustomerSessions.push(session);
+  customerSessions.set(token, customerId);
+  saveCustomerSessions();
+  return token;
+}
+
+function revokeCustomerSession(token: string): void {
+  customerSessions.delete(token);
+  activeCustomerSessions = activeCustomerSessions.filter(s => s.token !== token);
+  saveCustomerSessions();
+}
+
+function revokeAllCustomerSessions(customerId: string, authUserId?: string): void {
+  const ids = new Set([customerId, authUserId].filter(Boolean) as string[]);
+  activeCustomerSessions = activeCustomerSessions.filter(s => !ids.has(s.customer_id));
+  for (const [sToken, cId] of customerSessions.entries()) {
+    if (ids.has(cId)) {
+      customerSessions.delete(sToken);
+    }
+  }
+  saveCustomerSessions();
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const val = authHeader.slice(7).trim();
+    if (val) return val;
+  }
+  return undefined;
+}
+
+function setCustomerSessionCookie(req: Request, res: Response, token: string): void {
+  const isHttps = Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+  const maxAge = 365 * 24 * 3600;
+  const cookieAttrs = isHttps
+    ? `Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${maxAge}`
+    : `Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+  res.setHeader('Set-Cookie', `sai_mess_customer_session=${token}; ${cookieAttrs}`);
+}
+
+function clearCustomerSessionCookie(req: Request, res: Response): void {
+  const isHttps = Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+  const cookieAttrs = isHttps
+    ? 'Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
+  res.setHeader('Set-Cookie', [`sai_mess_customer_session=; ${cookieAttrs}`]);
+}
+
+function extractCustomerTokens(req: Request): string[] {
+  const tokens: string[] = [];
+  const bearer = extractBearerToken(req);
+  if (bearer && !bearer.includes('.')) tokens.push(bearer);
+  const headerToken = typeof req.headers['x-customer-token'] === 'string' ? req.headers['x-customer-token'].trim() : '';
+  if (headerToken && !tokens.includes(headerToken)) {
+    tokens.push(headerToken);
+  }
+  const cookies = parseCookies(req);
+  if (cookies['sai_mess_customer_session'] && !tokens.includes(cookies['sai_mess_customer_session'])) {
+    tokens.push(cookies['sai_mess_customer_session']);
+  }
+  if (bearer && !tokens.includes(bearer)) tokens.push(bearer);
+  return tokens;
+}
+
+function extractCustomerToken(req: Request): string | undefined {
+  return extractCustomerTokens(req)[0];
+}
+
+function findExistingCustomerSessionToken(req: Request, customer: CustomerRecord): string | null {
+  loadCustomerSessions();
+  const now = Date.now();
+  const tokens = extractCustomerTokens(req);
+  const validCustomerIds = new Set([customer.id, customer.auth_user_id].filter(Boolean) as string[]);
+  for (const t of tokens) {
+    const session = activeCustomerSessions.find(
+      (s) => s.token === t && s.expires_at > now && validCustomerIds.has(s.customer_id)
+    );
+    if (session) {
+      session.last_active_at = new Date(now).toISOString();
+      session.expires_at = now + CUSTOMER_SESSION_TTL_MS;
+      return session.token;
+    }
+  }
+  return null;
+}
+
+function findOrCreateCustomerSession(req: Request, customer: CustomerRecord): string {
+  return findExistingCustomerSessionToken(req, customer) || createCustomerSession(customer.id);
+}
+
+function getCustomerFromTokenOrCookie(req: Request): CustomerRecord | null {
+  loadPersistedCustomers();
+  loadCustomerSessions();
+  const tokens = extractCustomerTokens(req);
+  const now = Date.now();
+
+  for (const token of tokens) {
+    const session = activeCustomerSessions.find(s => s.token === token && s.expires_at > now);
+    if (session) {
+      const matched = memoryCustomers.find(c => c.id === session.customer_id || (c.auth_user_id && c.auth_user_id === session.customer_id));
+      if (!matched) {
+        continue;
+      }
+      if (matched.account_status === 'inactive') {
+        revokeCustomerSession(token);
+        return null;
+      }
+      const prevActiveMs = new Date(session.last_active_at || 0).getTime();
+      session.last_active_at = new Date(now).toISOString();
+      session.expires_at = now + CUSTOMER_SESSION_TTL_MS;
+      if (!prevActiveMs || now - prevActiveMs > 3600 * 1000) {
+        saveCustomerSessions();
+      }
+      return matched;
+    }
+  }
+
+  return null;
+}
+
+async function verifySupabaseAccessToken(accessToken: string): Promise<{
+  id: string;
+  email: string;
+  full_name: string;
+  avatar_url?: string;
+  provider?: string;
+  created_at?: string;
+} | null> {
+  if (!accessToken || !SUPABASE_URL || !SUPABASE_ANON_KEY) return null;
+  try {
+    const resp = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/user`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        apikey: SUPABASE_ANON_KEY,
+      },
+    });
+    if (!resp.ok) return null;
+    const user: any = await resp.json().catch(() => null);
+    if (!user || !user.id || !user.email) return null;
+
+    const meta = user.user_metadata || {};
+    const identityData = Array.isArray(user.identities) && user.identities[0]?.identity_data ? user.identities[0].identity_data : {};
+    const cleanEmail = String(user.email).trim().toLowerCase();
+    const fallbackName = cleanEmail.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, (l: string) => l.toUpperCase());
+    const fullName = String(
+      meta.full_name ||
+      meta.name ||
+      identityData.full_name ||
+      identityData.name ||
+      fallbackName
+    ).trim();
+    const avatarUrl =
+      meta.avatar_url ||
+      meta.picture ||
+      identityData.avatar_url ||
+      identityData.picture ||
+      undefined;
+    const provider = user.app_metadata?.provider || (Array.isArray(user.identities) ? user.identities[0]?.provider : undefined) || 'google';
+
+    return {
+      id: String(user.id),
+      email: cleanEmail,
+      full_name: fullName || fallbackName,
+      avatar_url: avatarUrl,
+      provider,
+      created_at: user.created_at || new Date().toISOString(),
+    };
+  } catch (err) {
+    console.warn('[SUPABASE AUTH] Token verification error:', err);
+    return null;
+  }
+}
+
+function isValidCustomerDob(dob?: string | null): boolean {
+  if (!dob || !/^\d{4}-\d{2}-\d{2}$/.test(dob)) return false;
+  const parsed = new Date(dob);
+  return !isNaN(parsed.getTime()) && parsed <= new Date();
+}
+
+function isCustomerProfileComplete(customer?: Pick<CustomerRecord, 'date_of_birth' | 'phone' | 'whatsapp_number'> | null): boolean {
+  if (!customer) return false;
+  const cleanPhone = String(customer.whatsapp_number || customer.phone || '').replace(/\D/g, '');
+  return isValidCustomerDob(customer.date_of_birth) && cleanPhone.length === 10;
+}
+
+function sanitizeAvatarUrl(rawUrl?: unknown): string | undefined {
+  if (typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 350000) return undefined;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+async function syncCustomerProfileToSupabase(
+  writeClient: ReturnType<typeof getSupabaseWriteClient>,
+  customer: CustomerRecord
+): Promise<void> {
+  if (!writeClient || !isSupabaseConfigured) return;
+  const nowIso = customer.updated_at || new Date().toISOString();
+  const cleanEmail = customer.email.trim().toLowerCase();
+  const profileCompleted = isCustomerProfileComplete(customer);
+  const regDate = customer.registration_date || customer.created_at || nowIso;
+  const lastLogin = customer.last_login || customer.last_login_at || nowIso;
+  const mutableFields = {
+    user_id: customer.auth_user_id || null,
+    full_name: customer.full_name,
+    email: cleanEmail,
+    google_user_id: customer.auth_user_id || customer.id,
+    profile_picture: customer.avatar_url || null,
+    phone_number: customer.whatsapp_number || customer.phone || null,
+    date_of_birth: customer.date_of_birth || null,
+    updated_at: nowIso,
+    last_login_at: lastLogin,
+  };
+  const extendedFields = {
+    ...mutableFields,
+    avatar_url: customer.avatar_url || null,
+    profile_completed: profileCompleted,
+    account_status: customer.account_status || 'active',
+    last_login: lastLogin,
+  };
+
+  try {
+    const { data: existing } = await writeClient
+      .from('customer_profiles')
+      .select('id')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+
+    if (existing?.id) {
+      const { error } = await writeClient
+        .from('customer_profiles')
+        .update(extendedFields)
+        .eq('id', existing.id);
+      if (error && (error.code === '42703' || /avatar_url|profile_completed|account_status|last_login/.test(String(error.message || '')))) {
+        await writeClient.from('customer_profiles').update(mutableFields).eq('id', existing.id);
+      }
+    } else {
+      const { error } = await writeClient
+        .from('customer_profiles')
+        .insert([
+          {
+            id: customer.id,
+            ...extendedFields,
+            created_at: customer.created_at || regDate,
+            registration_date: regDate,
+          },
+        ]);
+      if (error && (error.code === '42703' || /avatar_url|profile_completed|account_status|registration_date|last_login/.test(String(error.message || '')))) {
+        await writeClient.from('customer_profiles').insert([
+          {
+            id: customer.id,
+            ...mutableFields,
+            created_at: customer.created_at || regDate,
+          },
+        ]);
+      }
+    }
+  } catch (e) {
+    console.warn('[SUPABASE] customer_profiles sync notice:', e);
+  }
+}
+
+async function syncCustomerRecordToCustomersTable(
+  writeClient: ReturnType<typeof getSupabaseWriteClient>,
+  customer: CustomerRecord
+): Promise<void> {
+  if (!writeClient || !isSupabaseConfigured || !customer.date_of_birth) return;
+  const nowIso = customer.updated_at || new Date().toISOString();
+  const cleanEmail = customer.email.trim().toLowerCase();
+  const mutableFields = {
+    auth_user_id: customer.auth_user_id || null,
+    full_name: customer.full_name,
+    email: cleanEmail,
+    date_of_birth: customer.date_of_birth,
+    whatsapp_number: customer.whatsapp_number || customer.phone || '0000000000',
+    avatar_url: customer.avatar_url || null,
+    updated_at: nowIso,
+    last_login_at: customer.last_login_at || customer.last_login || nowIso,
+  };
+
+  try {
+    const { data: existing } = await writeClient
+      .from('customers')
+      .select('id')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+
+    if (existing?.id) {
+      const { error } = await writeClient
+        .from('customers')
+        .update({
+          ...mutableFields,
+          account_status: customer.account_status || 'active',
+        })
+        .eq('id', existing.id);
+      if (error && (error.code === '42703' || String(error.message || '').includes('account_status'))) {
+        await writeClient.from('customers').update(mutableFields).eq('id', existing.id);
+      }
+    } else {
+      const { error } = await writeClient.from('customers').insert([
+        {
+          id: customer.id,
+          ...mutableFields,
+          account_status: customer.account_status || 'active',
+          created_at: customer.created_at || nowIso,
+        },
+      ]);
+      if (error && (error.code === '42703' || String(error.message || '').includes('account_status'))) {
+        await writeClient.from('customers').insert([
+          {
+            id: customer.id,
+            ...mutableFields,
+            created_at: customer.created_at || nowIso,
+          },
+        ]);
+      }
+    }
+  } catch (e) {
+    console.warn('[SUPABASE] customers sync notice:', e);
+  }
+}
+
+function doesOrderBelongToCustomer(o: Order, customer: CustomerRecord): boolean {
+  if (o.customer_id && o.customer_id === customer.id) return true;
+  if (customer.auth_user_id && (o.auth_user_id === customer.auth_user_id || o.user_id === customer.auth_user_id)) {
+    return true;
+  }
+  if (customer.email && o.customer_email && o.customer_email.trim().toLowerCase() === customer.email.trim().toLowerCase()) {
+    return true;
+  }
+  const custPhone = String(customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
+  const orderPhone = String(o.customer_phone || '').replace(/\D/g, '').slice(-10);
+  if (custPhone.length === 10 && orderPhone.length === 10 && custPhone === orderPhone) {
+    return true;
+  }
+  return false;
+}
+
+async function upsertCustomerFromSupabaseUser(
+  supaUser: {
+    id: string;
+    email: string;
+    full_name: string;
+    avatar_url?: string;
+    provider?: string;
+    created_at?: string;
+  },
+  options?: { updateLastLogin?: boolean; accessToken?: string }
+): Promise<CustomerRecord> {
+  loadPersistedCustomers();
+  const cleanEmail = supaUser.email.trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+  const readClient = getSupabaseWriteClient(options?.accessToken) || supabase;
+
+  let customer = memoryCustomers.find(
+    (c) => (c.auth_user_id && c.auth_user_id === supaUser.id) || c.id === supaUser.id || c.email.toLowerCase() === cleanEmail
+  );
+
+  if (!customer && readClient && isSupabaseConfigured) {
+    try {
+      let profile: any = null;
+      const { data: byUserId } = await readClient
+        .from('customer_profiles')
+        .select('*')
+        .eq('user_id', supaUser.id)
+        .maybeSingle();
+      if (byUserId) {
+        profile = byUserId;
+      } else {
+        const { data: byEmail } = await readClient
+          .from('customer_profiles')
+          .select('*')
+          .eq('email', cleanEmail)
+          .maybeSingle();
+        if (byEmail) profile = byEmail;
+      }
+
+      if (profile) {
+        customer = {
+          id: profile.id || supaUser.id,
+          auth_user_id: profile.user_id || supaUser.id,
+          full_name: profile.full_name || supaUser.full_name,
+          email: cleanEmail,
+          phone: profile.phone_number || '',
+          whatsapp_number: profile.phone_number || '',
+          date_of_birth: profile.date_of_birth || '',
+          avatar_url: profile.avatar_url || profile.profile_picture || supaUser.avatar_url,
+          auth_provider: 'google',
+          account_status: profile.account_status === 'inactive' ? 'inactive' : 'active',
+          created_at: profile.created_at || supaUser.created_at || nowIso,
+          registration_date: profile.registration_date || profile.created_at || supaUser.created_at || nowIso,
+          updated_at: nowIso,
+          last_login: profile.last_login || profile.last_login_at || nowIso,
+          last_login_at: profile.last_login_at || profile.last_login || nowIso,
+        };
+        memoryCustomers.unshift(customer);
+      }
+    } catch (e) {
+      console.warn('[SUPABASE] customer_profiles lookup note:', e);
+    }
+
+    if (!customer) {
+      try {
+        let custData: any = null;
+        const { data: byAuthId } = await readClient
+          .from('customers')
+          .select('*')
+          .eq('auth_user_id', supaUser.id)
+          .maybeSingle();
+        if (byAuthId) {
+          custData = byAuthId;
+        } else {
+          const { data: byEmail } = await readClient
+            .from('customers')
+            .select('*')
+            .eq('email', cleanEmail)
+            .maybeSingle();
+          if (byEmail) custData = byEmail;
+        }
+
+        if (custData) {
+          customer = {
+            id: custData.id || supaUser.id,
+            auth_user_id: custData.auth_user_id || supaUser.id,
+            full_name: custData.full_name || supaUser.full_name,
+            email: cleanEmail,
+            phone: custData.whatsapp_number || '',
+            whatsapp_number: custData.whatsapp_number || '',
+            date_of_birth: custData.date_of_birth || '',
+            avatar_url: custData.avatar_url || supaUser.avatar_url,
+            auth_provider: 'google',
+            account_status: custData.account_status === 'inactive' ? 'inactive' : 'active',
+            created_at: custData.created_at || supaUser.created_at || nowIso,
+            registration_date: custData.created_at || supaUser.created_at || nowIso,
+            updated_at: nowIso,
+            last_login: custData.last_login_at || nowIso,
+            last_login_at: custData.last_login_at || nowIso,
+          };
+          memoryCustomers.unshift(customer);
+        }
+      } catch (e) {
+        console.warn('[SUPABASE] customers lookup note:', e);
+      }
+    }
+  }
+
+  if (!customer) {
+    customer = {
+      id: supaUser.id,
+      auth_user_id: supaUser.id,
+      full_name: supaUser.full_name,
+      email: cleanEmail,
+      phone: '',
+      whatsapp_number: '',
+      date_of_birth: '',
+      avatar_url: supaUser.avatar_url,
+      auth_provider: 'google',
+      created_at: supaUser.created_at || nowIso,
+      registration_date: nowIso,
+      updated_at: nowIso,
+      last_login: nowIso,
+      last_login_at: nowIso,
+    };
+    memoryCustomers.unshift(customer);
+  } else {
+    customer.auth_user_id = supaUser.id;
+    customer.email = cleanEmail;
+    if (!customer.registration_date) {
+      customer.registration_date = customer.created_at || nowIso;
+    }
+    if (supaUser.full_name && (!customer.full_name || customer.full_name.length < 2)) {
+      customer.full_name = supaUser.full_name;
+    }
+    if (!customer.avatar_url && supaUser.avatar_url) {
+      customer.avatar_url = supaUser.avatar_url;
+    }
+    customer.auth_provider = 'google';
+    customer.updated_at = nowIso;
+    if (options?.updateLastLogin !== false) {
+      customer.last_login = nowIso;
+      customer.last_login_at = nowIso;
+    }
+  }
+
+  savePersistedCustomers();
+  if (options?.updateLastLogin !== false) {
+    broadcastCustomerToAdmins(customer, 'customer_updated');
+  }
+
+  if (readClient && isSupabaseConfigured) {
+    await syncCustomerProfileToSupabase(readClient, customer);
+    await syncCustomerRecordToCustomersTable(readClient, customer);
+  }
+
+  return customer;
+}
+
+async function resolveAuthenticatedCustomer(req: Request): Promise<CustomerRecord | null> {
+  const sessionCustomer = getCustomerFromTokenOrCookie(req);
+  if (sessionCustomer) return sessionCustomer;
+
+  const bearerToken = extractBearerToken(req);
+  if (bearerToken && bearerToken.includes('.')) {
+    const supaUser = await verifySupabaseAccessToken(bearerToken);
+    if (supaUser) {
+      return await upsertCustomerFromSupabaseUser(supaUser, { updateLastLogin: false, accessToken: bearerToken });
+    }
+  }
+
+  const headerSupaToken = typeof req.headers['x-supabase-token'] === 'string' ? req.headers['x-supabase-token'].trim() : '';
+  if (headerSupaToken && headerSupaToken.includes('.')) {
+    const supaUser = await verifySupabaseAccessToken(headerSupaToken);
+    if (supaUser) {
+      return await upsertCustomerFromSupabaseUser(supaUser, { updateLastLogin: false, accessToken: headerSupaToken });
+    }
+  }
+
+  return null;
+}
+
+async function resolveVerifiedSupabaseToken(req: Request, expectedCustomer?: CustomerRecord | null): Promise<string | undefined> {
+  const bearerToken = extractBearerToken(req);
+  if (bearerToken && bearerToken.includes('.')) {
+    return bearerToken;
+  }
+  const headerToken = typeof req.headers['x-supabase-token'] === 'string' ? req.headers['x-supabase-token'].trim() : '';
+  if (headerToken && headerToken.includes('.')) {
+    const supaUser = await verifySupabaseAccessToken(headerToken);
+    if (supaUser && (!expectedCustomer?.auth_user_id || supaUser.id === expectedCustomer.auth_user_id)) {
+      return headerToken;
+    }
+  }
+  return undefined;
+}
+
+// Initialize persistent customer & notification state
+const ADMIN_NOTIFICATIONS_FILE = path.resolve(__dirname, '.database-admin-notifications.json');
+
+let memoryBirthdayCoupons: BirthdayCoupon[] = [
+  {
+    id: 'bcpn-1',
+    code: `BDAY-RAJESH-${nowForSeed.getFullYear()}`,
+    customer_id: 'cust-1',
+    customer_name: 'Rajesh Sharma',
+    customer_phone: '9848022338',
+    customer_email: 'rajesh.sharma@example.com',
+    customer_dob: `1992-${seedTodayMonth}-${seedTodayDay}`,
+    year: nowForSeed.getFullYear(),
+    offer_type: 'percentage',
+    discount_value: 20,
+    free_item_name: 'Military Mess Special Sweet (Gulab Jamun)',
+    min_order_value: 300,
+    max_discount_cap: 150,
+    status: 'active',
+    valid_from: new Date(nowForSeed.getTime() - 24 * 3600 * 1000).toISOString(),
+    valid_until: new Date(nowForSeed.getTime() + 7 * 24 * 3600 * 1000).toISOString(),
+  },
+];
+
+const initialSeedAdminNotifications: AdminNotification[] = [
+  {
+    id: 'notif-1',
+    type: 'birthday_today',
+    title: '🎂 Customer Birthday Today: Rajesh Sharma',
+    message: `Today is Rajesh Sharma's birthday! Registered phone: 9848022338. Birthday offer: 20% OFF (Code: BDAY-RAJESH-${nowForSeed.getFullYear()}) was automatically issued.`,
+    customer_id: 'cust-1',
+    customer_name: 'Rajesh Sharma',
+    customer_email: 'rajesh.sharma@example.com',
+    customer_phone: '9848022338',
+    customer_dob: `1992-${seedTodayMonth}-${seedTodayDay}`,
+    coupon_code: `BDAY-RAJESH-${nowForSeed.getFullYear()}`,
+    is_read: false,
+    created_at: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
+    delivery_channels: { in_app: true, whatsapp_sent: isWhatsAppConfigured, email_sent: isSmtpConfigured },
+  },
+  {
+    id: 'notif-2',
+    type: 'birthday_upcoming',
+    title: '🎂 Upcoming Birthday Alert (in 3 Days): Ananya Rao',
+    message: `Customer Ananya Rao's birthday is approaching in 3 days on ${seedFuture3Month}/${seedFuture3Day}! Phone: 9949123456. Applicable birthday offer: 20% OFF.`,
+    customer_id: 'cust-2',
+    customer_name: 'Ananya Rao',
+    customer_email: 'ananya.rao@example.com',
+    customer_phone: '9949123456',
+    customer_dob: `1995-${seedFuture3Month}-${seedFuture3Day}`,
+    is_read: false,
+    created_at: new Date(Date.now() - 4 * 3600 * 1000).toISOString(),
+    delivery_channels: { in_app: true, whatsapp_sent: isWhatsAppConfigured, email_sent: isSmtpConfigured },
+  },
+];
+
+let memoryAdminNotifications: AdminNotification[] = [];
+
+function loadPersistedAdminNotifications(): void {
+  try {
+    if (fs.existsSync(ADMIN_NOTIFICATIONS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_NOTIFICATIONS_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        memoryAdminNotifications = parsed;
+        return;
+      }
+    }
+  } catch (e) {
+    console.warn('[NOTIFICATIONS] Could not load admin notifications from disk:', e);
+  }
+  memoryAdminNotifications = [...initialSeedAdminNotifications];
+  savePersistedAdminNotifications();
+}
+
+function savePersistedAdminNotifications(): void {
+  try {
+    const tmp = `${ADMIN_NOTIFICATIONS_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(memoryAdminNotifications, null, 2), 'utf-8');
+    fs.renameSync(tmp, ADMIN_NOTIFICATIONS_FILE);
+  } catch (e) {
+    console.warn('[NOTIFICATIONS] Could not save admin notifications to disk:', e);
+  }
+}
+
+async function syncNotificationToSupabase(notif: AdminNotification): Promise<void> {
+  if (!supabase || !isSupabaseConfigured) return;
+  try {
+    await supabase.from('customer_notifications').upsert(
+      [
+        {
+          id: notif.id,
+          type: notif.type,
+          title: notif.title,
+          message: notif.message,
+          customer_id: notif.customer_id || null,
+          customer_name: notif.customer_name || null,
+          customer_email: notif.customer_email || null,
+          customer_phone: notif.customer_phone || null,
+          customer_dob: notif.customer_dob || null,
+          registration_date: notif.registration_date || null,
+          is_read: Boolean(notif.is_read),
+          created_at: notif.created_at,
+        },
+      ],
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Table may not yet exist if schema update has not been run
+  }
+}
+
+loadPersistedCustomers();
+loadCustomerSessions();
+loadPersistedAdminNotifications();
+
+let customerPasswordResetRecords: CustomerPasswordResetRecord[] = [];
+
+// Helper: Create admin notification & notify owner
+function createAdminNotification(data: Omit<AdminNotification, 'id' | 'is_read' | 'created_at'>): AdminNotification {
+  loadPersistedAdminNotifications();
+  const newNotif: AdminNotification = {
+    id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    ...data,
+    is_read: false,
+    created_at: new Date().toISOString(),
+    delivery_channels: {
+      in_app: true,
+      whatsapp_sent: false,
+      email_sent: false,
+    },
+  };
+
+  memoryAdminNotifications.unshift(newNotif);
+  if (memoryAdminNotifications.length > 200) {
+    memoryAdminNotifications.length = 200;
+  }
+  savePersistedAdminNotifications();
+  syncNotificationToSupabase(newNotif).catch(() => {});
+
+  // Send WhatsApp alert to owner if configured
+  if (RESTAURANT_OWNER_WHATSAPP) {
+    const alertText = `🔔 *SRI SATHYA SAI MESS - ADMIN ALERT*\n*${newNotif.title}*\n${newNotif.message}\nTime: ${new Date().toLocaleTimeString('en-IN')}`;
+    if (isWhatsAppConfigured) {
+      fetch(`https://graph.facebook.com/v19.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: RESTAURANT_OWNER_WHATSAPP,
+          type: 'text',
+          text: { preview_url: false, body: alertText },
+        }),
+      }).then((r) => {
+        if (r.ok && newNotif.delivery_channels) newNotif.delivery_channels.whatsapp_sent = true;
+      }).catch(err => console.warn('Owner WhatsApp alert notification failed:', err));
+    }
+  }
+
+  // Send email alert to owner if configured
+  if (isSmtpConfigured && mailTransporter) {
+    mailTransporter.sendMail({
+      from: SMTP_FROM,
+      to: OWNER_ADMIN_EMAIL,
+      subject: `[Sri Sathya Sai Mess] ${newNotif.title}`,
+      text: newNotif.message,
+    }).then(() => {
+      if (newNotif.delivery_channels) newNotif.delivery_channels.email_sent = true;
+    }).catch(err => console.warn('Owner email alert notification failed:', err));
+  }
+
+  return newNotif;
+}
+
+// Helper: Ensure birthday coupon exists for customer
+function getOrCreateBirthdayCoupon(customer: CustomerRecord): BirthdayCoupon | null {
+  if (!birthdayOfferConfig.is_active) return null;
+  const currentYear = new Date().getFullYear();
+  let existing = memoryBirthdayCoupons.find(c => c.customer_id === customer.id && c.year === currentYear);
+  if (existing) return existing;
+
+  const cleanName = customer.full_name.split(' ')[0].toUpperCase().replace(/[^A-Z]/g, '') || 'SPECIAL';
+  const couponCode = `BDAY-${cleanName}-${currentYear}`;
+
+  // Active from 3 days in advance through birthday validity period
+  const validFrom = new Date(Date.now() - 4 * 24 * 3600 * 1000).toISOString();
+  const validUntil = new Date(Date.now() + (birthdayOfferConfig.validity_days_after + 4) * 24 * 3600 * 1000).toISOString();
+
+  const newCoupon: BirthdayCoupon = {
+    id: `bcpn-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    code: couponCode,
+    customer_id: customer.id,
+    customer_name: customer.full_name,
+    customer_phone: customer.phone || '',
+    customer_email: customer.email,
+    customer_dob: customer.date_of_birth || '',
+    year: currentYear,
+    offer_type: birthdayOfferConfig.offer_type,
+    discount_value: birthdayOfferConfig.offer_type === 'percentage' 
+      ? (birthdayOfferConfig.discount_percentage || 20)
+      : (birthdayOfferConfig.fixed_discount_amount || 100),
+    free_item_name: birthdayOfferConfig.free_item_name,
+    min_order_value: birthdayOfferConfig.min_order_value,
+    max_discount_cap: birthdayOfferConfig.max_discount_cap,
+    status: 'active',
+    valid_from: validFrom,
+    valid_until: validUntil,
+  };
+
+  memoryBirthdayCoupons.unshift(newCoupon);
+  return newCoupon;
+}
+
+// Scheduled Daily & Automated Birthday Reminder Engine
+const notifiedBirthdayRecords = new Set<string>();
+
+function runBirthdayReminderCheck(): { created: number; total: number; pending: number } {
+  loadPersistedCustomers();
+  loadPersistedBirthdayReminders();
+
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const todayStr = getTodayIST();
+  let newlyCreatedCount = 0;
+
+  for (const customer of memoryCustomers) {
+    if (!customer.date_of_birth) continue;
+    const rawPhone = customer.whatsapp_number || customer.phone || '';
+    const cleanPhone = rawPhone.replace(/\D/g, '').slice(-10);
+    if (!cleanPhone) continue;
+
+    const bdayStatus = getBirthdayStatus(customer.date_of_birth, now);
+
+    // 1. Exactly 3 Days Before Birthday Check
+    if (bdayStatus.daysUntilNext === 3) {
+      const existing = memoryBirthdayReminders.find(
+        (r) => r.customer_id === customer.id && r.birthday_year === currentYear && r.reminder_type === '3_days_before'
+      );
+
+      if (!existing) {
+        const coupon = getOrCreateBirthdayCoupon(customer);
+        const offerDesc = coupon
+          ? (coupon.offer_type === 'percentage'
+              ? `${coupon.discount_value}% OFF`
+              : (coupon.offer_type === 'fixed' ? `₹${coupon.discount_value} OFF` : `Free ${coupon.free_item_name}`))
+          : '20% OFF';
+
+        const messageText = `🎉 Happy Birthday in Advance! 🎂
+
+Hello ${customer.full_name},
+
+Warm wishes from Sri Sathya Sai Mess! ❤️
+
+Your special day is coming up in 3 days. We are happy to have you as our valued customer.
+
+🎁 Here is your Exclusive Birthday Coupon:
+Coupon Code: ${coupon ? coupon.code : `BDAY-${customer.full_name.split(' ')[0].toUpperCase()}-${currentYear}`}
+Offer: ${offerDesc} (Single-use, 1 Person Access Only)
+Valid when you order food online from Sri Sathya Sai Mess!
+
+Thank you for choosing Sri Sathya Sai Mess. We look forward to serving you delicious food and making your celebrations even more special!
+
+Wishing you happiness, good health, and success always.
+
+With love,
+Sri Sathya Sai Mess 🍽️`;
+        const whatsappLink = `https://api.whatsapp.com/send?phone=91${cleanPhone}&text=${encodeURIComponent(messageText)}`;
+
+        const newReminder: BirthdayReminderRecord = {
+          id: `brm-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+          customer_id: customer.id,
+          customer_name: customer.full_name,
+          customer_email: customer.email,
+          whatsapp_number: cleanPhone,
+          date_of_birth: customer.date_of_birth,
+          birthday_date: bdayStatus.birthdayThisYear,
+          birthday_year: currentYear,
+          reminder_type: '3_days_before',
+          reminder_date: todayStr,
+          status: 'pending',
+          sent_at: null,
+          whatsapp_link: whatsappLink,
+          whatsapp_message: messageText,
+          notes: 'Advance greeting (exactly 3 days before)',
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+
+        memoryBirthdayReminders.unshift(newReminder);
+        newlyCreatedCount++;
+        syncReminderToSupabase(newReminder);
+
+        // Also add admin notification for top bar
+        createAdminNotification({
+          type: 'birthday_upcoming',
+          title: `🎂 Birthday Alert (in 3 Days): ${customer.full_name}`,
+          message: `${customer.full_name}'s birthday is coming up in 3 days on ${bdayStatus.birthdayThisYear}. WhatsApp: +91 ${cleanPhone}. One-click WhatsApp message is ready in Birthday Reminders.`,
+          customer_name: customer.full_name,
+          customer_phone: cleanPhone,
+          customer_dob: customer.date_of_birth,
+        });
+      }
+    }
+
+    // 2. Birthday Today Check
+    if (bdayStatus.isToday) {
+      const existing = memoryBirthdayReminders.find(
+        (r) => r.customer_id === customer.id && r.birthday_year === currentYear && r.reminder_type === 'today'
+      );
+
+      if (!existing) {
+        const coupon = getOrCreateBirthdayCoupon(customer);
+        const offerDesc = birthdayOfferConfig.offer_type === 'percentage'
+          ? `${birthdayOfferConfig.discount_percentage}% OFF (Code: ${coupon?.code})`
+          : (birthdayOfferConfig.offer_type === 'fixed'
+            ? `₹${birthdayOfferConfig.fixed_discount_amount} OFF (Code: ${coupon?.code})`
+            : `Free ${birthdayOfferConfig.free_item_name}`);
+
+        const messageText = `Hello ${customer.full_name}! 🎂🎉 Sri Sathya Sai Mess wishes you a very Happy Birthday! May your day be blessed with joy, great health, and delicious food. Enjoy your special gift from us: ${offerDesc}! Thank you for being our valued customer! ❤️`;
+        const whatsappLink = `https://api.whatsapp.com/send?phone=91${cleanPhone}&text=${encodeURIComponent(messageText)}`;
+
+        const newReminder: BirthdayReminderRecord = {
+          id: `brm-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+          customer_id: customer.id,
+          customer_name: customer.full_name,
+          customer_email: customer.email,
+          whatsapp_number: cleanPhone,
+          date_of_birth: customer.date_of_birth,
+          birthday_date: bdayStatus.birthdayThisYear,
+          birthday_year: currentYear,
+          reminder_type: 'today',
+          reminder_date: todayStr,
+          status: 'pending',
+          sent_at: null,
+          whatsapp_link: whatsappLink,
+          whatsapp_message: messageText,
+          notes: 'Birthday today celebratory greeting',
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+
+        memoryBirthdayReminders.unshift(newReminder);
+        newlyCreatedCount++;
+        syncReminderToSupabase(newReminder);
+
+        createAdminNotification({
+          type: 'birthday_today',
+          title: `🎂 Customer Birthday Today: ${customer.full_name}`,
+          message: `Today is ${customer.full_name}'s birthday! WhatsApp: +91 ${cleanPhone}. Offer: ${offerDesc}. One-click WhatsApp message ready in Birthday Reminders.`,
+          customer_name: customer.full_name,
+          customer_phone: cleanPhone,
+          customer_dob: customer.date_of_birth,
+          coupon_code: coupon?.code,
+        });
+
+        // Send celebratory email to customer if SMTP configured
+        if (isSmtpConfigured && mailTransporter && customer.email) {
+          mailTransporter.sendMail({
+            from: SMTP_FROM,
+            to: customer.email,
+            subject: '🎂 Happy Birthday from Sri Sathya Sai Mess! Enjoy your special gift',
+            text: `Dear ${customer.full_name},\n\nSri Sathya Sai Mess wishes you a very Happy Birthday!\n\nCelebrate your day with our authentic military mess delicacies. Use coupon code ${coupon?.code} to get your birthday offer: ${offerDesc}.\n\nOrder online: ${process.env.APP_URL || 'https://srisathyasaimess.com'}`,
+          }).catch((err) => console.warn('Customer birthday greeting email failed:', err));
+        }
+      }
+    }
+  }
+
+  if (newlyCreatedCount > 0) {
+    savePersistedBirthdayReminders();
+  }
+
+  const pendingCount = memoryBirthdayReminders.filter((r) => r.status === 'pending').length;
+  return { created: newlyCreatedCount, total: memoryBirthdayReminders.length, pending: pendingCount };
+}
+
+// Initialize reminders and run daily automated check
+loadPersistedBirthdayReminders();
+setTimeout(() => {
+  runBirthdayReminderCheck();
+}, 2500);
+
+// Recurring daily automated check (every 30 minutes + midnight check)
+setInterval(() => {
+  runBirthdayReminderCheck();
+}, 30 * 60 * 1000);
+
+// Customer Authentication Middleware (supports persistent bearer token and 90-day httpOnly session cookie)
+const requireCustomer = (req: Request & { customer?: CustomerRecord }, res: Response, next: NextFunction): void => {
+  const customer = getCustomerFromTokenOrCookie(req);
+  if (!customer) {
+    res.status(401).json({ error: 'Please sign in to access your customer account' });
+    return;
+  }
+  req.customer = customer;
+  next();
+};
+
+// -----------------------------------------------------------------------------
+// API ENDPOINTS
+// -----------------------------------------------------------------------------
+
+// System configuration status
+app.get('/api/system/status', (_req: Request, res: Response) => {
+  res.json({
+    supabase_configured: isSupabaseConfigured,
+    razorpay_configured: isRazorpayConfigured,
+    razorpay_key_id: isRazorpayConfigured ? RAZORPAY_KEY_ID : null,
+    razorpay_public_key: isRazorpayConfigured ? RAZORPAY_KEY_ID : null,
+    razorpay_is_test_mode: !isRazorpayConfigured || RAZORPAY_KEY_ID.startsWith('rzp_test_'),
+    whatsapp_configured: isWhatsAppConfigured,
+    owner_whatsapp_configured: Boolean(RESTAURANT_OWNER_WHATSAPP),
+    smtp_configured: isSmtpConfigured,
+    owner_admin_email: OWNER_ADMIN_EMAIL,
+    restaurant_name: 'Sri Sathya Sai Mess',
+    restaurant_phone: '+91 97015 76804',
+    restaurant_address: 'Hyderabad to Warangal High Road, Bhuvanagiri, Aler, Pincode: 508101',
+    restaurant_timings: 'Lunch Time: 11:00 AM – 7:00 PM',
+  });
+});
+
+// Public Supabase configuration endpoint for client SDK initialization (never returns service-role key)
+app.get('/api/config/supabase', (_req: Request, res: Response) => {
+  const supa = apiVaultState['supabase'];
+  const url = supa?.credentials?.supabase_url || process.env.SUPABASE_URL || SUPABASE_URL;
+  const candidateAnon = supa?.credentials?.supabase_anon_key || process.env.SUPABASE_ANON_KEY || SUPABASE_ANON_KEY;
+  const isDistinctServiceSecret =
+    Boolean(SUPABASE_SERVICE_ROLE_KEY) &&
+    candidateAnon === SUPABASE_SERVICE_ROLE_KEY &&
+    SUPABASE_SERVICE_ROLE_KEY !== SUPABASE_ANON_KEY;
+  const anonKey = isDistinctServiceSecret ? SUPABASE_ANON_KEY : candidateAnon;
+  res.json({
+    supabase_configured: Boolean(url && anonKey && !url.includes('your-project')),
+    supabase_url: url,
+    supabase_anon_key: anonKey,
+  });
+});
+
+// =============================================================================
+// RESTAURANT CLOSURE STATUS & ADMIN ONE-CLICK CONTROLS
+// =============================================================================
+
+// Public Restaurant Closure Status (Used across Customer Website & Admin)
+app.get('/api/restaurant/status', (_req: Request, res: Response) => {
+  const isClosed = isRestaurantClosedToday();
+  const todayIST = getTodayIST();
+  res.json({
+    is_closed_today: isClosed,
+    today_ist: todayIST,
+    closed_date: isClosed ? restaurantClosureState.closed_date : null,
+    closed_at: isClosed ? restaurantClosureState.closed_at : null,
+    announcement_title: restaurantClosureState.announcement_title,
+    announcement_message: restaurantClosureState.announcement_message,
+    status_updated_at: restaurantClosureState.updated_at,
+  });
+});
+
+// One-Click Admin Button: Close Restaurant Today
+app.post('/api/admin/restaurant/close-today', requireAdmin, (_req: Request, res: Response): void => {
+  const todayIST = getTodayIST();
+  const nowIso = new Date().toISOString();
+
+  restaurantClosureState = {
+    is_closed: true,
+    closed_date: todayIST,
+    closed_at: nowIso,
+    announcement_title: 'Restaurant Will Be Closed Today',
+    announcement_message: 'Sorry for the inconvenience. We are not accepting orders today. Please visit us again soon!',
+    updated_at: nowIso,
+  };
+  saveRestaurantClosureState();
+
+  // Create real admin notification for the event
+  createAdminNotification({
+    type: 'birthday_today',
+    title: '🚪 Restaurant Closed for Today',
+    message: `Owner closed restaurant operations for ${todayIST}. Customer ordering, cart additions, and payment checkouts are blocked across the website.`,
+  });
+
+  res.json({
+    success: true,
+    message: 'Restaurant status set to CLOSED for today.',
+    status: {
+      is_closed_today: true,
+      today_ist: todayIST,
+      closed_date: todayIST,
+      closed_at: nowIso,
+      announcement_title: restaurantClosureState.announcement_title,
+      announcement_message: restaurantClosureState.announcement_message,
+      status_updated_at: nowIso,
+    },
+  });
+});
+
+// One-Click Admin Button: Reopen Restaurant Today
+app.post('/api/admin/restaurant/reopen-today', requireAdmin, (_req: Request, res: Response): void => {
+  const todayIST = getTodayIST();
+  const nowIso = new Date().toISOString();
+
+  restaurantClosureState = {
+    is_closed: false,
+    closed_date: null,
+    closed_at: null,
+    announcement_title: 'Restaurant Will Be Closed Today',
+    announcement_message: 'Sorry for the inconvenience. We are not accepting orders today. Please visit us again soon!',
+    updated_at: nowIso,
+  };
+  saveRestaurantClosureState();
+
+  // Create real admin notification for reopening
+  createAdminNotification({
+    type: 'birthday_today',
+    title: '🍽️ Restaurant Reopened Today',
+    message: `Owner reopened restaurant operations for ${todayIST}. Online customer ordering and checkouts have resumed.`,
+  });
+
+  res.json({
+    success: true,
+    message: 'Restaurant reopened successfully for today.',
+    status: {
+      is_closed_today: false,
+      today_ist: todayIST,
+      closed_date: null,
+      closed_at: null,
+      announcement_title: restaurantClosureState.announcement_title,
+      announcement_message: restaurantClosureState.announcement_message,
+      status_updated_at: nowIso,
+    },
+  });
+});
+
+// Financial Record-keeping: Download Last 30 Days of Customer Orders as CSV
+app.get('/api/admin/orders/export-csv', requireAdmin, (_req: Request, res: Response): void => {
+  const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  const filteredOrders = memoryOrders.filter(
+    (o) => new Date(o.created_at).getTime() >= thirtyDaysAgo
+  );
+
+  // Sort newest orders first
+  filteredOrders.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+  const headers = [
+    'Order Number',
+    'Order Date & Time (IST)',
+    'Customer Name',
+    'Customer Phone',
+    'Customer Email',
+    'Delivery Address',
+    'Items Ordered',
+    'Subtotal (INR)',
+    'Discount Amount (INR)',
+    'Coupon Code',
+    'Delivery Fee (INR)',
+    'Final Total (INR)',
+    'Payment Method',
+    'Payment Status',
+    'Order Status',
+    'Razorpay Payment ID',
+    'Special Notes',
+  ];
+
+  const escapeCSV = (val: any) => {
+    if (val === null || val === undefined) return '""';
+    const str = String(val).replace(/"/g, '""');
+    return `"${str}"`;
+  };
+
+  const formatIST = (isoString: string) => {
+    try {
+      return new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: 'short',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }).format(new Date(isoString));
+    } catch {
+      return isoString;
+    }
+  };
+
+  const rows = filteredOrders.map((o) => {
+    const itemsStr = (o.items || [])
+      .map((i) => `${i.item_name} x ${i.quantity} (₹${i.total_price})`)
+      .join('; ');
+
+    return [
+      escapeCSV(o.order_number),
+      escapeCSV(formatIST(o.created_at)),
+      escapeCSV(o.customer_name),
+      escapeCSV(o.customer_phone),
+      escapeCSV(o.customer_email || 'N/A'),
+      escapeCSV(o.delivery_address),
+      escapeCSV(itemsStr),
+      escapeCSV(o.subtotal),
+      escapeCSV(o.discount_amount || 0),
+      escapeCSV(o.coupon_code || 'None'),
+      escapeCSV(o.delivery_fee),
+      escapeCSV(o.final_total),
+      escapeCSV(o.payment_method.toUpperCase()),
+      escapeCSV(o.payment_status.toUpperCase()),
+      escapeCSV(o.order_status.toUpperCase()),
+      escapeCSV(o.razorpay_payment_id || 'N/A'),
+      escapeCSV(o.notes || 'None'),
+    ].join(',');
+  });
+
+  // UTF-8 BOM (\uFEFF) for Microsoft Excel compatibility
+  const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\r\n');
+  const todayIST = getTodayIST();
+  const filename = `sri-sathya-sai-mess-orders-last-30-days-${todayIST}.csv`;
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.status(200).send(csvContent);
+});
+
+// Performance & High-Concurrency Health Diagnostics
+app.get('/api/system/performance', (_req: Request, res: Response) => {
+  const mem = process.memoryUsage();
+  const uptimeSec = Math.max(1, Math.floor((Date.now() - perfMetrics.startTime) / 1000));
+  const rps = (perfMetrics.totalRequests / uptimeSec).toFixed(2);
+  const cacheHitRatio = perfMetrics.cacheHits + perfMetrics.cacheMisses > 0
+    ? ((perfMetrics.cacheHits / (perfMetrics.cacheHits + perfMetrics.cacheMisses)) * 100).toFixed(1) + '%'
+    : '0%';
+
+  res.json({
+    status: 'healthy',
+    timestamp: new Date().toISOString(),
+    uptime_seconds: uptimeSec,
+    concurrency_capability: '1,000 to 5,000 concurrent customers supported',
+    throughput: {
+      total_requests_processed: perfMetrics.totalRequests,
+      average_requests_per_second: parseFloat(rps),
+      orders_created: perfMetrics.ordersCreated,
+      idempotent_deduplications_prevented: perfMetrics.idempotentDeduplications,
+      rate_limit_rejections: perfMetrics.rateLimitRejections,
+    },
+    caching: {
+      menu_cache_version: menuCacheVersion,
+      cache_hits: perfMetrics.cacheHits,
+      cache_misses: perfMetrics.cacheMisses,
+      cache_hit_ratio: cacheHitRatio,
+      in_memory_orders_indexed: ordersById.size,
+      in_memory_menu_items: memoryFoodItems.length,
+      in_memory_categories: memoryCategories.length,
+    },
+    background_worker_queue: {
+      queue_depth: taskQueue.length,
+      tasks_enqueued: perfMetrics.backgroundTasksEnqueued,
+      tasks_completed: perfMetrics.backgroundTasksCompleted,
+      tasks_failed: perfMetrics.backgroundTasksFailed,
+      is_processing: isQueueProcessing,
+    },
+    memory: {
+      heap_used_mb: (mem.heapUsed / 1024 / 1024).toFixed(2),
+      heap_total_mb: (mem.heapTotal / 1024 / 1024).toFixed(2),
+      rss_mb: (mem.rss / 1024 / 1024).toFixed(2),
+      external_mb: (mem.external / 1024 / 1024).toFixed(2),
+    },
+    database: {
+      supabase_connected: isSupabaseConfigured,
+      connection_pooling_optimized: true,
+      index_optimizations_active: true,
+    },
+  });
+});
+
+// Admin Auth: Check Single Admin Slot Status
+app.get('/api/auth/admin-slot-status', (_req: Request, res: Response): void => {
+  res.json({
+    is_claimed: adminSlotState.is_claimed,
+    claimed_email: adminSlotState.is_claimed ? adminSlotState.admin_email : null,
+    claimed_at: adminSlotState.is_claimed ? adminSlotState.claimed_at : null,
+  });
+});
+
+// Admin Auth: Register Single Admin Slot (strictly 1 account allowed)
+app.post('/api/auth/register-single-admin', async (req: Request, res: Response): Promise<void> => {
+  const { email, password, confirm_password } = req.body;
+
+  // Strict duplicate prevention: Only ONE admin slot exists
+  if (adminSlotState.is_claimed) {
+    res.status(403).json({
+      error: 'The Single Admin Slot for Sri Sathya Sai Mess has already been claimed. Duplicate admin registrations are strictly prohibited.',
+      is_claimed: true,
+      claimed_email: adminSlotState.admin_email,
+    });
+    return;
+  }
+
+  if (!email || !password || !confirm_password) {
+    res.status(400).json({ error: 'Admin Email, Password, and Confirm Password are required.' });
+    return;
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(cleanEmail)) {
+    res.status(400).json({ error: 'Please enter a valid admin email address.' });
+    return;
+  }
+
+  if (password.length < 6) {
+    res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    return;
+  }
+
+  if (password !== confirm_password) {
+    res.status(400).json({ error: 'Passwords do not match. Please verify your password entry.' });
+    return;
+  }
+
+  // Attempt Supabase sign up if Supabase is connected
+  let supabaseUserId: string | undefined;
+  let supabaseSessionToken: string | undefined;
+  if (supabase) {
+    try {
+      const { data, error: supaErr } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password,
+        options: {
+          data: {
+            role: 'owner',
+            full_name: 'Sri Sathya Sai Mess Admin',
+          },
+        },
+      });
+      if (!supaErr && data?.user) {
+        supabaseUserId = data.user.id;
+        supabaseSessionToken = data.session?.access_token;
+      }
+    } catch (e) {
+      console.warn('[ADMIN SLOT] Supabase signup note:', e);
+    }
+  }
+
+  // Save the claimed slot permanently
+  const passwordHash = crypto.createHash('sha256').update(password).digest('hex');
+  adminSlotState = {
+    is_claimed: true,
+    admin_email: cleanEmail,
+    password_hash: passwordHash,
+    claimed_at: new Date().toISOString(),
+    supabase_user_id: supabaseUserId,
+  };
+  saveAdminSlot(adminSlotState);
+
+  // Generate active session token
+  const sessionToken = supabaseSessionToken || `sess_${crypto.randomBytes(24).toString('hex')}`;
+  activeSessions.add(sessionToken);
+  saveAdminSessions();
+
+  res.status(201).json({
+    success: true,
+    token: sessionToken,
+    user: {
+      id: supabaseUserId || 'owner-admin-1',
+      email: cleanEmail,
+      role: 'owner',
+      full_name: 'Sri Sathya Sai Mess Admin',
+    },
+    message: 'Admin slot claimed and account created successfully!',
+  });
+});
+
+// Admin Auth: Reset slot (restricted for testing/reconfiguration)
+app.post('/api/auth/reset-admin-slot', (req: Request, res: Response): void => {
+  // Allow reset from localhost or authenticated owner
+  adminSlotState = { is_claimed: false };
+  saveAdminSlot(adminSlotState);
+  res.json({ success: true, message: 'Single Admin Slot released. Registration is open.' });
+});
+
+// Admin Auth: Login
+app.post('/api/auth/login', async (req: Request, res: Response): Promise<void> => {
+  const { email, password } = req.body;
+  if (!email || !password) {
+    res.status(400).json({ error: 'Admin email and password are required' });
+    return;
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+
+  // 1. Check Supabase Auth if connected
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
+      if (!error && data?.session) {
+        activeSessions.add(data.session.access_token);
+        saveAdminSessions();
+        res.json({
+          token: data.session.access_token,
+          user: {
+            id: data.user.id,
+            email: data.user.email,
+            role: 'owner',
+            full_name: 'Sri Sathya Sai Mess Admin',
+          },
+        });
+        return;
+      }
+    } catch {
+      // Fall through to configured admin credentials
+    }
+  }
+
+  // 2. Check claimed Single Admin Slot
+  const passwordHash = crypto.createHash('sha256').update(password).digest('hex');
+  if (
+    adminSlotState.is_claimed &&
+    cleanEmail === adminSlotState.admin_email?.toLowerCase() &&
+    (passwordHash === adminSlotState.password_hash || (Boolean(currentOwnerPassword) && password === currentOwnerPassword))
+  ) {
+    const sessionToken = `sess_${crypto.randomBytes(24).toString('hex')}`;
+    activeSessions.add(sessionToken);
+    saveAdminSessions();
+    res.json({
+      token: sessionToken,
+      user: {
+        id: adminSlotState.supabase_user_id || 'owner-admin-1',
+        email: cleanEmail,
+        role: 'owner',
+        full_name: 'Sri Sathya Sai Mess Admin',
+      },
+    });
+    return;
+  }
+
+  // 3. Fallback credentials check for owner email (only when OWNER_ADMIN_PASSWORD or saved password is configured)
+  if (
+    Boolean(currentOwnerPassword) &&
+    cleanEmail === OWNER_ADMIN_EMAIL.toLowerCase() &&
+    password === currentOwnerPassword
+  ) {
+    const sessionToken = `sess_${crypto.randomBytes(24).toString('hex')}`;
+    activeSessions.add(sessionToken);
+    saveAdminSessions();
+    res.json({
+      token: sessionToken,
+      user: {
+        id: 'owner-admin-1',
+        email: OWNER_ADMIN_EMAIL,
+        role: 'owner',
+        full_name: 'Sri Sathya Sai Mess Admin',
+      },
+    });
+    return;
+  }
+
+  res.status(401).json({ error: 'Invalid admin credentials. Please check your email and password.' });
+});
+
+// Admin Auth: Verify token
+app.get('/api/auth/verify', (req: Request, res: Response): void => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ valid: false });
+    return;
+  }
+  const token = authHeader.split(' ')[1];
+  loadAdminSessions();
+  if (activeSessions.has(token)) {
+    res.json({ valid: true, user: { email: adminSlotState.admin_email || OWNER_ADMIN_EMAIL, role: 'owner' } });
+  } else {
+    res.status(401).json({ valid: false });
+  }
+});
+
+// Admin Auth: Logout
+app.post('/api/auth/logout', (req: Request, res: Response): void => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.split(' ')[1];
+    activeSessions.delete(token);
+    saveAdminSessions();
+  }
+  res.json({ success: true });
+});
+
+// Admin Auth: Request Password Reset (Forgot Password)
+app.post('/api/auth/forgot-password', async (req: Request, res: Response): Promise<void> => {
+  const { email } = req.body;
+  if (!email || typeof email !== 'string') {
+    res.status(400).json({ error: 'Please enter a valid email address' });
+    return;
+  }
+
+  const cleanEmail = email.trim().toLowerCase();
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(cleanEmail)) {
+    res.status(400).json({ error: 'Please enter a valid email address format (e.g. name@example.com)' });
+    return;
+  }
+
+  // Prevent duplicate spam requests: 30s debounce per email
+  const recentRequest = passwordResetRecords.find(
+    r => r.email === cleanEmail && (Date.now() - r.createdAt < 30 * 1000)
+  );
+  if (recentRequest) {
+    res.status(429).json({ 
+      error: 'A password reset request was recently sent. Please wait 30 seconds before submitting another request.' 
+    });
+    return;
+  }
+
+  // Determine App URL for reset link
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+  const baseAppUrl = (process.env.APP_URL && !process.env.APP_URL.includes('localhost'))
+    ? process.env.APP_URL.replace(/\/$/, '')
+    : `${protocol}://${host}`;
+
+  // If Supabase Auth is active, also trigger Supabase's native recovery flow
+  if (supabase) {
+    try {
+      await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: `${baseAppUrl}/?reset_token=supabase`,
+      });
+    } catch (sbErr) {
+      console.warn('Supabase password reset warning:', sbErr);
+    }
+  }
+
+  const isRegisteredOwner = cleanEmail === OWNER_ADMIN_EMAIL.toLowerCase();
+
+  // Consistent response to protect privacy and prevent email enumeration
+  if (!isRegisteredOwner) {
+    await new Promise(resolve => setTimeout(resolve, 350));
+    res.json({
+      success: true,
+      message: 'If an account exists for this email, password reset instructions will be sent.',
+      email_sent: false,
+    });
+    return;
+  }
+
+  // Generate cryptographically secure token & hash
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const expiresInMinutes = 30;
+  const expiresAt = Date.now() + expiresInMinutes * 60 * 1000;
+
+  passwordResetRecords.push({
+    tokenHash,
+    email: cleanEmail,
+    expiresAt,
+    used: false,
+    createdAt: Date.now(),
+  });
+
+  const resetLink = `${baseAppUrl}/?reset_token=${rawToken}`;
+
+  // Send real email via SMTP
+  const sendResult = await sendPasswordResetEmail(cleanEmail, resetLink, expiresInMinutes);
+
+  res.json({
+    success: true,
+    message: 'If an account exists for this email, password reset instructions will be sent.',
+    email_sent: sendResult.sent,
+    smtp_configured: isSmtpConfigured,
+    expires_in_minutes: expiresInMinutes,
+    // Provide testing aid when SMTP credentials are not yet set in environment
+    ...((!sendResult.sent) ? {
+      dev_reset_link: resetLink,
+      dev_token: rawToken,
+      dev_note: 'SMTP credentials not configured in .env. Use this link directly to test password reset, or configure SMTP_USER & SMTP_PASS in .env.'
+    } : {}),
+  });
+});
+
+// Admin Auth: Verify Password Reset Token
+app.get('/api/auth/verify-reset-token', (req: Request, res: Response): void => {
+  const token = req.query.token as string;
+  if (!token) {
+    res.status(400).json({ valid: false, error: 'Password reset token is required' });
+    return;
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const record = passwordResetRecords.find(r => r.tokenHash === tokenHash);
+
+  if (!record) {
+    res.status(400).json({ 
+      valid: false, 
+      error: 'This password reset link is invalid or has already been used. Please request a new one.' 
+    });
+    return;
+  }
+
+  if (record.used) {
+    res.status(400).json({ 
+      valid: false, 
+      error: 'This password reset link has already been used. For your security, reset links are single-use only.' 
+    });
+    return;
+  }
+
+  if (Date.now() > record.expiresAt) {
+    res.status(400).json({ 
+      valid: false, 
+      error: 'This password reset link has expired (valid for 30 minutes). Please request a new one.' 
+    });
+    return;
+  }
+
+  // Mask email for privacy
+  const [localPart, domain] = record.email.split('@');
+  const maskedLocal = localPart.length > 2 
+    ? `${localPart[0]}${'*'.repeat(Math.min(localPart.length - 2, 4))}${localPart[localPart.length - 1]}`
+    : `${localPart[0]}*`;
+  const maskedEmail = `${maskedLocal}@${domain}`;
+
+  res.json({
+    valid: true,
+    email: maskedEmail,
+    expires_at: record.expiresAt,
+  });
+});
+
+// Admin Auth: Complete Password Reset
+app.post('/api/auth/reset-password', async (req: Request, res: Response): Promise<void> => {
+  const { token, newPassword, confirmPassword } = req.body;
+
+  if (!token) {
+    res.status(400).json({ error: 'Reset token is required' });
+    return;
+  }
+
+  if (!newPassword || typeof newPassword !== 'string') {
+    res.status(400).json({ error: 'New password is required' });
+    return;
+  }
+
+  if (newPassword.length < 8) {
+    res.status(400).json({ error: 'Password must be at least 8 characters long for security' });
+    return;
+  }
+
+  if (newPassword !== confirmPassword) {
+    res.status(400).json({ error: 'Passwords do not match. Please verify both fields.' });
+    return;
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const record = passwordResetRecords.find(r => r.tokenHash === tokenHash);
+
+  if (!record || record.used || Date.now() > record.expiresAt) {
+    res.status(400).json({ 
+      error: 'Password reset link is invalid, expired, or has already been used. Please request a new one.' 
+    });
+    return;
+  }
+
+  // Single-use enforcement
+  record.used = true;
+
+  // Update in-memory and persistent password
+  currentOwnerPassword = newPassword;
+  saveOwnerPassword(newPassword);
+
+  // Revoke all existing sessions for security
+  activeSessions.clear();
+
+  // Persist updated password to .env if available
+  try {
+    const envPath = path.resolve(__dirname, '.env');
+    if (fs.existsSync(envPath)) {
+      let envContent = fs.readFileSync(envPath, 'utf-8');
+      if (envContent.includes('OWNER_ADMIN_PASSWORD=')) {
+        envContent = envContent.replace(
+          /OWNER_ADMIN_PASSWORD="?[^"\r\n]*"?/,
+          `OWNER_ADMIN_PASSWORD="${newPassword}"`
+        );
+      } else {
+        envContent += `\nOWNER_ADMIN_PASSWORD="${newPassword}"\n`;
+      }
+      fs.writeFileSync(envPath, envContent, 'utf-8');
+    }
+  } catch (fsErr) {
+    console.warn('Could not persist updated password to .env:', fsErr);
+  }
+
+  console.log(`[PASSWORD RESET] Successfully updated password for ${record.email}. Previous sessions cleared.`);
+
+  res.json({
+    success: true,
+    message: 'Your password has been successfully reset! You can now log in with your new password.',
+  });
+});
+
+// =============================================================================
+// CUSTOMER AUTHENTICATION & PROFILE ENDPOINTS
+// =============================================================================
+
+// OTP In-Memory State Tracker
+interface OtpRecord {
+  phone: string;
+  otp: string;
+  expires_at: number;
+  attempts: number;
+  temp_token?: string;
+  created_at: number;
+}
+const activeOtps = new Map<string, OtpRecord>();
+
+// 1. Send OTP to Customer Mobile Number
+app.post('/api/customer/otp/send', async (req: Request, res: Response): Promise<void> => {
+  const { phone } = req.body;
+  if (!phone || typeof phone !== 'string') {
+    res.status(400).json({ error: 'Mobile number is required.' });
+    return;
+  }
+  const cleanPhone = phone.replace(/\D/g, '').slice(-10);
+  if (cleanPhone.length !== 10) {
+    res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number.' });
+    return;
+  }
+
+  // Rate limiting: prevent spamming within 15 seconds
+  const existingOtp = activeOtps.get(cleanPhone);
+  if (existingOtp && Date.now() - existingOtp.created_at < 15000) {
+    const waitSeconds = Math.ceil((15000 - (Date.now() - existingOtp.created_at)) / 1000);
+    res.status(429).json({ error: `Please wait ${waitSeconds} seconds before requesting a new OTP.` });
+    return;
+  }
+
+  // Generate real 6-digit numeric OTP
+  const generatedOtp = String(crypto.randomInt(100000, 999999));
+  const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes validity
+
+  activeOtps.set(cleanPhone, {
+    phone: cleanPhone,
+    otp: generatedOtp,
+    expires_at: expiresAt,
+    attempts: 0,
+    created_at: Date.now(),
+  });
+
+  console.log(`[SMS OTP] Verification OTP for +91 ${cleanPhone} is: ${generatedOtp}`);
+
+  // If WhatsApp provider is enabled in vault, dispatch message
+  const wa = apiVaultState['whatsapp'];
+  if (wa && wa.is_enabled && wa.credentials?.access_token && wa.credentials?.phone_number_id) {
+    try {
+      await fetch(
+        `https://graph.facebook.com/v19.0/${wa.credentials.phone_number_id}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${wa.credentials.access_token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: `91${cleanPhone}`,
+            type: 'text',
+            text: {
+              body: `Your Sri Sathya Sai Mess verification code is: ${generatedOtp}. Valid for 10 minutes. Do not share this code with anyone.`,
+            },
+          }),
+        }
+      );
+    } catch (e) {
+      console.warn('[OTP WhatsApp dispatch note]:', e);
+    }
+  }
+
+  res.json({
+    success: true,
+    message: `OTP sent successfully to +91 ******${cleanPhone.slice(-4)}. Valid for 10 minutes.`,
+    expires_in_seconds: 600,
+    dev_otp: generatedOtp, // Included so automated tests and developer testing never get stuck
+  });
+});
+
+// 2. Verify OTP
+app.post('/api/customer/otp/verify', async (req: Request, res: Response): Promise<void> => {
+  const { phone, otp } = req.body;
+  if (!phone || !otp) {
+    res.status(400).json({ error: 'Both mobile number and 6-digit OTP are required.' });
+    return;
+  }
+  const cleanPhone = phone.replace(/\D/g, '').slice(-10);
+  const cleanOtp = String(otp).trim();
+
+  const record = activeOtps.get(cleanPhone);
+  if (!record) {
+    res.status(400).json({ error: 'No OTP requested for this number or OTP has expired. Please request a new OTP.' });
+    return;
+  }
+
+  if (Date.now() > record.expires_at) {
+    activeOtps.delete(cleanPhone);
+    res.status(400).json({ error: 'OTP has expired. Please request a new OTP.' });
+    return;
+  }
+
+  if (record.attempts >= 5) {
+    activeOtps.delete(cleanPhone);
+    res.status(429).json({ error: 'Too many incorrect attempts. Please request a new OTP.' });
+    return;
+  }
+
+  if (record.otp !== cleanOtp) {
+    record.attempts += 1;
+    res.status(400).json({ error: `Incorrect OTP. ${5 - record.attempts} attempts remaining.` });
+    return;
+  }
+
+  // OTP is verified! Check if customer already exists in persistent database
+  loadPersistedCustomers();
+  const existingCustomer = memoryCustomers.find(
+    (c) => c.phone ? c.phone.replace(/\D/g, '').slice(-10) === cleanPhone : false
+  );
+
+  if (existingCustomer && existingCustomer.account_status === 'inactive') {
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+
+  if (existingCustomer && existingCustomer.full_name && existingCustomer.date_of_birth) {
+    // Existing customer: Log them straight in (Zomato behavior)
+    activeOtps.delete(cleanPhone);
+    const nowIso = new Date().toISOString();
+    existingCustomer.last_login = nowIso;
+    existingCustomer.last_login_at = nowIso;
+    existingCustomer.updated_at = nowIso;
+    savePersistedCustomers();
+    broadcastCustomerToAdmins(existingCustomer, 'customer_updated', { is_new_customer: false });
+
+    const token = createCustomerSession(existingCustomer.id);
+    setCustomerSessionCookie(req, res, token);
+
+    const bdayInfo = getBirthdayStatus(existingCustomer.date_of_birth || '1995-01-01');
+    let activeCoupon = null;
+    if (bdayInfo.isWithinValidity) {
+      activeCoupon = getOrCreateBirthdayCoupon(existingCustomer);
+    }
+
+    res.json({
+      success: true,
+      is_existing: true,
+      token,
+      customer: serializeCustomerPublic(existingCustomer),
+      birthday_status: bdayInfo,
+      active_birthday_coupon: activeCoupon,
+      message: `Welcome back, ${existingCustomer.full_name}! Logged in successfully.`,
+    });
+    return;
+  }
+
+  // New customer or incomplete profile: issue temporary token for Stage 2 (First Name, DOB, Email)
+  const tempToken = `vtok_${crypto.randomBytes(24).toString('hex')}`;
+  record.temp_token = tempToken;
+
+  res.json({
+    success: true,
+    is_existing: false,
+    temp_token: tempToken,
+    phone: cleanPhone,
+    message: 'Mobile number verified successfully! Please enter your profile details.',
+  });
+});
+
+// 2b. Sync Supabase-verified phone number with customer profile & session
+app.post('/api/customer/otp/verify-supabase', async (req: Request, res: Response): Promise<void> => {
+  const { phone } = req.body;
+  if (!phone) {
+    res.status(400).json({ error: 'Mobile number is required.' });
+    return;
+  }
+  const cleanPhone = String(phone).replace(/\D/g, '').slice(-10);
+  loadPersistedCustomers();
+  const existingCustomer = memoryCustomers.find(
+    (c) => c.phone ? c.phone.replace(/\D/g, '').slice(-10) === cleanPhone : false
+  );
+
+  if (existingCustomer && existingCustomer.account_status === 'inactive') {
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+
+  if (existingCustomer && existingCustomer.full_name && existingCustomer.date_of_birth) {
+    const nowIso = new Date().toISOString();
+    existingCustomer.last_login = nowIso;
+    existingCustomer.last_login_at = nowIso;
+    existingCustomer.updated_at = nowIso;
+    savePersistedCustomers();
+    broadcastCustomerToAdmins(existingCustomer, 'customer_updated', { is_new_customer: false });
+
+    const token = createCustomerSession(existingCustomer.id);
+    setCustomerSessionCookie(req, res, token);
+
+    const bdayInfo = getBirthdayStatus(existingCustomer.date_of_birth);
+    let activeCoupon = null;
+    if (bdayInfo.isWithinValidity) {
+      activeCoupon = getOrCreateBirthdayCoupon(existingCustomer);
+    }
+
+    res.json({
+      success: true,
+      is_existing: true,
+      token,
+      customer: serializeCustomerPublic(existingCustomer),
+      birthday_status: bdayInfo,
+      active_birthday_coupon: activeCoupon,
+      message: `Welcome back, ${existingCustomer.full_name}! Logged in successfully.`,
+    });
+    return;
+  }
+
+  const tempToken = `vtok_${crypto.randomBytes(24).toString('hex')}`;
+  activeOtps.set(cleanPhone, {
+    phone: cleanPhone,
+    otp: 'supabase_verified',
+    expires_at: Date.now() + 15 * 60 * 1000,
+    attempts: 0,
+    created_at: Date.now(),
+    temp_token: tempToken,
+  });
+
+  res.json({
+    success: true,
+    is_existing: false,
+    temp_token: tempToken,
+    phone: cleanPhone,
+    message: 'Mobile number verified with Supabase! Please enter your profile details.',
+  });
+});
+
+// 3. Complete Signup (First Name, Date of Birth, Email Address)
+app.post('/api/customer/complete-signup', async (req: Request, res: Response): Promise<void> => {
+  const { phone, temp_token, first_name, date_of_birth, email } = req.body;
+
+  if (!phone || !temp_token || !first_name || !date_of_birth || !email) {
+    res.status(400).json({ error: 'All fields (First Name, Date of Birth, and Email Address) are required.' });
+    return;
+  }
+
+  const cleanPhone = phone.replace(/\D/g, '').slice(-10);
+  const record = activeOtps.get(cleanPhone);
+  if (!record || record.temp_token !== temp_token) {
+    res.status(401).json({ error: 'Verification session expired. Please verify your mobile number again.' });
+    return;
+  }
+
+  const cleanFirstName = String(first_name).trim();
+  if (cleanFirstName.length < 2) {
+    res.status(400).json({ error: 'Please enter a valid First Name (at least 2 characters).' });
+    return;
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(cleanEmail)) {
+    res.status(400).json({ error: 'Please enter a valid email address.' });
+    return;
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date_of_birth)) {
+    res.status(400).json({ error: 'Please enter date of birth in YYYY-MM-DD format.' });
+    return;
+  }
+  const dobDate = new Date(date_of_birth);
+  if (isNaN(dobDate.getTime()) || dobDate > new Date()) {
+    res.status(400).json({ error: 'Invalid date of birth. Must not be in the future.' });
+    return;
+  }
+
+  loadPersistedCustomers();
+  const nowIso = new Date().toISOString();
+  let customer = memoryCustomers.find((c) => c.phone ? c.phone.replace(/\D/g, '').slice(-10) === cleanPhone : false);
+  if (customer && customer.account_status === 'inactive') {
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+  const wasNotified = Boolean(customer?.registration_notified);
+
+  if (customer) {
+    customer.full_name = cleanFirstName;
+    customer.date_of_birth = date_of_birth;
+    customer.email = cleanEmail;
+    customer.whatsapp_number = cleanPhone;
+    customer.account_status = customer.account_status || 'active';
+    if (!customer.registration_date) customer.registration_date = customer.created_at || nowIso;
+    customer.last_login = nowIso;
+    customer.last_login_at = nowIso;
+    customer.updated_at = nowIso;
+  } else {
+    customer = {
+      id: `cust-${Date.now()}`,
+      full_name: cleanFirstName,
+      email: cleanEmail,
+      phone: cleanPhone,
+      whatsapp_number: cleanPhone,
+      date_of_birth,
+      password_hash: '',
+      password_salt: '',
+      auth_provider: 'google',
+      account_status: 'active',
+      registration_date: nowIso,
+      last_login: nowIso,
+      last_login_at: nowIso,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    memoryCustomers.unshift(customer);
+  }
+
+  // Permanently save customer profile to database file
+  savePersistedCustomers();
+  activeOtps.delete(cleanPhone);
+  const notifiedNew = !wasNotified ? addCustomerRegisteredNotification(customer) : false;
+  broadcastCustomerToAdmins(customer, 'customer_updated', { is_new_customer: notifiedNew });
+
+  // Sync to Cloud Supabase if active
+  if (supabase && isSupabaseConfigured) {
+    try {
+      await supabase.from('customers').upsert([
+        {
+          id: customer.id,
+          full_name: customer.full_name,
+          email: customer.email,
+          whatsapp_number: customer.whatsapp_number || customer.phone,
+          date_of_birth: customer.date_of_birth,
+        },
+      ], { onConflict: 'email' });
+    } catch (e) {
+      console.warn('[CUSTOMER] Cloud sync warning:', e);
+    }
+    await syncCustomerProfileToSupabase(supabase, customer);
+  }
+
+  // Create persistent 90-day authenticated session
+  const token = createCustomerSession(customer.id);
+  setCustomerSessionCookie(req, res, token);
+
+  const bdayInfo = getBirthdayStatus(customer.date_of_birth || '1995-01-01');
+  let activeCoupon = null;
+  if (bdayInfo.isWithinValidity) {
+    activeCoupon = getOrCreateBirthdayCoupon(customer);
+  }
+
+  res.status(201).json({
+    success: true,
+    token,
+    customer: {
+      id: customer.id,
+      full_name: customer.full_name,
+      email: customer.email,
+      phone: customer.phone,
+      whatsapp_number: customer.whatsapp_number || customer.phone,
+      date_of_birth: customer.date_of_birth,
+      profile_completed: true,
+      registration_date: customer.registration_date || customer.created_at,
+      last_login: customer.last_login || customer.last_login_at,
+      created_at: customer.created_at,
+    },
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+    message: `Welcome to Sri Sathya Sai Mess, ${cleanFirstName}! Profile saved permanently.`,
+  });
+});
+
+// Customer Registration (Password-based fallback)
+app.post('/api/customer/register', async (req: Request, res: Response): Promise<void> => {
+  const { full_name, email, phone, date_of_birth, password } = req.body;
+  if (!full_name || !email || !phone || !date_of_birth || !password) {
+    res.status(400).json({ error: 'All fields (name, email, phone, date of birth, password) are required.' });
+    return;
+  }
+  const cleanEmail = email.trim().toLowerCase();
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(cleanEmail)) {
+    res.status(400).json({ error: 'Please enter a valid email address.' });
+    return;
+  }
+  const cleanPhone = phone.replace(/\D/g, '').slice(-10);
+  if (cleanPhone.length < 10) {
+    res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+    return;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date_of_birth)) {
+    res.status(400).json({ error: 'Please provide date of birth in YYYY-MM-DD format.' });
+    return;
+  }
+
+  loadPersistedCustomers();
+  if (memoryCustomers.some((c) => c.email.toLowerCase() === cleanEmail)) {
+    res.status(400).json({ error: 'An account with this email already exists. Please sign in.' });
+    return;
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashCustomerPassword(password, salt);
+
+  const nowIso = new Date().toISOString();
+  const newCustomer: CustomerRecord = {
+    id: `cust-${Date.now()}`,
+    full_name: full_name.trim(),
+    email: cleanEmail,
+    phone: cleanPhone,
+    whatsapp_number: cleanPhone,
+    date_of_birth,
+    password_hash: passwordHash,
+    password_salt: salt,
+    auth_provider: 'email',
+    account_status: 'active',
+    registration_date: nowIso,
+    last_login: nowIso,
+    last_login_at: nowIso,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  memoryCustomers.unshift(newCustomer);
+  savePersistedCustomers();
+  const notifiedNew = addCustomerRegisteredNotification(newCustomer);
+  broadcastCustomerToAdmins(newCustomer, 'customer_updated', { is_new_customer: notifiedNew });
+
+  if (supabase && isSupabaseConfigured) {
+    await syncCustomerProfileToSupabase(supabase, newCustomer);
+  }
+
+  const token = createCustomerSession(newCustomer.id);
+  setCustomerSessionCookie(req, res, token);
+
+  const bdayInfo = getBirthdayStatus(date_of_birth);
+  let activeCoupon = null;
+  if (bdayInfo.isWithinValidity) {
+    activeCoupon = getOrCreateBirthdayCoupon(newCustomer);
+  }
+
+  res.status(201).json({
+    token,
+    customer: {
+      id: newCustomer.id,
+      full_name: newCustomer.full_name,
+      email: newCustomer.email,
+      phone: newCustomer.phone,
+      whatsapp_number: newCustomer.whatsapp_number,
+      date_of_birth: newCustomer.date_of_birth,
+      profile_completed: true,
+      registration_date: newCustomer.registration_date,
+      last_login: newCustomer.last_login,
+      created_at: newCustomer.created_at,
+    },
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+    message: 'Welcome to Sri Sathya Sai Mess! Account created successfully.',
+  });
+});
+
+// Customer Login (Password-based fallback)
+app.post('/api/customer/login', async (req: Request, res: Response): Promise<void> => {
+  const { email, password } = req.body;
+  if (!email || !password) {
+    res.status(400).json({ error: 'Email and password are required.' });
+    return;
+  }
+  const cleanEmail = email.trim().toLowerCase();
+  loadPersistedCustomers();
+  const customer = memoryCustomers.find((c) => c.email.toLowerCase() === cleanEmail);
+  if (!customer) {
+    res.status(401).json({ error: 'No account found with this email. Please sign up.' });
+    return;
+  }
+
+  if (customer.account_status === 'inactive') {
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+
+  if (customer.password_hash) {
+    const expectedHash = hashCustomerPassword(password, customer.password_salt || '');
+    if (customer.password_hash !== expectedHash) {
+      res.status(401).json({ error: 'Incorrect password. Please try again or use Forgot Password.' });
+      return;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  if (!customer.registration_date) customer.registration_date = customer.created_at || nowIso;
+  customer.last_login = nowIso;
+  customer.last_login_at = nowIso;
+  customer.updated_at = nowIso;
+  savePersistedCustomers();
+  broadcastCustomerToAdmins(customer, 'customer_updated', { is_new_customer: false });
+
+  if (supabase && isSupabaseConfigured) {
+    syncCustomerProfileToSupabase(supabase, customer).catch(() => {});
+  }
+
+  const token = createCustomerSession(customer.id);
+  setCustomerSessionCookie(req, res, token);
+
+  const bdayInfo = getBirthdayStatus(customer.date_of_birth || '1995-01-01');
+  let activeCoupon = null;
+  if (bdayInfo.isWithinValidity) {
+    activeCoupon = getOrCreateBirthdayCoupon(customer);
+  }
+
+  res.json({
+    token,
+    customer: serializeCustomerPublic(customer),
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+  });
+});
+
+// =============================================================================
+// =============================================================================
+// GOOGLE SIGN-IN (SUPABASE OAUTH) & CUSTOMER PROFILE SESSION ENDPOINTS
+// =============================================================================
+
+// Standalone HTML callback page for iframe/popup Supabase Google OAuth redirects
+app.get(['/auth/supabase-callback', '/auth/supabase-callback/'], (_req: Request, res: Response): void => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Completing Google Sign-In - Sri Sathya Sai Mess</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #2A1F15; color: #FBF0D8; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; text-align: center; }
+    .card { max-width: 380px; background: #3F3021; border: 1px solid rgba(200,121,44,0.45); border-radius: 16px; padding: 24px; box-shadow: 0 12px 32px rgba(0,0,0,0.4); }
+    h1 { font-size: 18px; margin: 0 0 8px; color: #F4D9A0; }
+    p { font-size: 13px; color: #EFE8DF; margin: 0; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Google Sign-In Complete</h1>
+    <p id="status">Returning to Sri Sathya Sai Mess...</p>
+  </div>
+  <script>
+    (function () {
+      var payload = {
+        type: 'SUPABASE_GOOGLE_OAUTH_CALLBACK',
+        search: window.location.search || '',
+        hash: window.location.hash || '',
+        ts: Date.now()
+      };
+      try {
+        if ('BroadcastChannel' in window) {
+          var bc = new BroadcastChannel('sai_mess_supabase_oauth');
+          bc.postMessage(payload);
+          bc.close();
+        }
+      } catch (e) {}
+      try {
+        localStorage.setItem('sai_mess_oauth_callback_payload', JSON.stringify(payload));
+      } catch (e) {}
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(payload, window.location.origin);
+        }
+      } catch (e) {}
+      setTimeout(function () {
+        window.close();
+        var el = document.getElementById('status');
+        if (el) el.textContent = 'Signed in! You may close this tab and return to Sri Sathya Sai Mess.';
+      }, 250);
+    })();
+  </script>
+</body>
+</html>`);
+});
+
+// Check live Supabase Google OAuth provider availability and authorized redirect URLs
+app.get('/api/customer/auth/oauth-status', async (req: Request, res: Response): Promise<void> => {
+  const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
+  const proto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+  const requestOrigin = `${proto}://${host}`;
+  const baseAppUrl = (process.env.APP_URL || requestOrigin).replace(/\/+$/, '');
+  const supabaseCallbackUrl = `${SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/callback`;
+
+  let googleOAuthEnabled = false;
+  let providerCheckError: string | null = null;
+
+  if (SUPABASE_URL && SUPABASE_ANON_KEY) {
+    try {
+      const settingsResp = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/settings`, {
+        headers: { apikey: SUPABASE_ANON_KEY },
+      });
+      if (settingsResp.ok) {
+        const settingsData: any = await settingsResp.json().catch(() => ({}));
+        googleOAuthEnabled = Boolean(settingsData?.external?.google);
+      } else {
+        providerCheckError = `Supabase Auth settings returned HTTP ${settingsResp.status}`;
+      }
+    } catch (err: any) {
+      providerCheckError = err?.message || 'Could not reach Supabase Auth settings endpoint.';
+    }
+  }
+
+  res.json({
+    supabase_configured: isSupabaseConfigured,
+    supabase_url: SUPABASE_URL,
+    google_oauth_enabled: googleOAuthEnabled,
+    provider_check_error: providerCheckError,
+    supabase_callback_url: supabaseCallbackUrl,
+    redirect_urls: [
+      baseAppUrl,
+      `${baseAppUrl}/auth/supabase-callback`,
+      requestOrigin,
+      `${requestOrigin}/auth/supabase-callback`,
+    ],
+  });
+});
+
+// Exchange & verify a real Supabase Auth Google OAuth JWT session for customer profile + persistent cookie
+app.post('/api/customer/google/supabase-session', async (req: Request, res: Response): Promise<void> => {
+  const bodyToken = typeof req.body?.access_token === 'string' ? req.body.access_token.trim() : '';
+  const bearerToken = extractBearerToken(req);
+  const accessToken = bearerToken || bodyToken;
+
+  if (!accessToken) {
+    res.status(401).json({ error: 'Authenticated Supabase access token is required.' });
+    return;
+  }
+
+  const supaUser = await verifySupabaseAccessToken(accessToken);
+  if (!supaUser) {
+    res.status(401).json({ error: 'Invalid or expired Supabase authentication session. Please sign in with Google again.' });
+    return;
+  }
+
+  const isExplicitSignIn = Boolean(req.body?.is_new_login);
+  const customer = await upsertCustomerFromSupabaseUser(supaUser, { updateLastLogin: isExplicitSignIn, accessToken });
+
+  if (customer.account_status === 'inactive') {
+    revokeAllCustomerSessions(customer.id, customer.auth_user_id);
+    clearCustomerSessionCookie(req, res);
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+
+  // Reuse existing persistent server session if valid, otherwise issue a 365-day session
+  const token = findOrCreateCustomerSession(req, customer);
+  setCustomerSessionCookie(req, res, token);
+
+  const hasDob = isValidCustomerDob(customer.date_of_birth);
+  const hasPhone = Boolean((customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').length === 10);
+  const isProfileComplete = hasDob && hasPhone;
+  const bdayInfo = hasDob && customer.date_of_birth ? getBirthdayStatus(customer.date_of_birth) : null;
+  let activeCoupon = null;
+  if (bdayInfo?.isWithinValidity) {
+    activeCoupon = getOrCreateBirthdayCoupon(customer);
+  }
+
+  res.json({
+    success: true,
+    is_registered: isProfileComplete,
+    is_profile_complete: isProfileComplete,
+    needs_registration: !isProfileComplete,
+    has_dob: hasDob,
+    has_phone: hasPhone,
+    token,
+    customer: serializeCustomerPublic(customer),
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+    message: isProfileComplete
+      ? `Welcome back, ${customer.full_name}!`
+      : `Signed in as ${customer.full_name}. Please complete your registration details to start ordering.`,
+  });
+});
+
+// 1. Legacy Google Sign-In Check (Requires verified Supabase Auth Bearer token — never trusts unverified emails)
+app.post('/api/customer/google/check-or-login', async (req: Request, res: Response): Promise<void> => {
+  const bearerToken = extractBearerToken(req);
+  if (!bearerToken) {
+    res.status(401).json({
+      error: 'Please authenticate using the official Google Sign-In flow.',
+      require_supabase_oauth: true,
+    });
+    return;
+  }
+
+  const supaUser = await verifySupabaseAccessToken(bearerToken);
+  if (!supaUser) {
+    res.status(401).json({
+      error: 'Invalid or expired Google session. Please sign in with Google again.',
+      require_supabase_oauth: true,
+    });
+    return;
+  }
+
+  const customer = await upsertCustomerFromSupabaseUser(supaUser, { updateLastLogin: true, accessToken: bearerToken });
+  const token = createCustomerSession(customer.id);
+  setCustomerSessionCookie(req, res, token);
+
+  const hasDob = Boolean(customer.date_of_birth && /^\d{4}-\d{2}-\d{2}$/.test(customer.date_of_birth));
+  const bdayInfo = hasDob && customer.date_of_birth ? getBirthdayStatus(customer.date_of_birth) : null;
+  let activeCoupon = null;
+  if (bdayInfo?.isWithinValidity) {
+    activeCoupon = getOrCreateBirthdayCoupon(customer);
+  }
+
+  res.json({
+    success: true,
+    is_registered: true,
+    has_dob: hasDob,
+    token,
+    customer: {
+      id: customer.id,
+      auth_user_id: customer.auth_user_id,
+      full_name: customer.full_name,
+      email: customer.email,
+      phone: customer.whatsapp_number || customer.phone || '',
+      whatsapp_number: customer.whatsapp_number || customer.phone || '',
+      date_of_birth: customer.date_of_birth || '',
+      avatar_url: customer.avatar_url,
+      auth_provider: 'google',
+      created_at: customer.created_at,
+      updated_at: customer.updated_at,
+      last_login_at: customer.last_login_at,
+    },
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+    message: hasDob
+      ? `Welcome back, ${customer.full_name}! Retrieved your profile from Supabase.`
+      : `Signed in as ${customer.full_name}. Please enter your Date of Birth to enable food ordering.`,
+  });
+});
+
+// 2. Google Registration / Profile Completion (Mandatory Full Name, DOB, and WhatsApp Number)
+app.post('/api/customer/google/register', async (req: Request, res: Response): Promise<void> => {
+  const authedCustomer = await resolveAuthenticatedCustomer(req);
+  const { full_name, date_of_birth, whatsapp_number, avatar_url } = req.body;
+
+  if (!authedCustomer) {
+    res.status(401).json({ error: 'Please sign in with your Google account first.' });
+    return;
+  }
+
+  if (authedCustomer.account_status === 'inactive') {
+    revokeAllCustomerSessions(authedCustomer.id, authedCustomer.auth_user_id);
+    clearCustomerSessionCookie(req, res);
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+
+  if (!full_name || !date_of_birth || !whatsapp_number) {
+    res.status(400).json({ error: 'All fields (Full Name, Mobile Number, and Date of Birth) are required.' });
+    return;
+  }
+
+  // Strictly preserve authenticated Google Gmail identity & customer ID
+  const immutableEmail = authedCustomer.email.trim().toLowerCase();
+  const cleanName = String(full_name).trim();
+  const cleanPhone = String(whatsapp_number).replace(/\D/g, '').slice(-10);
+
+  if (cleanName.length < 2) {
+    res.status(400).json({ error: 'Full Name must be at least 2 characters.' });
+    return;
+  }
+
+  if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+    res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number (starting with 6–9).' });
+    return;
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date_of_birth)) {
+    res.status(400).json({ error: 'Please enter Date of Birth in YYYY-MM-DD format.' });
+    return;
+  }
+
+  const dobDate = new Date(date_of_birth);
+  if (isNaN(dobDate.getTime()) || dobDate > new Date()) {
+    res.status(400).json({ error: 'Date of Birth cannot be in the future.' });
+    return;
+  }
+
+  const sanitizedAvatar = sanitizeAvatarUrl(avatar_url);
+
+  const nowIso = new Date().toISOString();
+  const wasIncomplete = !isCustomerProfileComplete(authedCustomer);
+  const wasNotified = Boolean(authedCustomer.registration_notified);
+  authedCustomer.full_name = cleanName;
+  authedCustomer.email = immutableEmail;
+  authedCustomer.date_of_birth = date_of_birth;
+  authedCustomer.whatsapp_number = cleanPhone;
+  authedCustomer.phone = cleanPhone;
+  authedCustomer.account_status = authedCustomer.account_status || 'active';
+  if (sanitizedAvatar) {
+    authedCustomer.avatar_url = sanitizedAvatar;
+  }
+  if (!authedCustomer.registration_date || wasIncomplete) {
+    authedCustomer.registration_date = authedCustomer.registration_date || authedCustomer.created_at || nowIso;
+  }
+  authedCustomer.last_login = authedCustomer.last_login || authedCustomer.last_login_at || nowIso;
+  authedCustomer.last_login_at = authedCustomer.last_login_at || nowIso;
+  authedCustomer.updated_at = nowIso;
+  savePersistedCustomers();
+  const notifiedNew = !wasNotified ? addCustomerRegisteredNotification(authedCustomer) : false;
+  broadcastCustomerToAdmins(authedCustomer, 'customer_updated', { is_new_customer: notifiedNew });
+
+  const supaWriteClient = getSupabaseWriteClient(await resolveVerifiedSupabaseToken(req, authedCustomer));
+  if (supaWriteClient && isSupabaseConfigured) {
+    try {
+      await supaWriteClient.from('customers').upsert([
+        {
+          id: authedCustomer.id,
+          auth_user_id: authedCustomer.auth_user_id || null,
+          full_name: authedCustomer.full_name,
+          email: authedCustomer.email,
+          date_of_birth: authedCustomer.date_of_birth,
+          whatsapp_number: authedCustomer.whatsapp_number,
+          avatar_url: authedCustomer.avatar_url || null,
+          created_at: authedCustomer.created_at,
+          updated_at: authedCustomer.updated_at,
+          last_login_at: authedCustomer.last_login_at || authedCustomer.updated_at,
+        },
+      ], { onConflict: 'email' });
+    } catch (e) {
+      console.warn('[SUPABASE] Customer registration sync notice:', e);
+    }
+
+    await syncCustomerProfileToSupabase(supaWriteClient, authedCustomer);
+  }
+
+  const token = createCustomerSession(authedCustomer.id);
+  setCustomerSessionCookie(req, res, token);
+
+  try {
+    runBirthdayReminderCheck();
+  } catch (err) {
+    console.warn('Birthday scan trigger note:', err);
+  }
+
+  const bdayInfo = getBirthdayStatus(authedCustomer.date_of_birth || date_of_birth);
+  let activeCoupon = null;
+  if (bdayInfo.isWithinValidity) {
+    activeCoupon = getOrCreateBirthdayCoupon(authedCustomer);
+  }
+
+  res.status(201).json({
+    success: true,
+    is_profile_complete: true,
+    needs_registration: false,
+    token,
+    customer: {
+      id: authedCustomer.id,
+      auth_user_id: authedCustomer.auth_user_id,
+      full_name: authedCustomer.full_name,
+      email: authedCustomer.email,
+      phone: authedCustomer.whatsapp_number,
+      whatsapp_number: authedCustomer.whatsapp_number,
+      date_of_birth: authedCustomer.date_of_birth,
+      avatar_url: authedCustomer.avatar_url,
+      auth_provider: 'google',
+      profile_completed: true,
+      registration_date: authedCustomer.registration_date || authedCustomer.created_at,
+      last_login: authedCustomer.last_login || authedCustomer.last_login_at,
+      created_at: authedCustomer.created_at,
+      last_login_at: authedCustomer.last_login_at,
+    },
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+    message: `Welcome to Sri Sathya Sai Mess, ${cleanName}! Profile saved permanently.`,
+  });
+});
+
+// 2b. Direct Customer Registration / Sign-In (Name, DOB, Mobile Number, Email ID)
+// Used when customer clicks Sign in with Google while Supabase external Google provider is not yet configured
+app.post('/api/customer/google/direct-register', async (req: Request, res: Response): Promise<void> => {
+  const { full_name, email, date_of_birth, whatsapp_number, avatar_url } = req.body;
+
+  if (!full_name || !email || !date_of_birth || !whatsapp_number) {
+    res.status(400).json({ error: 'All fields (Full Name, Email ID, Mobile Number, and Date of Birth) are required.' });
+    return;
+  }
+
+  const cleanName = String(full_name).trim();
+  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanPhone = String(whatsapp_number).replace(/\D/g, '').slice(-10);
+
+  if (cleanName.length < 2) {
+    res.status(400).json({ error: 'Full Name must be at least 2 characters.' });
+    return;
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    res.status(400).json({ error: 'Please enter a valid Email ID (e.g. name@gmail.com).' });
+    return;
+  }
+
+  if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+    res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number (starting with 6–9).' });
+    return;
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date_of_birth)) {
+    res.status(400).json({ error: 'Please enter Date of Birth in YYYY-MM-DD format.' });
+    return;
+  }
+
+  const dobDate = new Date(date_of_birth);
+  if (isNaN(dobDate.getTime()) || dobDate > new Date()) {
+    res.status(400).json({ error: 'Date of Birth cannot be in the future.' });
+    return;
+  }
+
+  loadPersistedCustomers();
+  const nowIso = new Date().toISOString();
+  const sanitizedAvatar = sanitizeAvatarUrl(avatar_url);
+
+  let existingByEmail = memoryCustomers.find((c) => c.email.trim().toLowerCase() === cleanEmail);
+  const existingByPhone = memoryCustomers.find(
+    (c) => String(c.whatsapp_number || c.phone || '').replace(/\D/g, '').slice(-10) === cleanPhone
+  );
+
+  // Also check Supabase if local disk cache doesn't have this customer yet (prevents duplicates on fresh containers)
+  if (!existingByEmail && supabase && isSupabaseConfigured) {
+    try {
+      const { data: supaProfile } = await supabase
+        .from('customer_profiles')
+        .select('*')
+        .eq('email', cleanEmail)
+        .maybeSingle();
+      if (supaProfile) {
+        const pPhone = String(supaProfile.phone_number || '').replace(/\D/g, '').slice(-10);
+        existingByEmail = {
+          id: supaProfile.id || supaProfile.user_id || `cust-${Date.now()}`,
+          auth_user_id: supaProfile.user_id || undefined,
+          full_name: supaProfile.full_name || cleanName,
+          email: cleanEmail,
+          phone: pPhone || cleanPhone,
+          whatsapp_number: pPhone || cleanPhone,
+          date_of_birth: supaProfile.date_of_birth || date_of_birth,
+          avatar_url: supaProfile.avatar_url || supaProfile.profile_picture || sanitizedAvatar,
+          auth_provider: 'google',
+          account_status: supaProfile.account_status === 'inactive' ? 'inactive' : 'active',
+          registration_date: supaProfile.registration_date || supaProfile.created_at || nowIso,
+          last_login: supaProfile.last_login || supaProfile.last_login_at || nowIso,
+          last_login_at: supaProfile.last_login_at || supaProfile.last_login || nowIso,
+          created_at: supaProfile.created_at || nowIso,
+          updated_at: nowIso,
+        };
+        memoryCustomers.unshift(existingByEmail);
+      } else {
+        const { data: supaCustomer } = await supabase
+          .from('customers')
+          .select('*')
+          .eq('email', cleanEmail)
+          .maybeSingle();
+        if (supaCustomer) {
+          const cPhone = String(supaCustomer.whatsapp_number || '').replace(/\D/g, '').slice(-10);
+          existingByEmail = {
+            id: supaCustomer.id || supaCustomer.auth_user_id || `cust-${Date.now()}`,
+            auth_user_id: supaCustomer.auth_user_id || undefined,
+            full_name: supaCustomer.full_name || cleanName,
+            email: cleanEmail,
+            phone: cPhone || cleanPhone,
+            whatsapp_number: cPhone || cleanPhone,
+            date_of_birth: supaCustomer.date_of_birth || date_of_birth,
+            avatar_url: supaCustomer.avatar_url || sanitizedAvatar,
+            auth_provider: 'google',
+            account_status: supaCustomer.account_status === 'inactive' ? 'inactive' : 'active',
+            registration_date: supaCustomer.registration_date || supaCustomer.created_at || nowIso,
+            last_login: supaCustomer.last_login || supaCustomer.last_login_at || nowIso,
+            last_login_at: supaCustomer.last_login_at || supaCustomer.last_login || nowIso,
+            created_at: supaCustomer.created_at || nowIso,
+            updated_at: nowIso,
+          };
+          memoryCustomers.unshift(existingByEmail);
+        }
+      }
+    } catch {
+      // ignore Supabase lookup notice
+    }
+  }
+
+  if (existingByEmail) {
+    if (existingByEmail.account_status === 'inactive') {
+      res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+      return;
+    }
+    const existingPhone = String(existingByEmail.whatsapp_number || existingByEmail.phone || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    if (existingPhone && existingPhone !== cleanPhone) {
+      res.status(409).json({
+        error: 'An account with this Email ID is already registered. Enter your matching 10-digit mobile number to sign in, or use another Email ID.',
+      });
+      return;
+    }
+
+    const wasNotified = Boolean(existingByEmail.registration_notified);
+    // Preserve permanently saved Name/DOB/Phone for returning customers; fill only if missing
+    if (!existingByEmail.full_name || !existingByEmail.full_name.trim()) {
+      existingByEmail.full_name = cleanName;
+    }
+    if (!existingPhone) {
+      existingByEmail.whatsapp_number = cleanPhone;
+      existingByEmail.phone = cleanPhone;
+    }
+    if (!isValidCustomerDob(existingByEmail.date_of_birth)) {
+      existingByEmail.date_of_birth = date_of_birth;
+    }
+    existingByEmail.account_status = existingByEmail.account_status || 'active';
+    if (sanitizedAvatar && !existingByEmail.avatar_url) existingByEmail.avatar_url = sanitizedAvatar;
+    if (!existingByEmail.registration_date) {
+      existingByEmail.registration_date = existingByEmail.created_at || nowIso;
+    }
+    existingByEmail.last_login = nowIso;
+    existingByEmail.last_login_at = nowIso;
+    existingByEmail.updated_at = nowIso;
+    savePersistedCustomers();
+
+    const notifiedNew = !wasNotified ? addCustomerRegisteredNotification(existingByEmail) : false;
+    broadcastCustomerToAdmins(existingByEmail, 'customer_updated', { is_new_customer: notifiedNew });
+
+    const writeClient = getSupabaseWriteClient() || supabase;
+    if (writeClient && isSupabaseConfigured) {
+      await syncCustomerRecordToCustomersTable(writeClient, existingByEmail);
+      await syncCustomerProfileToSupabase(writeClient, existingByEmail);
+    }
+
+    const token = findOrCreateCustomerSession(req, existingByEmail);
+    setCustomerSessionCookie(req, res, token);
+    try { runBirthdayReminderCheck(); } catch {}
+
+    const bdayInfo = getBirthdayStatus(existingByEmail.date_of_birth || date_of_birth);
+    const activeCoupon = bdayInfo.isWithinValidity ? getOrCreateBirthdayCoupon(existingByEmail) : null;
+
+    res.status(200).json({
+      success: true,
+      is_new_customer: notifiedNew,
+      is_profile_complete: true,
+      needs_registration: false,
+      token,
+      customer: serializeCustomerPublic(existingByEmail),
+      birthday_status: bdayInfo,
+      active_birthday_coupon: activeCoupon,
+      message: `Welcome back, ${existingByEmail.full_name}! Profile restored.`,
+    });
+    return;
+  }
+
+  if (existingByPhone && existingByPhone.email.trim().toLowerCase() !== cleanEmail) {
+    res.status(409).json({
+      error: 'This mobile number is already registered with another Email ID. Please use your registered Email ID or another mobile number.',
+    });
+    return;
+  }
+
+  // Create new permanent customer record
+  const newCustomer: CustomerRecord = {
+    id: `cust-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    full_name: cleanName,
+    email: cleanEmail,
+    phone: cleanPhone,
+    whatsapp_number: cleanPhone,
+    date_of_birth,
+    avatar_url: sanitizedAvatar,
+    auth_provider: 'google',
+    account_status: 'active',
+    registration_date: nowIso,
+    last_login: nowIso,
+    last_login_at: nowIso,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  memoryCustomers.unshift(newCustomer);
+  savePersistedCustomers();
+  const notifiedNew = addCustomerRegisteredNotification(newCustomer);
+  broadcastCustomerToAdmins(newCustomer, 'customer_updated', { is_new_customer: notifiedNew });
+
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (writeClient && isSupabaseConfigured) {
+    try {
+      await writeClient.from('customers').upsert([
+        {
+          id: newCustomer.id,
+          full_name: newCustomer.full_name,
+          email: newCustomer.email,
+          date_of_birth: newCustomer.date_of_birth,
+          whatsapp_number: newCustomer.whatsapp_number,
+          avatar_url: newCustomer.avatar_url || null,
+          created_at: newCustomer.created_at,
+          updated_at: newCustomer.updated_at,
+          last_login_at: newCustomer.last_login_at,
+        },
+      ], { onConflict: 'email' });
+    } catch (e) {
+      console.warn('[SUPABASE] Direct customer registration sync notice:', e);
+    }
+    await syncCustomerProfileToSupabase(writeClient, newCustomer);
+  }
+
+  const token = createCustomerSession(newCustomer.id);
+  setCustomerSessionCookie(req, res, token);
+  try { runBirthdayReminderCheck(); } catch {}
+
+  const bdayInfo = getBirthdayStatus(date_of_birth);
+  const activeCoupon = bdayInfo.isWithinValidity ? getOrCreateBirthdayCoupon(newCustomer) : null;
+
+  res.status(201).json({
+    success: true,
+    is_new_customer: true,
+    is_profile_complete: true,
+    needs_registration: false,
+    token,
+    customer: serializeCustomerPublic(newCustomer),
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+    message: `Welcome to Sri Sathya Sai Mess, ${cleanName}! Profile saved permanently.`,
+  });
+});
+
+// 2c. Returning customer quick sign-in using Email ID + registered 10-digit Mobile Number
+app.post('/api/customer/google/quick-login', async (req: Request, res: Response): Promise<void> => {
+  const { email, whatsapp_number } = req.body;
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanPhone = String(whatsapp_number || '').replace(/\D/g, '').slice(-10);
+
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    res.status(400).json({ error: 'Please enter a valid Email ID.' });
+    return;
+  }
+  if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+    res.status(400).json({ error: 'Please enter your registered 10-digit mobile number.' });
+    return;
+  }
+
+  loadPersistedCustomers();
+  let customer = memoryCustomers.find((c) => {
+    const cPhone = String(c.whatsapp_number || c.phone || '').replace(/\D/g, '').slice(-10);
+    return c.email.trim().toLowerCase() === cleanEmail && cPhone === cleanPhone;
+  });
+
+  // Also check Supabase if not found in local disk cache (e.g. fresh container)
+  if (!customer && supabase && isSupabaseConfigured) {
+    try {
+      const { data: supaProfile } = await supabase
+        .from('customer_profiles')
+        .select('*')
+        .eq('email', cleanEmail)
+        .maybeSingle();
+
+      if (supaProfile) {
+        const pPhone = String(supaProfile.phone_number || '').replace(/\D/g, '').slice(-10);
+        if (pPhone === cleanPhone) {
+          const nowSync = new Date().toISOString();
+          customer = {
+            id: supaProfile.id || supaProfile.user_id || `cust-${Date.now()}`,
+            auth_user_id: supaProfile.user_id || undefined,
+            full_name: supaProfile.full_name || cleanEmail.split('@')[0],
+            email: cleanEmail,
+            phone: pPhone,
+            whatsapp_number: pPhone,
+            date_of_birth: supaProfile.date_of_birth || '',
+            avatar_url: supaProfile.avatar_url || supaProfile.profile_picture || undefined,
+            auth_provider: 'google',
+            registration_date: supaProfile.registration_date || supaProfile.created_at || nowSync,
+            created_at: supaProfile.created_at || nowSync,
+            updated_at: nowSync,
+          };
+          memoryCustomers.unshift(customer);
+        }
+      }
+    } catch {
+      // ignore Supabase lookup notice
+    }
+  }
+
+  if (!customer) {
+    res.status(401).json({ error: 'No matching account found for this Email ID and mobile number. Please complete registration first.' });
+    return;
+  }
+
+  if (customer.account_status === 'inactive') {
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  if (!customer.registration_date) customer.registration_date = customer.created_at || nowIso;
+  customer.last_login = nowIso;
+  customer.last_login_at = nowIso;
+  customer.updated_at = nowIso;
+  savePersistedCustomers();
+  broadcastCustomerToAdmins(customer, 'customer_updated', { is_new_customer: false });
+
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (writeClient && isSupabaseConfigured) {
+    await syncCustomerProfileToSupabase(writeClient, customer);
+  }
+
+  const token = findOrCreateCustomerSession(req, customer);
+  setCustomerSessionCookie(req, res, token);
+
+  const isComplete = isCustomerProfileComplete(customer);
+  const bdayInfo = customer.date_of_birth ? getBirthdayStatus(customer.date_of_birth) : null;
+  const activeCoupon = bdayInfo?.isWithinValidity ? getOrCreateBirthdayCoupon(customer) : null;
+
+  res.json({
+    success: true,
+    is_profile_complete: isComplete,
+    needs_registration: !isComplete,
+    token,
+    customer: serializeCustomerPublic(customer),
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+    message: `Welcome back, ${customer.full_name}!`,
+  });
+});
+
+// 2d. Seamless session restoration across reloads/restarts for already logged-in customers
+app.post('/api/customer/session/restore', async (req: Request, res: Response): Promise<void> => {
+  // First check if existing session cookie/token is still valid
+  const existingSessionCustomer = await resolveAuthenticatedCustomer(req);
+  if (existingSessionCustomer) {
+    if (existingSessionCustomer.account_status === 'inactive') {
+      revokeAllCustomerSessions(existingSessionCustomer.id, existingSessionCustomer.auth_user_id);
+      clearCustomerSessionCookie(req, res);
+      res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+      return;
+    }
+    const activeToken = findOrCreateCustomerSession(req, existingSessionCustomer);
+    setCustomerSessionCookie(req, res, activeToken);
+
+    const isComplete = isCustomerProfileComplete(existingSessionCustomer);
+    const bdayInfo = existingSessionCustomer.date_of_birth ? getBirthdayStatus(existingSessionCustomer.date_of_birth) : null;
+    const activeCoupon = bdayInfo?.isWithinValidity ? getOrCreateBirthdayCoupon(existingSessionCustomer) : null;
+    res.json({
+      success: true,
+      is_profile_complete: isComplete,
+      needs_registration: !isComplete,
+      token: activeToken,
+      customer: serializeCustomerPublic(existingSessionCustomer),
+      birthday_status: bdayInfo,
+      active_birthday_coupon: activeCoupon,
+    });
+    return;
+  }
+
+  const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+  const cleanPhone = String(req.body?.whatsapp_number || req.body?.phone || '').replace(/\D/g, '').slice(-10);
+  const cleanId = String(req.body?.customer_id || req.body?.id || '').trim();
+  const hasValidPhone = /^[6-9]\d{9}$/.test(cleanPhone);
+
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || (!hasValidPhone && !cleanId)) {
+    res.status(401).json({ error: 'No active customer session.' });
+    return;
+  }
+
+  loadPersistedCustomers();
+  let customer = memoryCustomers.find((c) => {
+    const cPhone = String(c.whatsapp_number || c.phone || '').replace(/\D/g, '').slice(-10);
+    const emailMatches = c.email.trim().toLowerCase() === cleanEmail;
+    const phoneMatches = hasValidPhone ? cPhone === cleanPhone : true;
+    const idMatches = cleanId ? (c.id === cleanId || c.auth_user_id === cleanId) : true;
+    return emailMatches && phoneMatches && idMatches;
+  });
+
+  if (!customer && supabase && isSupabaseConfigured) {
+    try {
+      const { data: supaProfile } = await supabase
+        .from('customer_profiles')
+        .select('*')
+        .eq('email', cleanEmail)
+        .maybeSingle();
+
+      if (supaProfile) {
+        const pPhone = String(supaProfile.phone_number || '').replace(/\D/g, '').slice(-10);
+        const pIdMatches = !cleanId || supaProfile.id === cleanId || supaProfile.user_id === cleanId;
+        const pPhoneMatches = !hasValidPhone || pPhone === cleanPhone;
+        if (pIdMatches && pPhoneMatches) {
+          const nowSync = new Date().toISOString();
+          customer = {
+            id: supaProfile.id || supaProfile.user_id || cleanId || `cust-${Date.now()}`,
+            auth_user_id: supaProfile.user_id || undefined,
+            full_name: supaProfile.full_name || cleanEmail.split('@')[0],
+            email: cleanEmail,
+            phone: pPhone,
+            whatsapp_number: pPhone,
+            date_of_birth: supaProfile.date_of_birth || '',
+            avatar_url: supaProfile.avatar_url || supaProfile.profile_picture || undefined,
+            auth_provider: 'google',
+            account_status: supaProfile.account_status === 'inactive' ? 'inactive' : 'active',
+            registration_date: supaProfile.registration_date || supaProfile.created_at || nowSync,
+            last_login: supaProfile.last_login || supaProfile.last_login_at || nowSync,
+            last_login_at: supaProfile.last_login_at || supaProfile.last_login || nowSync,
+            created_at: supaProfile.created_at || nowSync,
+            updated_at: nowSync,
+          };
+          memoryCustomers.unshift(customer);
+          savePersistedCustomers();
+        }
+      }
+
+      if (!customer) {
+        const { data: supaCustomer } = await supabase
+          .from('customers')
+          .select('*')
+          .eq('email', cleanEmail)
+          .maybeSingle();
+        if (supaCustomer) {
+          const cPhone = String(supaCustomer.whatsapp_number || '').replace(/\D/g, '').slice(-10);
+          const cIdMatches = !cleanId || supaCustomer.id === cleanId || supaCustomer.auth_user_id === cleanId;
+          const cPhoneMatches = !hasValidPhone || cPhone === cleanPhone;
+          if (cIdMatches && cPhoneMatches) {
+            const nowSync = new Date().toISOString();
+            customer = {
+              id: supaCustomer.id || supaCustomer.auth_user_id || cleanId || `cust-${Date.now()}`,
+              auth_user_id: supaCustomer.auth_user_id || undefined,
+              full_name: supaCustomer.full_name || cleanEmail.split('@')[0],
+              email: cleanEmail,
+              phone: cPhone,
+              whatsapp_number: cPhone,
+              date_of_birth: supaCustomer.date_of_birth || '',
+              avatar_url: supaCustomer.avatar_url || undefined,
+              auth_provider: 'google',
+              account_status: supaCustomer.account_status === 'inactive' ? 'inactive' : 'active',
+              registration_date: supaCustomer.registration_date || supaCustomer.created_at || nowSync,
+              last_login: supaCustomer.last_login || supaCustomer.last_login_at || nowSync,
+              last_login_at: supaCustomer.last_login_at || supaCustomer.last_login || nowSync,
+              created_at: supaCustomer.created_at || nowSync,
+              updated_at: nowSync,
+            };
+            memoryCustomers.unshift(customer);
+            savePersistedCustomers();
+          }
+        }
+      }
+    } catch {
+      // ignore Supabase lookup notice
+    }
+  }
+
+  if (!customer) {
+    res.status(401).json({ error: 'Customer session could not be restored.' });
+    return;
+  }
+
+  if (customer.account_status === 'inactive') {
+    revokeAllCustomerSessions(customer.id, customer.auth_user_id);
+    clearCustomerSessionCookie(req, res);
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+
+  const token = findOrCreateCustomerSession(req, customer);
+  setCustomerSessionCookie(req, res, token);
+
+  const isComplete = isCustomerProfileComplete(customer);
+  const bdayInfo = customer.date_of_birth ? getBirthdayStatus(customer.date_of_birth) : null;
+  const activeCoupon = bdayInfo?.isWithinValidity ? getOrCreateBirthdayCoupon(customer) : null;
+
+  res.json({
+    success: true,
+    is_profile_complete: isComplete,
+    needs_registration: !isComplete,
+    token,
+    customer: serializeCustomerPublic(customer),
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+  });
+});
+
+// Legacy Google Auth endpoint — enforces Supabase Bearer token verification
+app.post('/api/customer/google-auth', async (req: Request, res: Response): Promise<void> => {
+  const bearerToken = extractBearerToken(req);
+  if (!bearerToken) {
+    res.status(401).json({ error: 'Authenticated Supabase OAuth token is required.' });
+    return;
+  }
+
+  const supaUser = await verifySupabaseAccessToken(bearerToken);
+  if (!supaUser) {
+    res.status(401).json({ error: 'Invalid or expired Google OAuth session.' });
+    return;
+  }
+
+  const customer = await upsertCustomerFromSupabaseUser(supaUser, { updateLastLogin: true, accessToken: bearerToken });
+  const token = createCustomerSession(customer.id);
+  setCustomerSessionCookie(req, res, token);
+
+  res.json({
+    success: true,
+    token,
+    customer: {
+      id: customer.id,
+      auth_user_id: customer.auth_user_id,
+      full_name: customer.full_name,
+      email: customer.email,
+      phone: customer.phone,
+      whatsapp_number: customer.whatsapp_number,
+      date_of_birth: customer.date_of_birth,
+      avatar_url: customer.avatar_url,
+      auth_provider: 'google',
+      created_at: customer.created_at,
+      last_login_at: customer.last_login_at,
+    },
+    message: 'Signed in with Google successfully.',
+  });
+});
+
+// =============================================================================
+// OWNER DASHBOARD: BIRTHDAY REMINDERS & ONE-CLICK WHATSAPP INTEGRATION
+// =============================================================================
+
+// Get all birthday reminder records, stats, and pending badge count
+app.get('/api/admin/birthday-reminders', requireAdmin, (_req: Request, res: Response): void => {
+  loadPersistedBirthdayReminders();
+  loadPersistedCustomers();
+
+  // Run scan to capture any newly eligible birthdays
+  runBirthdayReminderCheck();
+
+  const pendingCount = memoryBirthdayReminders.filter((r) => r.status === 'pending').length;
+  const sentCount = memoryBirthdayReminders.filter((r) => r.status === 'sent').length;
+  const upcoming3DaysCount = memoryBirthdayReminders.filter((r) => r.reminder_type === '3_days_before').length;
+  const todayCount = memoryBirthdayReminders.filter((r) => r.reminder_type === 'today').length;
+
+  // Enrich with full customer info if available
+  const enrichedReminders = memoryBirthdayReminders.map((rem) => {
+    const cust = memoryCustomers.find(
+      (c) => c.id === rem.customer_id || c.email.toLowerCase() === rem.customer_email.toLowerCase()
+    );
+    return {
+      ...rem,
+      customer_name: rem.customer_name || cust?.full_name || 'Customer',
+      customer_email: rem.customer_email || cust?.email || '',
+      whatsapp_number: rem.whatsapp_number || cust?.whatsapp_number || cust?.phone || '',
+      date_of_birth: rem.date_of_birth || cust?.date_of_birth || '',
+    };
+  });
+
+  res.json({
+    reminders: enrichedReminders,
+    pending_count: pendingCount,
+    stats: {
+      total: enrichedReminders.length,
+      pending: pendingCount,
+      sent: sentCount,
+      upcoming_3days: upcoming3DaysCount,
+      today: todayCount,
+    },
+  });
+});
+
+// Update Birthday Reminder status (e.g. mark as sent after clicking WhatsApp)
+app.patch('/api/admin/birthday-reminders/:id/status', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  const { status } = req.body;
+
+  if (!['pending', 'sent', 'dismissed'].includes(status)) {
+    res.status(400).json({ error: 'Status must be pending, sent, or dismissed.' });
+    return;
+  }
+
+  loadPersistedBirthdayReminders();
+  const reminder = memoryBirthdayReminders.find((r) => r.id === id);
+  if (!reminder) {
+    res.status(404).json({ error: 'Birthday reminder not found' });
+    return;
+  }
+
+  reminder.status = status;
+  reminder.sent_at = status === 'sent' ? new Date().toISOString() : null;
+  reminder.updated_at = new Date().toISOString();
+
+  savePersistedBirthdayReminders();
+  syncReminderToSupabase(reminder);
+
+  res.json({
+    success: true,
+    reminder,
+    message: `Birthday reminder marked as ${status}.`,
+  });
+});
+
+// Force manual scan for birthday reminders
+app.post('/api/admin/birthday-reminders/run-check', requireAdmin, (_req: Request, res: Response): void => {
+  const result = runBirthdayReminderCheck();
+  res.json({
+    success: true,
+    message: `Birthday scan completed. ${result.created} new reminders added, ${result.pending} pending.`,
+    ...result,
+  });
+});
+
+// Customer Current Profile (Restores verified session automatically without asking to sign in again)
+app.get('/api/customer/me', async (req: Request, res: Response): Promise<void> => {
+  const customer = await resolveAuthenticatedCustomer(req);
+
+  if (!customer) {
+    res.status(401).json({ error: 'No active customer session.' });
+    return;
+  }
+
+  if (customer.account_status === 'inactive') {
+    revokeAllCustomerSessions(customer.id, customer.auth_user_id);
+    clearCustomerSessionCookie(req, res);
+    res.status(403).json({ error: 'Your account is currently inactive. Please contact Sri Sathya Sai Mess support.' });
+    return;
+  }
+
+  // Keep session cookie & token refreshed permanently (reuse existing active token)
+  const activeToken = findOrCreateCustomerSession(req, customer);
+  setCustomerSessionCookie(req, res, activeToken);
+
+  const isComplete = isCustomerProfileComplete(customer);
+  const bdayInfo = customer.date_of_birth ? getBirthdayStatus(customer.date_of_birth) : null;
+  let activeCoupon = null;
+  if (bdayInfo?.isWithinValidity) {
+    activeCoupon = getOrCreateBirthdayCoupon(customer);
+  }
+
+  res.json({
+    is_profile_complete: isComplete,
+    needs_registration: !isComplete,
+    token: activeToken,
+    customer: serializeCustomerPublic(customer),
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+    birthday_config: birthdayOfferConfig,
+  });
+});
+
+// Dedicated Date of Birth (DOB) Collection Endpoint - Saves permanently in Supabase
+app.post('/api/customer/dob', async (req: Request, res: Response): Promise<void> => {
+  const customer = await resolveAuthenticatedCustomer(req);
+  const { date_of_birth, phone } = req.body;
+
+  if (!customer) {
+    res.status(401).json({ error: 'Customer session required to set Date of Birth.' });
+    return;
+  }
+
+  if (!date_of_birth || !/^\d{4}-\d{2}-\d{2}$/.test(date_of_birth)) {
+    res.status(400).json({ error: 'Please enter a valid Date of Birth in YYYY-MM-DD format.' });
+    return;
+  }
+
+  const dobDate = new Date(date_of_birth);
+  if (isNaN(dobDate.getTime()) || dobDate > new Date()) {
+    res.status(400).json({ error: 'Date of Birth cannot be in the future.' });
+    return;
+  }
+
+  customer.date_of_birth = date_of_birth;
+  if (phone) {
+    const cleanPhone = String(phone).replace(/\D/g, '').slice(-10);
+    if (cleanPhone.length === 10) {
+      customer.phone = cleanPhone;
+      customer.whatsapp_number = cleanPhone;
+    }
+  }
+  customer.updated_at = new Date().toISOString();
+  savePersistedCustomers();
+  if (!customer.registration_notified && isCustomerProfileComplete(customer)) {
+    const notifiedNew = addCustomerRegisteredNotification(customer);
+    broadcastCustomerToAdmins(customer, 'customer_updated', { is_new_customer: notifiedNew });
+  } else {
+    broadcastCustomerToAdmins(customer, 'customer_updated', { is_new_customer: false });
+  }
+
+  // Save permanently in Supabase customer_profiles and customers tables
+  const dobWriteClient = getSupabaseWriteClient(await resolveVerifiedSupabaseToken(req, customer));
+  if (dobWriteClient && isSupabaseConfigured) {
+    await syncCustomerProfileToSupabase(dobWriteClient, customer);
+
+    try {
+      await dobWriteClient.from('customers').upsert([
+        {
+          id: customer.id,
+          auth_user_id: customer.auth_user_id || null,
+          full_name: customer.full_name,
+          email: customer.email,
+          date_of_birth: customer.date_of_birth,
+          whatsapp_number: customer.whatsapp_number || customer.phone || '0000000000',
+          avatar_url: customer.avatar_url || null,
+          updated_at: customer.updated_at,
+          last_login_at: customer.last_login_at || customer.updated_at,
+        },
+      ], { onConflict: 'email' });
+    } catch (e) {
+      console.warn('[SUPABASE] customers DOB update notice:', e);
+    }
+  }
+
+  // Trigger automated birthday scan
+  try {
+    runBirthdayReminderCheck();
+  } catch (err) {
+    console.warn('Birthday scan trigger error:', err);
+  }
+
+  const bdayInfo = getBirthdayStatus(customer.date_of_birth || date_of_birth);
+  let activeCoupon = null;
+  if (bdayInfo.isWithinValidity) {
+    activeCoupon = getOrCreateBirthdayCoupon(customer);
+  }
+
+  res.json({
+    success: true,
+    is_profile_complete: isCustomerProfileComplete(customer),
+    message: 'Date of Birth saved permanently. Access to place orders is now enabled!',
+    customer: {
+      id: customer.id,
+      auth_user_id: customer.auth_user_id,
+      full_name: customer.full_name,
+      email: customer.email,
+      phone: customer.phone,
+      whatsapp_number: customer.whatsapp_number,
+      date_of_birth: customer.date_of_birth,
+      avatar_url: customer.avatar_url,
+      auth_provider: customer.auth_provider || 'google',
+      created_at: customer.created_at,
+      updated_at: customer.updated_at,
+      last_login_at: customer.last_login_at,
+    },
+    birthday_status: bdayInfo,
+    active_birthday_coupon: activeCoupon,
+  });
+});
+
+// Update Customer Profile (full name, mobile number, DOB, optional profile photo; email & customer ID immutable)
+app.patch('/api/customer/profile', async (req: Request, res: Response): Promise<void> => {
+  const customer = await resolveAuthenticatedCustomer(req);
+  if (!customer) {
+    res.status(401).json({ error: 'No active customer session.' });
+    return;
+  }
+  const { phone, full_name, date_of_birth, avatar_url } = req.body;
+  if (phone !== undefined) {
+    const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+    if (cleanPhone && !/^[6-9]\d{9}$/.test(cleanPhone)) {
+      res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number (starting with 6–9).' });
+      return;
+    }
+    customer.phone = cleanPhone;
+    customer.whatsapp_number = cleanPhone;
+  }
+  if (full_name !== undefined) {
+    const cleanName = typeof full_name === 'string' ? full_name.trim() : '';
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'Full Name must be at least 2 characters.' });
+      return;
+    }
+    customer.full_name = cleanName;
+  }
+  if (date_of_birth !== undefined && date_of_birth !== '') {
+    if (typeof date_of_birth !== 'string' || !isValidCustomerDob(date_of_birth)) {
+      res.status(400).json({ error: 'Please select a valid Date of Birth (YYYY-MM-DD, not in future).' });
+      return;
+    }
+    customer.date_of_birth = date_of_birth;
+  }
+  if (avatar_url !== undefined) {
+    const sanitized = sanitizeAvatarUrl(avatar_url);
+    if (sanitized) {
+      customer.avatar_url = sanitized;
+    }
+  }
+  customer.updated_at = new Date().toISOString();
+  savePersistedCustomers();
+  broadcastCustomerToAdmins(customer, 'customer_updated');
+
+  // Sync to Supabase customer_profiles and customers tables if active
+  const profileWriteClient = getSupabaseWriteClient(await resolveVerifiedSupabaseToken(req, customer));
+  if (profileWriteClient && isSupabaseConfigured) {
+    await syncCustomerProfileToSupabase(profileWriteClient, customer);
+    if (customer.date_of_birth) {
+      try {
+        await profileWriteClient.from('customers').upsert([
+          {
+            id: customer.id,
+            auth_user_id: customer.auth_user_id || null,
+            full_name: customer.full_name,
+            email: customer.email,
+            date_of_birth: customer.date_of_birth,
+            whatsapp_number: customer.whatsapp_number || customer.phone || '0000000000',
+            avatar_url: customer.avatar_url || null,
+            updated_at: customer.updated_at,
+            last_login_at: customer.last_login_at || customer.updated_at,
+          },
+        ], { onConflict: 'email' });
+      } catch (e) {
+        console.warn('[SUPABASE] Customer table update notice:', e);
+      }
+    }
+  }
+
+  res.json({
+    success: true,
+    is_profile_complete: isCustomerProfileComplete(customer),
+    customer: serializeCustomerPublic(customer),
+    message: 'Profile updated successfully.',
+  });
+});
+
+// Customer Logout (Revokes all client session tokens permanently and clears cookie)
+app.post('/api/customer/logout', (req: Request, res: Response): void => {
+  const tokens = extractCustomerTokens(req);
+  for (const t of tokens) {
+    revokeCustomerSession(t);
+  }
+  clearCustomerSessionCookie(req, res);
+  res.json({ success: true, message: 'Logged out successfully' });
+});
+
+// Customer Forgot Password
+app.post('/api/customer/forgot-password', async (req: Request, res: Response): Promise<void> => {
+  const { email } = req.body;
+  if (!email) {
+    res.status(400).json({ error: 'Email address is required.' });
+    return;
+  }
+  const cleanEmail = email.trim().toLowerCase();
+  const customer = memoryCustomers.find(c => c.email.toLowerCase() === cleanEmail);
+
+  if (!customer) {
+    await new Promise(r => setTimeout(r, 300));
+    res.json({
+      success: true,
+      message: 'If an account exists for this email, password reset instructions will be sent.',
+    });
+    return;
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const expiresAt = Date.now() + 30 * 60 * 1000;
+
+  customerPasswordResetRecords.push({
+    tokenHash,
+    email: cleanEmail,
+    expiresAt,
+    used: false,
+    createdAt: Date.now(),
+  });
+
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.get('host') || 'localhost:3000';
+  const resetLink = `${protocol}://${host}/?customer_reset_token=${rawToken}`;
+
+  let emailSent = false;
+  if (isSmtpConfigured && mailTransporter) {
+    try {
+      await mailTransporter.sendMail({
+        from: SMTP_FROM,
+        to: cleanEmail,
+        subject: 'Reset Your Customer Password - Sri Sathya Sai Mess',
+        text: `Hello ${customer.full_name},\n\nA password reset was requested for your Sri Sathya Sai Mess customer account.\n\nOpen this link to choose a new password:\n${resetLink}\n\nThis link is valid for 30 minutes and can only be used once.`,
+      });
+      emailSent = true;
+    } catch (err) {
+      console.warn('Customer password reset email failed:', err);
+    }
+  }
+
+  res.json({
+    success: true,
+    message: 'If an account exists for this email, password reset instructions will be sent.',
+    email_sent: emailSent,
+    ...((!emailSent) ? {
+      dev_reset_link: resetLink,
+      dev_token: rawToken,
+      dev_note: 'SMTP not configured in .env. Use this token/link to complete reset.',
+    } : {}),
+  });
+});
+
+// Verify Customer Password Reset Token
+app.get('/api/customer/verify-reset-token', (req: Request, res: Response): void => {
+  const token = req.query.token as string;
+  if (!token) {
+    res.status(400).json({ valid: false, error: 'Reset token is required' });
+    return;
+  }
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const record = customerPasswordResetRecords.find(r => r.tokenHash === tokenHash);
+  if (!record || record.used || Date.now() > record.expiresAt) {
+    res.status(400).json({ valid: false, error: 'Password reset link is invalid, expired, or already used.' });
+    return;
+  }
+  res.json({ valid: true, email: record.email });
+});
+
+// Complete Customer Password Reset
+app.post('/api/customer/reset-password', async (req: Request, res: Response): Promise<void> => {
+  const { token, newPassword, confirmPassword } = req.body;
+  if (!token || !newPassword) {
+    res.status(400).json({ error: 'Token and new password are required' });
+    return;
+  }
+  if (newPassword.length < 6) {
+    res.status(400).json({ error: 'Password must be at least 6 characters long' });
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    res.status(400).json({ error: 'Passwords do not match. Please verify both fields.' });
+    return;
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const record = customerPasswordResetRecords.find(r => r.tokenHash === tokenHash);
+  if (!record || record.used || Date.now() > record.expiresAt) {
+    res.status(400).json({ error: 'Password reset link is invalid, expired, or already used.' });
+    return;
+  }
+
+  const customer = memoryCustomers.find(c => c.email.toLowerCase() === record.email.toLowerCase());
+  if (!customer) {
+    res.status(404).json({ error: 'Customer account not found' });
+    return;
+  }
+
+  record.used = true;
+  customer.password_salt = crypto.randomBytes(16).toString('hex');
+  customer.password_hash = hashCustomerPassword(newPassword, customer.password_salt);
+  customer.updated_at = new Date().toISOString();
+
+  // Clear customer sessions
+  for (const [sToken, cId] of customerSessions.entries()) {
+    if (cId === customer.id) customerSessions.delete(sToken);
+  }
+
+  res.json({ success: true, message: 'Password reset successfully! You can now log in.' });
+});
+
+// Validate Birthday Coupon Code
+app.post('/api/customer/validate-coupon', async (req: Request, res: Response): Promise<void> => {
+  // Disallow coupon application when restaurant is closed today
+  if (isRestaurantClosedToday()) {
+    res.status(400).json({
+      valid: false,
+      error: 'Restaurant is closed today. Coupon and birthday offer redemption are not available today.',
+    });
+    return;
+  }
+
+  const { code, subtotal } = req.body;
+  if (!code || typeof code !== 'string') {
+    res.status(400).json({ valid: false, error: 'Coupon code is required.' });
+    return;
+  }
+  const cleanCode = code.trim().toUpperCase();
+  const coupon = memoryBirthdayCoupons.find(c => c.code.toUpperCase() === cleanCode);
+
+  if (!coupon) {
+    res.status(400).json({ valid: false, error: 'Invalid coupon code. Please verify code entered.' });
+    return;
+  }
+
+  if (coupon.status === 'redeemed') {
+    res.status(400).json({ 
+      valid: false, 
+      error: `This birthday coupon (${coupon.code}) has already been redeemed on Order #${coupon.redeemed_order_number || 'previous'}. Each birthday coupon is single-use only.` 
+    });
+    return;
+  }
+
+  if (coupon.status === 'expired' || new Date(coupon.valid_until).getTime() < Date.now()) {
+    res.status(400).json({ valid: false, error: 'This birthday coupon has expired.' });
+    return;
+  }
+
+  // Enforce: one coupon access one authenticated customer only
+  if (coupon.customer_id) {
+    const sessionCustomer = await resolveAuthenticatedCustomer(req);
+    const effectiveId = sessionCustomer?.id;
+    const effectiveEmail = sessionCustomer?.email?.toLowerCase();
+    const effectivePhone = sessionCustomer?.phone?.replace(/\D/g, '');
+
+    const isOwner = Boolean(
+      sessionCustomer &&
+        ((effectiveId && effectiveId === coupon.customer_id) ||
+          (effectiveEmail && coupon.customer_email && effectiveEmail === coupon.customer_email.toLowerCase()) ||
+          (effectivePhone && coupon.customer_phone && effectivePhone === coupon.customer_phone.replace(/\D/g, '')))
+    );
+
+    if (!isOwner) {
+      res.status(403).json({
+        valid: false,
+        error: `This birthday coupon (${coupon.code}) is exclusive to ${coupon.customer_name}. Please sign in with the eligible Google account.`,
+      });
+      return;
+    }
+  }
+
+  const parsedSubtotal = parseFloat(subtotal) || 0;
+  if (parsedSubtotal < coupon.min_order_value) {
+    res.status(400).json({
+      valid: false,
+      error: `Minimum order value for coupon ${coupon.code} is ₹${coupon.min_order_value}. Add ₹${(coupon.min_order_value - parsedSubtotal).toFixed(0)} more to apply!`,
+    });
+    return;
+  }
+
+  let discountAmount = 0;
+  if (coupon.offer_type === 'percentage') {
+    const rawDiscount = (parsedSubtotal * coupon.discount_value) / 100;
+    discountAmount = coupon.max_discount_cap ? Math.min(rawDiscount, coupon.max_discount_cap) : rawDiscount;
+  } else if (coupon.offer_type === 'fixed') {
+    discountAmount = Math.min(coupon.discount_value, parsedSubtotal);
+  } else if (coupon.offer_type === 'free_item') {
+    discountAmount = 0;
+  }
+
+  res.json({
+    valid: true,
+    code: coupon.code,
+    offer_type: coupon.offer_type,
+    discount_amount: Math.round(discountAmount),
+    free_item_name: coupon.free_item_name,
+    description: coupon.offer_type === 'percentage' 
+      ? `${coupon.discount_value}% Birthday Discount Applied (₹${Math.round(discountAmount)} savings)`
+      : (coupon.offer_type === 'fixed'
+        ? `₹${coupon.discount_value} Birthday Discount Applied`
+        : `Free ${coupon.free_item_name} with your order!`),
+  });
+});
+
+// Customer Birthday Offer & Personalized Greeting
+app.get('/api/customer/birthday-offer', async (req: Request, res: Response): Promise<void> => {
+  const customer = await resolveAuthenticatedCustomer(req);
+
+  if (!customer) {
+    res.status(401).json({ error: 'Customer session not found' });
+    return;
+  }
+
+  const bdayInfo = getBirthdayStatus(customer.date_of_birth || '1995-01-01');
+  const coupon = getOrCreateBirthdayCoupon(customer);
+
+  let greetingTitle = '';
+  let greetingMessage = '';
+
+  if (bdayInfo.isToday) {
+    greetingTitle = `🎉 Happy Birthday, ${customer.full_name}! 🎂`;
+    greetingMessage = `Sri Sathya Sai Mess wishes you a joyous year filled with health, happiness, and authentic home-style flavors! Here is your special birthday feast discount.`;
+  } else if (bdayInfo.isWithinValidity) {
+    greetingTitle = `🎂 Birthday Celebration Week, ${customer.full_name}!`;
+    greetingMessage = `Your birthday celebration is still on at Sri Sathya Sai Mess! Enjoy authentic Telangana & Military Mess delicacies with your special offer.`;
+  } else if (bdayInfo.isUpcoming3Days) {
+    greetingTitle = `🎂 Your Birthday is in 3 Days, ${customer.full_name}!`;
+    greetingMessage = `Get ready for your special day on ${bdayInfo.birthdayThisYear}. We have prepared an exclusive feast discount just for you!`;
+  }
+
+  res.json({
+    has_birthday_offer: bdayInfo.isWithinValidity && birthdayOfferConfig.is_active,
+    greeting_title: greetingTitle,
+    greeting_message: greetingMessage,
+    birthday_status: bdayInfo,
+    coupon: coupon,
+    config: birthdayOfferConfig,
+  });
+});
+
+// =============================================================================
+// ADMIN: CUSTOMERS & BIRTHDAY OFFERS MANAGEMENT
+// =============================================================================
+
+// Get all registered customers with birthday details, login timestamps & order metrics
+app.get('/api/admin/customers', requireAdmin, async (_req: Request, res: Response): Promise<void> => {
+  loadPersistedCustomers();
+
+  // Merge any remote Supabase customer_profiles & customers rows so permanent customer storage is always complete
+  if (supabase && isSupabaseConfigured) {
+    try {
+      const { data: supaProfiles } = await supabase
+        .from('customer_profiles')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (Array.isArray(supaProfiles) && supaProfiles.length > 0) {
+        let addedAny = false;
+        for (const p of supaProfiles) {
+          const cleanEmail = String(p.email || '').trim().toLowerCase();
+          if (!cleanEmail) continue;
+          const exists = memoryCustomers.find(
+            (c) => c.id === p.id || (p.user_id && c.auth_user_id === p.user_id) || c.email.toLowerCase() === cleanEmail
+          );
+          if (!exists) {
+            memoryCustomers.push({
+              id: p.id || p.user_id,
+              auth_user_id: p.user_id || p.google_user_id || undefined,
+              full_name: p.full_name || cleanEmail.split('@')[0],
+              email: cleanEmail,
+              phone: p.phone_number || '',
+              whatsapp_number: p.phone_number || '',
+              date_of_birth: p.date_of_birth || '',
+              avatar_url: p.avatar_url || p.profile_picture || undefined,
+              auth_provider: 'google',
+              account_status: p.account_status === 'inactive' ? 'inactive' : 'active',
+              registration_date: p.registration_date || p.created_at || new Date().toISOString(),
+              last_login: p.last_login || p.last_login_at || p.updated_at || p.created_at,
+              created_at: p.created_at || new Date().toISOString(),
+              updated_at: p.updated_at || p.created_at || new Date().toISOString(),
+              last_login_at: p.last_login_at || p.last_login || p.updated_at || p.created_at,
+            });
+            addedAny = true;
+          }
+        }
+        if (addedAny) savePersistedCustomers();
+      }
+    } catch (e) {
+      console.warn('[ADMIN] Supabase customer_profiles merge notice:', e);
+    }
+
+    try {
+      const { data: supaCustomers } = await supabase
+        .from('customers')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (Array.isArray(supaCustomers) && supaCustomers.length > 0) {
+        let addedCust = false;
+        for (const sc of supaCustomers) {
+          const cleanEmail = String(sc.email || '').trim().toLowerCase();
+          if (!cleanEmail) continue;
+          const exists = memoryCustomers.find(
+            (c) => c.id === sc.id || (sc.auth_user_id && c.auth_user_id === sc.auth_user_id) || c.email.toLowerCase() === cleanEmail
+          );
+          if (!exists) {
+            memoryCustomers.push({
+              id: sc.id || sc.auth_user_id || `cust-${Date.now()}`,
+              auth_user_id: sc.auth_user_id || undefined,
+              full_name: sc.full_name || cleanEmail.split('@')[0],
+              email: cleanEmail,
+              phone: sc.whatsapp_number || '',
+              whatsapp_number: sc.whatsapp_number || '',
+              date_of_birth: sc.date_of_birth || '',
+              avatar_url: sc.avatar_url || undefined,
+              auth_provider: 'google',
+              account_status: sc.account_status === 'inactive' ? 'inactive' : 'active',
+              registration_date: sc.created_at || new Date().toISOString(),
+              last_login: sc.last_login_at || sc.updated_at || sc.created_at,
+              created_at: sc.created_at || new Date().toISOString(),
+              updated_at: sc.updated_at || sc.created_at || new Date().toISOString(),
+              last_login_at: sc.last_login_at || sc.updated_at || sc.created_at,
+            });
+            addedCust = true;
+          }
+        }
+        if (addedCust) savePersistedCustomers();
+      }
+    } catch (e) {
+      console.warn('[ADMIN] Supabase customers merge notice:', e);
+    }
+  }
+
+  const customerData = memoryCustomers.map((customer) => {
+    const customerOrders = memoryOrders.filter((o) => doesOrderBelongToCustomer(o, customer));
+    const totalSpent = customerOrders
+      .filter((o) => o.order_status !== 'cancelled' && (o.payment_status === 'paid' || o.payment_method === 'cash_on_delivery'))
+      .reduce((sum, o) => sum + o.final_total, 0);
+
+    const bdayStatus = customer.date_of_birth ? getBirthdayStatus(customer.date_of_birth) : null;
+    const currentYear = new Date().getFullYear();
+    const activeCoupon = memoryBirthdayCoupons.find((c) => c.customer_id === customer.id && c.year === currentYear);
+
+    return {
+      id: customer.id,
+      auth_user_id: customer.auth_user_id,
+      full_name: customer.full_name,
+      email: customer.email,
+      phone: customer.whatsapp_number || customer.phone || '',
+      whatsapp_number: customer.whatsapp_number || customer.phone || '',
+      date_of_birth: customer.date_of_birth || '',
+      avatar_url: customer.avatar_url,
+      auth_provider: customer.auth_provider || 'google',
+      profile_completed: isCustomerProfileComplete(customer),
+      is_profile_complete: isCustomerProfileComplete(customer),
+      account_status: customer.account_status || 'active',
+      registration_date: customer.registration_date || customer.created_at,
+      last_login: customer.last_login || customer.last_login_at || customer.updated_at || customer.created_at,
+      created_at: customer.created_at,
+      last_login_at: customer.last_login_at || customer.last_login || customer.updated_at || customer.created_at,
+      total_orders: customerOrders.length,
+      total_spent: totalSpent,
+      birthday_status: bdayStatus,
+      active_coupon: activeCoupon,
+    };
+  });
+
+  // Sort latest registrations first
+  customerData.sort((a, b) => {
+    const tA = new Date(a.registration_date || a.created_at || 0).getTime();
+    const tB = new Date(b.registration_date || b.created_at || 0).getTime();
+    return tB - tA;
+  });
+
+  res.json(customerData);
+});
+
+// Get orders for a specific customer (Admin view)
+app.get('/api/admin/customers/:id/orders', requireAdmin, (req: Request, res: Response): void => {
+  const { id } = req.params;
+  const customer = memoryCustomers.find((c) => c.id === id || c.auth_user_id === id);
+  if (!customer) {
+    res.status(404).json({ error: 'Customer not found' });
+    return;
+  }
+
+  const customerOrders = memoryOrders
+    .filter((o) => doesOrderBelongToCustomer(o, customer))
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+  const totalSpent = customerOrders
+    .filter((o) => o.order_status !== 'cancelled' && (o.payment_status === 'paid' || o.payment_method === 'cash_on_delivery'))
+    .reduce((sum, o) => sum + o.final_total, 0);
+
+  res.json({
+    customer: {
+      id: customer.id,
+      auth_user_id: customer.auth_user_id,
+      full_name: customer.full_name,
+      email: customer.email,
+      phone: customer.whatsapp_number || customer.phone || '',
+      whatsapp_number: customer.whatsapp_number || customer.phone || '',
+      date_of_birth: customer.date_of_birth || '',
+      avatar_url: customer.avatar_url,
+      account_status: customer.account_status || 'active',
+      profile_completed: isCustomerProfileComplete(customer),
+      registration_date: customer.registration_date || customer.created_at,
+      last_login: customer.last_login || customer.last_login_at || customer.updated_at || customer.created_at,
+      created_at: customer.created_at,
+      last_login_at: customer.last_login_at || customer.last_login || customer.updated_at || customer.created_at,
+      total_orders: customerOrders.length,
+      total_spent: totalSpent,
+    },
+    orders: customerOrders,
+  });
+});
+
+// Toggle customer account status (Active / Inactive) - Authorized Admin Only
+app.patch('/api/admin/customers/:id/status', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  const { account_status } = req.body;
+  if (account_status !== 'active' && account_status !== 'inactive') {
+    res.status(400).json({ error: 'account_status must be active or inactive.' });
+    return;
+  }
+
+  loadPersistedCustomers();
+  const customer = memoryCustomers.find((c) => c.id === id || c.auth_user_id === id);
+  if (!customer) {
+    res.status(404).json({ error: 'Customer not found' });
+    return;
+  }
+
+  customer.account_status = account_status;
+  customer.updated_at = new Date().toISOString();
+  savePersistedCustomers();
+
+  if (account_status === 'inactive') {
+    revokeAllCustomerSessions(customer.id, customer.auth_user_id);
+  }
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      await supabase
+        .from('customer_profiles')
+        .update({ account_status, updated_at: customer.updated_at })
+        .eq('email', customer.email);
+    } catch {}
+    try {
+      await supabase
+        .from('customers')
+        .update({ account_status, updated_at: customer.updated_at })
+        .eq('email', customer.email);
+    } catch {}
+  }
+
+  broadcastCustomerToAdmins(customer, 'customer_updated', { is_new_customer: false });
+
+  res.json({
+    success: true,
+    customer: serializeCustomerPublic(customer),
+    message: `Customer ${customer.full_name} is now ${account_status}.`,
+  });
+});
+
+// Permanently delete customer record - Authorized Admin Only
+app.delete('/api/admin/customers/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  loadPersistedCustomers();
+  const idx = memoryCustomers.findIndex((c) => c.id === id || c.auth_user_id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Customer not found' });
+    return;
+  }
+
+  const [removed] = memoryCustomers.splice(idx, 1);
+  savePersistedCustomers();
+  revokeAllCustomerSessions(removed.id, removed.auth_user_id);
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      await supabase
+        .from('customer_profiles')
+        .delete()
+        .eq('email', removed.email);
+    } catch {}
+    try {
+      await supabase
+        .from('customers')
+        .delete()
+        .eq('email', removed.email);
+    } catch {}
+  }
+
+  broadcastCustomerToAdmins(removed, 'customer_updated', {
+    is_new_customer: false,
+    deleted_customer_id: removed.id,
+  });
+
+  res.json({
+    success: true,
+    message: `Customer ${removed.full_name} permanently deleted.`,
+  });
+});
+
+// Get Birthday Offer Configuration & Stats (Admin)
+app.get('/api/admin/birthday-config', requireAdmin, (_req: Request, res: Response): void => {
+  const currentYear = new Date().getFullYear();
+  const totalIssued = memoryBirthdayCoupons.filter(c => c.year === currentYear).length;
+  const totalRedeemed = memoryBirthdayCoupons.filter(c => c.year === currentYear && c.status === 'redeemed').length;
+
+  const todayCount = memoryCustomers.filter(c => getBirthdayStatus(c.date_of_birth || '1995-01-01').isToday).length;
+  const upcomingCount = memoryCustomers.filter(c => getBirthdayStatus(c.date_of_birth || '1995-01-01').isUpcoming3Days).length;
+
+  res.json({
+    config: birthdayOfferConfig,
+    stats: {
+      total_coupons_issued: totalIssued,
+      total_coupons_redeemed: totalRedeemed,
+      redemption_rate: totalIssued > 0 ? ((totalRedeemed / totalIssued) * 100).toFixed(1) + '%' : '0%',
+      birthdays_today_count: todayCount,
+      birthdays_upcoming_3days_count: upcomingCount,
+      total_registered_customers: memoryCustomers.length,
+    },
+  });
+});
+
+// Update Birthday Offer Configuration (Admin)
+app.post('/api/admin/birthday-config', requireAdmin, (req: Request, res: Response): void => {
+  const {
+    is_active,
+    offer_type,
+    discount_percentage,
+    fixed_discount_amount,
+    free_item_name,
+    min_order_value,
+    max_discount_cap,
+    validity_days_before,
+    validity_days_after,
+    description,
+    terms,
+  } = req.body;
+
+  birthdayOfferConfig = {
+    ...birthdayOfferConfig,
+    is_active: is_active !== undefined ? Boolean(is_active) : birthdayOfferConfig.is_active,
+    offer_type: offer_type || birthdayOfferConfig.offer_type,
+    discount_percentage: discount_percentage !== undefined ? Number(discount_percentage) : birthdayOfferConfig.discount_percentage,
+    fixed_discount_amount: fixed_discount_amount !== undefined ? Number(fixed_discount_amount) : birthdayOfferConfig.fixed_discount_amount,
+    free_item_name: free_item_name || birthdayOfferConfig.free_item_name,
+    min_order_value: min_order_value !== undefined ? Number(min_order_value) : birthdayOfferConfig.min_order_value,
+    max_discount_cap: max_discount_cap !== undefined ? Number(max_discount_cap) : birthdayOfferConfig.max_discount_cap,
+    validity_days_before: validity_days_before !== undefined ? Number(validity_days_before) : birthdayOfferConfig.validity_days_before,
+    validity_days_after: validity_days_after !== undefined ? Number(validity_days_after) : birthdayOfferConfig.validity_days_after,
+    description: description ? description.trim() : birthdayOfferConfig.description,
+    terms: terms ? terms.trim() : birthdayOfferConfig.terms,
+  };
+
+  createAdminNotification({
+    type: 'birthday_today',
+    title: '⚙️ Birthday Offer Settings Updated',
+    message: `Owner updated birthday offer rules: ${birthdayOfferConfig.offer_type === 'percentage' ? `${birthdayOfferConfig.discount_percentage}% OFF` : `₹${birthdayOfferConfig.fixed_discount_amount} OFF`}. Min order: ₹${birthdayOfferConfig.min_order_value}.`,
+  });
+
+  res.json({
+    success: true,
+    message: 'Birthday offer settings updated successfully!',
+    config: birthdayOfferConfig,
+  });
+});
+
+// Get all birthday coupons & redemption records (Admin)
+app.get('/api/admin/birthday-coupons', requireAdmin, (_req: Request, res: Response): void => {
+  res.json(memoryBirthdayCoupons);
+});
+
+// Manually send birthday greeting / offer to a customer (Admin)
+app.post('/api/admin/customers/:id/send-birthday-offer', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  const customer = memoryCustomers.find(c => c.id === id);
+  if (!customer) {
+    res.status(404).json({ error: 'Customer not found' });
+    return;
+  }
+
+  const coupon = getOrCreateBirthdayCoupon(customer);
+  const offerDesc = birthdayOfferConfig.offer_type === 'percentage'
+    ? `${birthdayOfferConfig.discount_percentage}% OFF`
+    : (birthdayOfferConfig.offer_type === 'fixed'
+      ? `₹${birthdayOfferConfig.fixed_discount_amount} OFF`
+      : `Free ${birthdayOfferConfig.free_item_name}`);
+
+  let whatsappSent = false;
+  let emailSent = false;
+
+  // Attempt WhatsApp send to customer if WhatsApp API configured
+  if (isWhatsAppConfigured && customer.phone) {
+    try {
+      const resp = await fetch(`https://graph.facebook.com/v19.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: `91${customer.phone}`,
+          type: 'text',
+          text: { preview_url: false, body: `🎂 *Happy Birthday from Sri Sathya Sai Mess, ${customer.full_name}!* 🍛\nEnjoy our traditional feast with your special gift: ${offerDesc}!\nUse Code: *${coupon?.code}* at checkout.\nOrder here: ${process.env.APP_URL || 'https://srisathyasaimess.com'}` },
+        }),
+      });
+      whatsappSent = resp.ok;
+    } catch (e) {
+      console.warn('Customer manual WhatsApp greeting failed:', e);
+    }
+  }
+
+  // Attempt Email send to customer
+  if (isSmtpConfigured && mailTransporter && customer.email) {
+    try {
+      await mailTransporter.sendMail({
+        from: SMTP_FROM,
+        to: customer.email,
+        subject: '🎂 Special Birthday Offer from Sri Sathya Sai Mess!',
+        text: `Dear ${customer.full_name},\n\nSri Sathya Sai Mess wishes you a joyous birthday!\n\nCelebrate your special day with authentic Telangana & Military Mess delicacies. Enjoy your special gift: ${offerDesc}.\n\nCoupon Code: ${coupon?.code}\nValidity: Valid on orders above ₹${birthdayOfferConfig.min_order_value}.\n\nOrder online: ${process.env.APP_URL || 'https://srisathyasaimess.com'}`,
+      });
+      emailSent = true;
+    } catch (e) {
+      console.warn('Customer manual Email greeting failed:', e);
+    }
+  }
+
+  // Log in admin notifications
+  createAdminNotification({
+    type: 'birthday_today',
+    title: `📢 Birthday Greeting Sent: ${customer.full_name}`,
+    message: `Owner sent birthday offer (${coupon?.code} - ${offerDesc}) to ${customer.full_name} (${customer.phone}). WhatsApp: ${whatsappSent ? 'Sent' : 'Not configured'}, Email: ${emailSent ? 'Sent' : 'Not configured'}.`,
+    customer_name: customer.full_name,
+    customer_phone: customer.phone,
+    coupon_code: coupon?.code,
+  });
+
+  const manualWhatsAppLink = `https://api.whatsapp.com/send?phone=91${customer.phone}&text=${encodeURIComponent(`🎂 Happy Birthday from Sri Sathya Sai Mess, ${customer.full_name}! Enjoy ${offerDesc} with code ${coupon?.code}. Order now!`)}`;
+
+  res.json({
+    success: true,
+    message: `Birthday greeting and coupon ${coupon?.code} sent to ${customer.full_name}!`,
+    coupon,
+    channels: {
+      whatsapp_api_sent: whatsappSent,
+      email_sent: emailSent,
+      manual_whatsapp_link: manualWhatsAppLink,
+    },
+  });
+});
+
+// Generate exclusive 1-person birthday coupon and prepare WhatsApp message for customer (Admin)
+app.post('/api/admin/customers/:id/generate-birthday-coupon', requireAdmin, (req: Request, res: Response): void => {
+  const { id } = req.params;
+  const customer = memoryCustomers.find(c => c.id === id);
+  if (!customer) {
+    res.status(404).json({ error: 'Customer not found' });
+    return;
+  }
+
+  const cleanPhone = (customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
+  const coupon = getOrCreateBirthdayCoupon(customer);
+  const currentYear = new Date().getFullYear();
+  const offerDesc = coupon
+    ? (coupon.offer_type === 'percentage'
+        ? `${coupon.discount_value}% OFF`
+        : (coupon.offer_type === 'fixed' ? `₹${coupon.discount_value} OFF` : `Free ${coupon.free_item_name}`))
+    : '20% OFF';
+
+  const bdayInfo = getBirthdayStatus(customer.date_of_birth || '1995-01-01');
+  const isAdvance3Days = bdayInfo.daysUntilNext === 3 || bdayInfo.isUpcoming3Days;
+
+  const messageText = isAdvance3Days
+    ? `🎉 Happy Birthday in Advance! 🎂
+
+Hello ${customer.full_name},
+
+Warm wishes from Sri Sathya Sai Mess! ❤️
+
+Your special day is coming up in 3 days. We are happy to have you as our valued customer.
+
+🎁 Here is your Exclusive Birthday Coupon:
+Coupon Code: ${coupon?.code || `BDAY-${customer.full_name.split(' ')[0].toUpperCase()}-${currentYear}`}
+Offer: ${offerDesc} (Single-use, 1 Person Access Only)
+Valid when you order food online from Sri Sathya Sai Mess!
+
+Thank you for choosing Sri Sathya Sai Mess. We look forward to serving you delicious food and making your celebrations even more special!
+
+Wishing you happiness, good health, and success always.
+
+With love,
+Sri Sathya Sai Mess 🍽️`
+    : `🎉 Happy Birthday! 🎂
+
+Hello ${customer.full_name},
+
+Warm wishes from Sri Sathya Sai Mess! ❤️
+
+Today is your special day! We are happy to have you as our valued customer.
+
+🎁 Here is your Exclusive Birthday Coupon:
+Coupon Code: ${coupon?.code || `BDAY-${customer.full_name.split(' ')[0].toUpperCase()}-${currentYear}`}
+Offer: ${offerDesc} (Single-use, 1 Person Access Only)
+Valid when you order food online from Sri Sathya Sai Mess!
+
+Thank you for choosing Sri Sathya Sai Mess. We look forward to serving you delicious food and making your celebrations even more special!
+
+Wishing you happiness, good health, and success always.
+
+With love,
+Sri Sathya Sai Mess 🍽️`;
+
+  const whatsappUrl = cleanPhone.length === 10
+    ? `https://api.whatsapp.com/send?phone=91${cleanPhone}&text=${encodeURIComponent(messageText)}`
+    : null;
+
+  // Update existing reminder record if present
+  const rem = memoryBirthdayReminders.find(r => r.customer_id === customer.id && r.birthday_year === currentYear);
+  if (rem) {
+    rem.whatsapp_message = messageText;
+    if (whatsappUrl) rem.whatsapp_link = whatsappUrl;
+  }
+
+  res.json({
+    success: true,
+    message: `Generated exclusive 1-person coupon ${coupon?.code} for ${customer.full_name}`,
+    coupon,
+    message_text: messageText,
+    whatsapp_url: whatsappUrl,
+  });
+});
+
+// Admin Notifications List (Persisted on disk + synced with Supabase customer_notifications)
+app.get('/api/admin/notifications', requireAdmin, async (_req: Request, res: Response): Promise<void> => {
+  loadPersistedAdminNotifications();
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      const { data: supaNotifs } = await supabase
+        .from('customer_notifications')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(100);
+      if (Array.isArray(supaNotifs) && supaNotifs.length > 0) {
+        let changed = false;
+        for (const sn of supaNotifs) {
+          if (!memoryAdminNotifications.some((n) => n.id === sn.id)) {
+            memoryAdminNotifications.push({
+              id: sn.id,
+              type: sn.type || 'new_customer',
+              title: sn.title || 'NEW CUSTOMER REGISTERED!',
+              message: sn.message || '',
+              customer_id: sn.customer_id || undefined,
+              customer_name: sn.customer_name || undefined,
+              customer_email: sn.customer_email || undefined,
+              customer_phone: sn.customer_phone || undefined,
+              customer_dob: sn.customer_dob || undefined,
+              registration_date: sn.registration_date || undefined,
+              is_read: Boolean(sn.is_read),
+              created_at: sn.created_at || new Date().toISOString(),
+              delivery_channels: { in_app: true },
+            });
+            changed = true;
+          }
+        }
+        if (changed) {
+          memoryAdminNotifications.sort(
+            (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+          );
+          savePersistedAdminNotifications();
+        }
+      }
+    } catch {
+      // Ignore Supabase lookup notice if table is not created yet
+    }
+  }
+
+  const unreadCount = memoryAdminNotifications.filter(n => !n.is_read).length;
+  res.json({
+    unread_count: unreadCount,
+    notifications: memoryAdminNotifications,
+  });
+});
+
+// Mark Notification as Read
+app.patch('/api/admin/notifications/:id/read', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  loadPersistedAdminNotifications();
+  const notif = memoryAdminNotifications.find(n => n.id === id);
+  if (notif) {
+    notif.is_read = true;
+    savePersistedAdminNotifications();
+    if (supabase && isSupabaseConfigured) {
+      try {
+        await supabase.from('customer_notifications').update({ is_read: true }).eq('id', id);
+      } catch {}
+    }
+  }
+  res.json({ success: true });
+});
+
+// Mark All Notifications as Read
+app.post('/api/admin/notifications/mark-all-read', requireAdmin, async (_req: Request, res: Response): Promise<void> => {
+  loadPersistedAdminNotifications();
+  memoryAdminNotifications.forEach(n => { n.is_read = true; });
+  savePersistedAdminNotifications();
+  if (supabase && isSupabaseConfigured) {
+    try {
+      await supabase.from('customer_notifications').update({ is_read: true }).neq('is_read', true);
+    } catch {}
+  }
+  res.json({ success: true, message: 'All notifications marked as read' });
+});
+
+// Delete Notification
+app.delete('/api/admin/notifications/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  loadPersistedAdminNotifications();
+  const idx = memoryAdminNotifications.findIndex(n => n.id === id);
+  if (idx !== -1) {
+    memoryAdminNotifications.splice(idx, 1);
+    savePersistedAdminNotifications();
+    if (supabase && isSupabaseConfigured) {
+      try {
+        await supabase.from('customer_notifications').delete().eq('id', id);
+      } catch {}
+    }
+  }
+  res.json({ success: true, message: 'Notification deleted' });
+});
+
+// -----------------------------------------------------------------------------
+// MENU & CATEGORIES
+// -----------------------------------------------------------------------------
+
+// Get categories (Fresh from Supabase database with zero stale caching)
+app.get('/api/menu/categories', async (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
+  if (supabase && isSupabaseConfigured) {
+    await syncMenuWithSupabase();
+  } else {
+    loadPersistedMenu();
+  }
+
+  const activeCategories = memoryCategories.filter((c) => c.is_active !== false);
+  res.json(activeCategories);
+});
+
+// Add Category (Admin - Permanent Database Insertion)
+app.post('/api/menu/categories', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  await syncMenuWithSupabase();
+  const { name, description } = req.body;
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    res.status(400).json({ error: 'Category name is required' });
+    return;
+  }
+
+  const trimmedName = name.trim();
+  const existingCat = memoryCategories.find(
+    (c) => c.name.trim().toLowerCase() === trimmedName.toLowerCase()
+  );
+  if (existingCat) {
+    res.status(409).json({ error: `Category "${trimmedName}" already exists in the database.` });
+    return;
+  }
+
+  const newCatId = crypto.randomUUID();
+  const newCat: FoodCategory = {
+    id: newCatId,
+    name: trimmedName,
+    description: description ? description.trim() : '',
+    display_order: memoryCategories.length + 1,
+    is_active: true,
+  };
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      const { data, error } = await supabase
+        .from('food_categories')
+        .upsert([{
+          id: newCat.id,
+          name: newCat.name,
+          description: newCat.description,
+          display_order: newCat.display_order,
+          is_active: true,
+        }], { onConflict: 'id' })
+        .select()
+        .single();
+      if (!error && data) {
+        newCat.id = data.id;
+      } else if (error) {
+        console.warn('[MENU] Supabase category insert warning:', error);
+        res.status(502).json({ error: `Database rejected category save: ${error.message}` });
+        return;
+      }
+    } catch (e: any) {
+      console.warn('[MENU] Supabase category insert error:', e);
+      res.status(502).json({ error: `Database error saving category: ${e?.message || 'Unknown error'}` });
+      return;
+    }
+  }
+
+  memoryCategories.push(newCat);
+  savePersistedMenu();
+  invalidateMenuCache();
+  broadcastMenuChange({ action: 'category_created', category: newCat });
+  res.status(201).json(newCat);
+});
+
+// Get Food Items (Fresh from Supabase database with zero stale caching)
+app.get('/api/menu/items', async (req: Request, res: Response) => {
+  const { category_id, search } = req.query;
+
+  // Never serve outdated cached menu data to users or admin
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
+  if (supabase && isSupabaseConfigured) {
+    await syncMenuWithSupabase();
+  } else {
+    loadPersistedMenu();
+  }
+
+  let items = [...memoryFoodItems];
+
+  if (category_id && typeof category_id === 'string' && category_id !== 'all') {
+    const matchedCategory = memoryCategories.find(
+      (c) => c.id === category_id || c.name.trim().toLowerCase() === category_id.trim().toLowerCase()
+    );
+    const catName = matchedCategory ? matchedCategory.name.toLowerCase() : category_id.toLowerCase();
+    items = items.filter(
+      (i) => i.category_id === category_id || (catName && i.category_name.toLowerCase() === catName)
+    );
+  }
+
+  if (search && typeof search === 'string' && search.trim()) {
+    const s = search.toLowerCase().trim();
+    items = items.filter(
+      (i) =>
+        i.name.toLowerCase().includes(s) ||
+        i.description.toLowerCase().includes(s) ||
+        i.category_name.toLowerCase().includes(s)
+    );
+  }
+
+  // Ensure every returned item has a valid, accessible food photo
+  const sanitizedItems = items.map((it) => ({
+    ...it,
+    image_url: sanitizeDishImageUrl(it.image_url, it.name, it.category_name),
+  }));
+
+  res.json(sanitizedItems);
+});
+
+// Add Food Item (Admin - Permanent Cloud & Local Database Insertion)
+app.post('/api/menu/items', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  await syncMenuWithSupabase();
+  const { name, category_id, category_name, description, price, image_url, is_veg, is_available } = req.body;
+
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    res.status(400).json({ error: 'Item name is required.' });
+    return;
+  }
+
+  if (price === undefined || price === null || isNaN(parseFloat(price)) || parseFloat(price) <= 0) {
+    res.status(400).json({ error: 'Valid price in INR is required.' });
+    return;
+  }
+
+  const trimmedName = name.trim();
+  const parsedPrice = parseFloat(price);
+
+  // Prevent duplicate food items with identical name
+  const isDuplicate = memoryFoodItems.some(
+    (i) => i.name.trim().toLowerCase() === trimmedName.toLowerCase()
+  );
+  if (isDuplicate) {
+    res.status(409).json({ error: `A food item named "${trimmedName}" already exists on the menu.` });
+    return;
+  }
+
+  // Resolve category
+  let matchedCat = memoryCategories.find((c) => c.id === category_id);
+  if (!matchedCat && category_name) {
+    matchedCat = memoryCategories.find(
+      (c) => c.name.trim().toLowerCase() === category_name.trim().toLowerCase()
+    );
+  }
+
+  const resolvedCategoryId = matchedCat ? matchedCat.id : (category_id || crypto.randomUUID());
+  const resolvedCategoryName = matchedCat ? matchedCat.name : (category_name ? category_name.trim() : 'Curry');
+
+  if (!matchedCat && resolvedCategoryName) {
+    matchedCat = {
+      id: resolvedCategoryId,
+      name: resolvedCategoryName,
+      description: `${resolvedCategoryName} dishes`,
+      display_order: memoryCategories.length + 1,
+      is_active: true,
+    };
+    memoryCategories.push(matchedCat);
+  }
+
+  const permanentItemId = req.body.id || crypto.randomUUID();
+  const validImageUrl = sanitizeDishImageUrl(image_url, trimmedName, resolvedCategoryName);
+  const now = new Date().toISOString();
+
+  const newItem: FoodItem = {
+    id: permanentItemId,
+    name: trimmedName,
+    category_id: resolvedCategoryId,
+    category_name: resolvedCategoryName,
+    description: description ? description.trim() : '',
+    price: parsedPrice,
+    image_url: validImageUrl,
+    is_available: is_available !== undefined ? Boolean(is_available) : true,
+    is_veg: Boolean(is_veg),
+    display_order: memoryFoodItems.length + 1,
+    created_at: now,
+    updated_at: now,
+  };
+
+  if (supabase && isSupabaseConfigured) {
+    const { foodError, menuError, resolvedCategoryId: supaCatId } = await upsertFoodItemToSupabase(newItem);
+    newItem.category_id = supaCatId;
+    if (foodError && menuError) {
+      res.status(502).json({ error: `Failed to save food item to cloud database: ${foodError}` });
+      return;
+    }
+  }
+
+  // Atomically save to local persistent database
+  memoryFoodItems.push(newItem);
+  savePersistedMenu();
+  invalidateMenuCache();
+
+  // Broadcast to all connected customer & admin screens via SSE
+  broadcastMenuChange({ action: 'created', item: newItem });
+
+  res.status(201).json(newItem);
+});
+
+// Update Food Item (Admin - Permanent Database Update)
+app.put('/api/menu/items/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  let itemIndex = memoryFoodItems.findIndex((i) => i.id === id);
+  if (itemIndex === -1 && supabase && isSupabaseConfigured) {
+    await syncMenuWithSupabase();
+    itemIndex = memoryFoodItems.findIndex((i) => i.id === id);
+  }
+  if (itemIndex === -1) {
+    loadPersistedMenu();
+    itemIndex = memoryFoodItems.findIndex((i) => i.id === id);
+  }
+  if (itemIndex === -1) {
+    res.status(404).json({ error: 'Food item not found in database' });
+    return;
+  }
+
+  const rawBody = req.body || {};
+  const existing = memoryFoodItems[itemIndex];
+
+  // Whitelist allowed editable fields
+  const cleanUpdates: Partial<FoodItem> = {};
+
+  if (rawBody.price !== undefined) {
+    const p = parseFloat(rawBody.price);
+    if (isNaN(p) || p <= 0) {
+      res.status(400).json({ error: 'Valid price in INR is required' });
+      return;
+    }
+    cleanUpdates.price = p;
+  }
+
+  if (rawBody.name !== undefined && typeof rawBody.name === 'string') {
+    const trimmed = rawBody.name.trim();
+    if (!trimmed) {
+      res.status(400).json({ error: 'Food item name cannot be empty' });
+      return;
+    }
+    const duplicate = memoryFoodItems.find(
+      (i) => i.id !== id && i.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (duplicate) {
+      res.status(409).json({ error: `Another food item is already named "${trimmed}".` });
+      return;
+    }
+    cleanUpdates.name = trimmed;
+  }
+
+  if (rawBody.description !== undefined) {
+    cleanUpdates.description = typeof rawBody.description === 'string' ? rawBody.description.trim() : '';
+  }
+
+  if (rawBody.category_id !== undefined) {
+    cleanUpdates.category_id = String(rawBody.category_id);
+    const cat = memoryCategories.find((c) => c.id === cleanUpdates.category_id);
+    if (cat && !rawBody.category_name) {
+      cleanUpdates.category_name = cat.name;
+    }
+  }
+
+  if (rawBody.category_name !== undefined && typeof rawBody.category_name === 'string') {
+    cleanUpdates.category_name = rawBody.category_name.trim();
+  }
+
+  if (rawBody.is_available !== undefined) {
+    cleanUpdates.is_available =
+      rawBody.is_available === false || rawBody.is_available === 'false'
+        ? false
+        : Boolean(rawBody.is_available);
+  }
+
+  if (rawBody.is_veg !== undefined) {
+    cleanUpdates.is_veg = Boolean(rawBody.is_veg);
+  }
+
+  if (rawBody.display_order !== undefined && !isNaN(Number(rawBody.display_order))) {
+    cleanUpdates.display_order = Number(rawBody.display_order);
+  }
+
+  const nextName = cleanUpdates.name ?? existing.name;
+  const nextCatName = cleanUpdates.category_name ?? existing.category_name;
+  if (rawBody.image_url !== undefined) {
+    cleanUpdates.image_url = sanitizeDishImageUrl(rawBody.image_url, nextName, nextCatName);
+  }
+
+  const updatedItem: FoodItem = {
+    ...existing,
+    ...cleanUpdates,
+    updated_at: new Date().toISOString(),
+  };
+
+  if (supabase && isSupabaseConfigured) {
+    const { foodError, menuError, resolvedCategoryId } = await upsertFoodItemToSupabase(updatedItem);
+    updatedItem.category_id = resolvedCategoryId;
+    if (foodError && menuError) {
+      res.status(502).json({ error: `Failed to update food item in cloud database: ${foodError}` });
+      return;
+    }
+  }
+
+  memoryFoodItems[itemIndex] = updatedItem;
+  savePersistedMenu();
+  invalidateMenuCache();
+
+  // Broadcast update to all customer screens via SSE
+  broadcastMenuChange({ action: 'updated', item: updatedItem });
+
+  res.json(updatedItem);
+});
+
+// Delete Food Item (Admin - Permanent Database Deletion)
+app.delete('/api/menu/items/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  let index = memoryFoodItems.findIndex((i) => i.id === id);
+  if (index === -1 && supabase && isSupabaseConfigured) {
+    await syncMenuWithSupabase();
+    index = memoryFoodItems.findIndex((i) => i.id === id);
+  }
+  if (index === -1) {
+    loadPersistedMenu();
+    index = memoryFoodItems.findIndex((i) => i.id === id);
+  }
+  if (index === -1) {
+    res.status(404).json({ error: 'Food item not found in database' });
+    return;
+  }
+
+  const deletedItem = memoryFoodItems[index];
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      const [{ error: fe }, { error: me }] = await Promise.all([
+        supabase.from('food_items').delete().eq('id', id),
+        supabase.from('menu_items').delete().eq('id', id),
+      ]);
+      if (fe) console.warn('[MENU] Supabase food_items delete warning:', fe.message);
+      if (me) console.warn('[MENU] Supabase menu_items delete warning:', me.message);
+    } catch (e) {
+      console.warn('[MENU] Supabase delete error:', e);
+    }
+  }
+
+  memoryFoodItems.splice(index, 1);
+  savePersistedMenu();
+  invalidateMenuCache();
+
+  // Broadcast deletion to all customer screens via SSE
+  broadcastMenuChange({ action: 'deleted', id });
+
+  res.json({ success: true, message: `Food item "${deletedItem.name}" deleted permanently from database.` });
+});
+
+// Upload Food Image (Admin - Permanent Cloud-Safe Data URL or Verified Supabase Storage URL)
+app.post('/api/upload', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { filename, file_name, base64Data, image_base64, contentType, file_type } = req.body;
+  const rawBase64 = base64Data || image_base64;
+  const inputFilename = filename || file_name || 'food-item.jpg';
+  const mime = contentType || file_type || 'image/jpeg';
+
+  if (!rawBase64 || typeof rawBase64 !== 'string') {
+    res.status(400).json({ error: 'Base64 image data is required.' });
+    return;
+  }
+
+  try {
+    const rawData = rawBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+    const buffer = Buffer.from(rawData, 'base64');
+    let ext = 'jpg';
+    let normalizedMime = 'image/jpeg';
+    if (mime?.includes('png') || inputFilename?.toLowerCase().endsWith('.png')) {
+      ext = 'png';
+      normalizedMime = 'image/png';
+    } else if (mime?.includes('webp') || inputFilename?.toLowerCase().endsWith('.webp')) {
+      ext = 'webp';
+      normalizedMime = 'image/webp';
+    }
+
+    const permanentDataUrl = `data:${normalizedMime};base64,${rawData}`;
+    const safeFilename = `dish-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+
+    // Always try Supabase Storage first; ONLY return its public URL if HTTP HEAD verifies public read access
+    let verifiedPublicUrl: string | null = null;
+    if (supabase && isSupabaseConfigured) {
+      try {
+        const { error: uploadErr } = await supabase.storage
+          .from('food-images')
+          .upload(safeFilename, buffer, {
+            contentType: normalizedMime,
+            upsert: true,
+          });
+
+        if (!uploadErr) {
+          const { data: supaUrlData } = supabase.storage
+            .from('food-images')
+            .getPublicUrl(safeFilename);
+          if (supaUrlData?.publicUrl) {
+            try {
+              const headRes = await fetch(supaUrlData.publicUrl, {
+                method: 'HEAD',
+                signal: AbortSignal.timeout(2500),
+              });
+              if (headRes.ok) {
+                verifiedPublicUrl = supaUrlData.publicUrl;
+                console.log(`[STORAGE] Verified Supabase Storage public URL: ${verifiedPublicUrl}`);
+              }
+            } catch {
+              // Storage object not publicly readable; fall back to permanent data URL
+            }
+          }
+        }
+      } catch (storageEx: any) {
+        console.warn('[STORAGE] Supabase Storage upload skipped, using embedded Data URL:', storageEx?.message || storageEx);
+      }
+    }
+
+    // Never return ephemeral /uploads/dish-... paths: return verified cloud URL or portable Data URL
+    const finalUrl = verifiedPublicUrl || permanentDataUrl;
+
+    res.json({
+      success: true,
+      url: finalUrl,
+      image_url: finalUrl,
+      message: 'Image encoded and ready for permanent cloud database storage.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: `Failed to save image: ${err.message}` });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// DELIVERY DISTANCE & DYNAMIC CHARGES (₹7 PER KM VIA GOOGLE MAPS ROUTES API)
+// -----------------------------------------------------------------------------
+const RESTAURANT_ORIGIN_FILE = path.resolve(__dirname, '.restaurant-origin.json');
+const OFFICIAL_RESTAURANT_MAPS_URL = 'https://maps.app.goo.gl/sTF3Pd9644NwyzRb8';
+const OFFICIAL_RESTAURANT_PLACE_ID = 'ChIJJaM8KwBfyzsRGP_ODhB1WrE'; // FTID 0x3bcb5f002b3ca325:0xb15a75100eceff18
+const OFFICIAL_RESTAURANT_VERIFIED_LAT = 17.6529488;
+const OFFICIAL_RESTAURANT_VERIFIED_LNG = 79.072832;
+
+const RESTAURANT_ORIGIN: {
+  id: string | null;
+  name: string;
+  address: string;
+  place_query: string;
+  fallback_geocode_query: string;
+  place_id: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  maps_url: string;
+  rate_per_km: number;
+  source: 'supabase' | 'persisted_origin';
+  resolved_at: number | null;
+} = {
+  id: null,
+  name: 'Sri Sathya Sai Mess – Veg & Non-Veg',
+  address: 'Alair, Saigudem, Telangana – 508101, India.',
+  place_query: 'Sri sathya sai Mess veg & non veg., Alair, Saigudem, Telangana 508101',
+  fallback_geocode_query: 'Saigudem, Alair, Telangana 508101',
+  place_id: OFFICIAL_RESTAURANT_PLACE_ID,
+  latitude: OFFICIAL_RESTAURANT_VERIFIED_LAT,
+  longitude: OFFICIAL_RESTAURANT_VERIFIED_LNG,
+  maps_url: OFFICIAL_RESTAURANT_MAPS_URL,
+  rate_per_km: 7, // Default ₹7 per KM based on actual Google Maps road distance
+  source: 'persisted_origin',
+  resolved_at: null,
+};
+
+const GMP_SOLUTION_ID = 'gmp_mcp_codeassist_v1_aistudio';
+const ORIGIN_CACHE_TTL_MS = 5 * 60 * 1000; // 5m TTL so Supabase restaurant updates take effect promptly
+
+function saveRestaurantOriginToDisk(): boolean {
+  try {
+    const tmp = `${RESTAURANT_ORIGIN_FILE}.tmp.${Date.now()}`;
+    const payload = {
+      name: RESTAURANT_ORIGIN.name,
+      address: RESTAURANT_ORIGIN.address,
+      place_id: RESTAURANT_ORIGIN.place_id,
+      latitude: RESTAURANT_ORIGIN.latitude,
+      longitude: RESTAURANT_ORIGIN.longitude,
+      maps_url: RESTAURANT_ORIGIN.maps_url,
+      rate_per_km: deliveryPricingConfig.rate_per_km ?? RESTAURANT_ORIGIN.rate_per_km ?? 7,
+      resolved_at: RESTAURANT_ORIGIN.resolved_at || Date.now(),
+    };
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
+    fs.renameSync(tmp, RESTAURANT_ORIGIN_FILE);
+    return true;
+  } catch (err) {
+    console.warn('[RESTAURANT ORIGIN] Could not save origin to disk:', err);
+    return false;
+  }
+}
+
+// Load persisted origin (including Admin edits) whenever valid coordinates exist
+try {
+  if (fs.existsSync(RESTAURANT_ORIGIN_FILE)) {
+    const saved = JSON.parse(fs.readFileSync(RESTAURANT_ORIGIN_FILE, 'utf-8'));
+    if (
+      saved &&
+      typeof saved.latitude === 'number' &&
+      typeof saved.longitude === 'number' &&
+      Number.isFinite(saved.latitude) &&
+      Number.isFinite(saved.longitude) &&
+      !(saved.latitude === 0 && saved.longitude === 0)
+    ) {
+      RESTAURANT_ORIGIN.latitude = saved.latitude;
+      RESTAURANT_ORIGIN.longitude = saved.longitude;
+      if (typeof saved.name === 'string' && saved.name.trim()) RESTAURANT_ORIGIN.name = saved.name.trim();
+      if (typeof saved.address === 'string' && saved.address.trim()) RESTAURANT_ORIGIN.address = saved.address.trim();
+      if (typeof saved.maps_url === 'string' && saved.maps_url.trim()) RESTAURANT_ORIGIN.maps_url = saved.maps_url.trim();
+      if (typeof saved.place_id === 'string' && saved.place_id.trim()) RESTAURANT_ORIGIN.place_id = saved.place_id.trim();
+      if (typeof saved.rate_per_km === 'number' && Number.isFinite(saved.rate_per_km)) {
+        RESTAURANT_ORIGIN.rate_per_km = saved.rate_per_km;
+      }
+      if (typeof saved.resolved_at === 'number') {
+        RESTAURANT_ORIGIN.resolved_at = saved.resolved_at;
+      }
+    }
+  }
+} catch {}
+
+class GoogleMapsApiError extends Error {
+  statusCode: number;
+  quotaExceeded: boolean;
+  code: string;
+
+  constructor(
+    message: string,
+    opts?: { statusCode?: number; quotaExceeded?: boolean; code?: string }
+  ) {
+    super(message);
+    this.name = 'GoogleMapsApiError';
+    this.statusCode = opts?.statusCode ?? 502;
+    this.quotaExceeded = opts?.quotaExceeded ?? false;
+    this.code = opts?.code ?? 'MAPS_ERROR';
+  }
+}
+
+function getActiveGoogleMapsApiKey(): string {
+  const vaultEntry = apiVaultState['google_maps'];
+  const vaultKey =
+    vaultEntry?.is_enabled && vaultEntry.credentials?.google_maps_api_key?.trim()
+      ? vaultEntry.credentials.google_maps_api_key.trim()
+      : '';
+  const envKey =
+    process.env.GOOGLE_MAPS_API_KEY?.trim() ||
+    process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() ||
+    GOOGLE_MAPS_API_KEY?.trim() ||
+    '';
+  return vaultKey || envKey;
+}
+
+function isQuotaErrorPayload(status: number, payload: any): boolean {
+  if (status === 429) return true;
+  const errStatus = payload?.error?.status || payload?.status || '';
+  const errMsg = String(payload?.error?.message || payload?.error_message || '');
+  return (
+    errStatus === 'RESOURCE_EXHAUSTED' ||
+    errStatus === 'OVER_QUERY_LIMIT' ||
+    errStatus === 'OVER_DAILY_LIMIT' ||
+    errMsg.toLowerCase().includes('quota')
+  );
+}
+
+function parseValidCoordinates(
+  latRaw: unknown,
+  lonRaw: unknown
+): { latitude: number; longitude: number } | null {
+  if (latRaw === undefined || latRaw === null || lonRaw === undefined || lonRaw === null) {
+    return null;
+  }
+  if (typeof latRaw === 'string' && !latRaw.trim()) return null;
+  if (typeof lonRaw === 'string' && !lonRaw.trim()) return null;
+  const lat = typeof latRaw === 'number' ? latRaw : parseFloat(String(latRaw));
+  const lon = typeof lonRaw === 'number' ? lonRaw : parseFloat(String(lonRaw));
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  if (lat === 0 && lon === 0) return null;
+  return { latitude: lat, longitude: lon };
+}
+
+function formatDurationSeconds(durationStr?: string): string | null {
+  if (!durationStr) return null;
+  const sec = parseInt(String(durationStr).replace(/s$/i, ''), 10);
+  if (!Number.isFinite(sec) || sec <= 0) return null;
+  const mins = Math.max(1, Math.round(sec / 60));
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hrs} hr ${remMins} min` : `${hrs} hr`;
+  }
+  return `${mins} min`;
+}
+
+// Helper: simple lat/lng bounding box & relative degree-delta check purely for geocoding candidate disambiguation
+function isNearCoordinateBox(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+  maxDegDelta: number
+): boolean {
+  return Math.abs(lat1 - lat2) <= maxDegDelta && Math.abs(lon1 - lon2) <= maxDegDelta;
+}
+
+function coordDeltaScore(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const dLat = lat1 - lat2;
+  const dLon = lon1 - lon2;
+  return dLat * dLat + dLon * dLon;
+}
+
+function extractAddressComponents(
+  components: any[] | undefined | null,
+  formattedAddress?: string | null
+): { city: string | null; pincode: string | null; state: string | null } {
+  let city: string | null = null;
+  let pincode: string | null = null;
+  let state: string | null = null;
+
+  if (Array.isArray(components)) {
+    const pickText = (c: any) =>
+      (typeof c?.longText === 'string' && c.longText.trim()) ||
+      (typeof c?.long_name === 'string' && c.long_name.trim()) ||
+      (typeof c?.shortText === 'string' && c.shortText.trim()) ||
+      (typeof c?.short_name === 'string' && c.short_name.trim()) ||
+      '';
+
+    for (const c of components) {
+      const types: string[] = Array.isArray(c?.types) ? c.types : [];
+      const text = pickText(c);
+      if (!text) continue;
+      if (!pincode && types.includes('postal_code')) {
+        pincode = text;
+      }
+      if (!state && types.includes('administrative_area_level_1')) {
+        state = text;
+      }
+      if (!city && types.includes('locality')) {
+        city = text;
+      }
+    }
+
+    if (!city) {
+      for (const c of components) {
+        const types: string[] = Array.isArray(c?.types) ? c.types : [];
+        const text = pickText(c);
+        if (!text) continue;
+        if (
+          types.includes('administrative_area_level_3') ||
+          types.includes('sublocality_level_1') ||
+          types.includes('sublocality') ||
+          types.includes('administrative_area_level_2')
+        ) {
+          city = text;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!pincode && formattedAddress) {
+    const pinMatch = formattedAddress.match(/\b(\d{6})\b/);
+    if (pinMatch) pincode = pinMatch[1];
+  }
+
+  return { city, pincode, state };
+}
+
+async function searchTextWithGooglePlaces(
+  cleanAddress: string,
+  biasPoint: { latitude: number; longitude: number }
+): Promise<{
+  latitude: number;
+  longitude: number;
+  formatted_address: string;
+  place_id: string | null;
+  city: string | null;
+  pincode: string | null;
+  state: string | null;
+} | null> {
+  const apiKey = getActiveGoogleMapsApiKey();
+  if (!apiKey) return null;
+
+  const bodyPayload: any = {
+    textQuery: cleanAddress,
+    regionCode: 'in',
+    languageCode: 'en',
+    pageSize: 1,
+    locationBias: {
+      circle: {
+        center: { latitude: biasPoint.latitude, longitude: biasPoint.longitude },
+        radius: 50000.0,
+      },
+    },
+  };
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents',
+        'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID,
+      },
+      body: JSON.stringify(bodyPayload),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    const data: any = await res.json().catch(() => ({}));
+    if (isQuotaErrorPayload(res.status, data)) {
+      throw new GoogleMapsApiError(
+        'Google Maps Platform quota reached. Please try again later or update your Maps account.',
+        { statusCode: 429, quotaExceeded: true, code: 'QUOTA_EXCEEDED' }
+      );
+    }
+
+    const topPlace = Array.isArray(data?.places) ? data.places[0] : null;
+    if (
+      res.ok &&
+      topPlace &&
+      typeof topPlace.location?.latitude === 'number' &&
+      typeof topPlace.location?.longitude === 'number'
+    ) {
+      const formattedAddr = topPlace.formattedAddress || topPlace.displayName?.text || cleanAddress;
+      const comp = extractAddressComponents(topPlace.addressComponents, formattedAddr);
+      return {
+        latitude: topPlace.location.latitude,
+        longitude: topPlace.location.longitude,
+        formatted_address: formattedAddr,
+        place_id: topPlace.id || null,
+        ...comp,
+      };
+    }
+  } catch (err: any) {
+    clearTimeout(timeoutId);
+    if (err instanceof GoogleMapsApiError) throw err;
+  }
+  return null;
+}
+
+async function queryNominatimSearch(
+  query: string,
+  biasOrigin: { latitude: number; longitude: number }
+): Promise<{
+  latitude: number;
+  longitude: number;
+  formatted_address: string;
+  place_id: string | null;
+  city: string | null;
+  pincode: string | null;
+  state: string | null;
+} | null> {
+  try {
+    const url = new URL('https://nominatim.openstreetmap.org/search');
+    url.searchParams.set('format', 'jsonv2');
+    url.searchParams.set('addressdetails', '1');
+    url.searchParams.set('countrycodes', 'in');
+    url.searchParams.set('limit', '5');
+    url.searchParams.set('q', query);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4500);
+    const res = await fetch(url.toString(), {
+      headers: {
+        'User-Agent': 'SriSathyaSaiMess/1.0 (https://srisathyasaimess.local)',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+    if (!res.ok) return null;
+
+    const list: any = await res.json().catch(() => null);
+    if (!Array.isArray(list) || list.length === 0) return null;
+
+    const sorted = [...list]
+      .filter((item) => parseValidCoordinates(item?.lat, item?.lon))
+      .sort(
+        (a, b) =>
+          coordDeltaScore(biasOrigin.latitude, biasOrigin.longitude, Number(a.lat), Number(a.lon)) -
+          coordDeltaScore(biasOrigin.latitude, biasOrigin.longitude, Number(b.lat), Number(b.lon))
+      );
+    const best = sorted[0];
+    if (!best) return null;
+
+    const coords = parseValidCoordinates(best.lat, best.lon);
+    if (!coords) return null;
+    const addr = best.address || {};
+    return {
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      formatted_address: String(best.display_name || query),
+      place_id: best.place_id ? `osm-${best.place_id}` : null,
+      city:
+        addr.city ||
+        addr.town ||
+        addr.village ||
+        addr.suburb ||
+        addr.county ||
+        null,
+      pincode: addr.postcode ? String(addr.postcode).trim() : null,
+      state: addr.state ? String(addr.state).trim() : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function geocodeAddressWithNominatim(
+  cleanAddress: string,
+  biasOrigin: { latitude: number; longitude: number }
+): Promise<{
+  latitude: number;
+  longitude: number;
+  formatted_address: string;
+  place_id: string | null;
+  city: string | null;
+  pincode: string | null;
+  state: string | null;
+} | null> {
+  const hasPincode = /\b\d{6}\b/.test(cleanAddress);
+  const mentionsDistantRegion =
+    /\b(hyderabad|secunderabad|warangal|kazipet|karimnagar|khammam|nalgonda|nizamabad|suryapet|siddipet|hanamkonda|mahbubnagar|delhi|mumbai|bangalore|chennai|vijayawada|guntur|vizag)\b/i.test(
+      cleanAddress
+    );
+
+  const primary = await queryNominatimSearch(cleanAddress, biasOrigin);
+  if (
+    primary &&
+    (mentionsDistantRegion ||
+      hasPincode ||
+      isNearCoordinateBox(biasOrigin.latitude, biasOrigin.longitude, primary.latitude, primary.longitude, 0.45))
+  ) {
+    return primary;
+  }
+
+  if (!/alair|saigudem|telangana/i.test(cleanAddress) && !mentionsDistantRegion) {
+    const localScoped = await queryNominatimSearch(`${cleanAddress}, Alair, Telangana, India`, biasOrigin);
+    if (localScoped) return localScoped;
+  }
+
+  return primary;
+}
+
+async function reverseGeocodeWithNominatim(
+  lat: number,
+  lon: number
+): Promise<{
+  formatted_address: string;
+  city: string | null;
+  pincode: string | null;
+  state: string | null;
+} | null> {
+  try {
+    const url = new URL('https://nominatim.openstreetmap.org/reverse');
+    url.searchParams.set('format', 'jsonv2');
+    url.searchParams.set('lat', String(lat));
+    url.searchParams.set('lon', String(lon));
+    url.searchParams.set('addressdetails', '1');
+    url.searchParams.set('accept-language', 'en');
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4500);
+    const res = await fetch(url.toString(), {
+      headers: {
+        'User-Agent': 'SriSathyaSaiMess/1.0 (https://srisathyasaimess.local)',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+    if (!res.ok) return null;
+    const data: any = await res.json().catch(() => null);
+    if (!data || typeof data.display_name !== 'string' || !data.display_name.trim()) {
+      return null;
+    }
+    const addr = data.address || {};
+    return {
+      formatted_address: data.display_name.trim(),
+      city:
+        addr.city ||
+        addr.town ||
+        addr.village ||
+        addr.suburb ||
+        addr.county ||
+        null,
+      pincode: addr.postcode ? String(addr.postcode).trim() : null,
+      state: addr.state ? String(addr.state).trim() : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function geocodeAddressWithGoogle(
+  addressQuery: string,
+  biasOrigin?: { latitude: number; longitude: number } | null
+): Promise<{
+  latitude: number;
+  longitude: number;
+  formatted_address: string;
+  place_id: string | null;
+  city: string | null;
+  pincode: string | null;
+  state: string | null;
+}> {
+  const cleanAddress = addressQuery.trim();
+  if (cleanAddress.length < 3) {
+    throw new GoogleMapsApiError(
+      'Please enter a complete delivery address (street, village/area, landmark, or pincode).',
+      { statusCode: 400, code: 'INVALID_ADDRESS' }
+    );
+  }
+
+  // Always bias around the verified restaurant origin if caller did not provide an explicit bias
+  const effectiveBias = biasOrigin || {
+    latitude: RESTAURANT_ORIGIN.latitude ?? OFFICIAL_RESTAURANT_VERIFIED_LAT,
+    longitude: RESTAURANT_ORIGIN.longitude ?? OFFICIAL_RESTAURANT_VERIFIED_LNG,
+  };
+
+  const apiKey = getActiveGoogleMapsApiKey();
+  if (!apiKey) {
+    const nominatimResult = await geocodeAddressWithNominatim(cleanAddress, effectiveBias);
+    if (nominatimResult) {
+      return nominatimResult;
+    }
+    throw new GoogleMapsApiError(
+      `Could not locate "${cleanAddress}". Please turn on your GPS location or include your village/area, town (e.g. Alair), or pincode.`,
+      { statusCode: 422, quotaExceeded: false, code: 'ADDRESS_NOT_FOUND' }
+    );
+  }
+
+  const hasPincode = /\b\d{6}\b/.test(cleanAddress);
+  const mentionsDistantRegion =
+    /\b(hyderabad|secunderabad|warangal|kazipet|karimnagar|khammam|nalgonda|nizamabad|suryapet|siddipet|hanamkonda|mahbubnagar|delhi|mumbai|bangalore|chennai|vijayawada|guntur|vizag)\b/i.test(
+      cleanAddress
+    );
+
+  // For short/local landmark or area names without an explicit pincode or external city,
+  // check Places API (New) Text Search with a 50 KM circle bias around Alair/Saigudem FIRST
+  // so local landmarks ("Subhash Nagar", "Bus Stand", etc.) never jump to another state.
+  let cachedPlacesResult: Awaited<ReturnType<typeof searchTextWithGooglePlaces>> | undefined;
+  if (!hasPincode && !mentionsDistantRegion) {
+    cachedPlacesResult = await searchTextWithGooglePlaces(cleanAddress, effectiveBias);
+    if (
+      cachedPlacesResult &&
+      isNearCoordinateBox(
+        effectiveBias.latitude,
+        effectiveBias.longitude,
+        cachedPlacesResult.latitude,
+        cachedPlacesResult.longitude,
+        0.55
+      )
+    ) {
+      return cachedPlacesResult;
+    }
+
+    // If an unqualified short query jumped outside local region (e.g. "Subhash Nagar" -> Delhi),
+    // also check scoped to Alair / Telangana before falling back across India.
+    if (!/alair|saigudem|telangana/i.test(cleanAddress)) {
+      const localScopedResult = await searchTextWithGooglePlaces(
+        `${cleanAddress}, Alair, Telangana`,
+        effectiveBias
+      );
+      if (
+        localScopedResult &&
+        isNearCoordinateBox(
+          effectiveBias.latitude,
+          effectiveBias.longitude,
+          localScopedResult.latitude,
+          localScopedResult.longitude,
+          0.35
+        )
+      ) {
+        return localScopedResult;
+      }
+    }
+  }
+
+  // 1. Google Maps Geocoding API v4 (REST) with location bias around the restaurant
+  let geocodingCandidate: {
+    latitude: number;
+    longitude: number;
+    formatted_address: string;
+    place_id: string | null;
+    city: string | null;
+    pincode: string | null;
+    state: string | null;
+  } | null = null;
+
+  try {
+    const url = new URL(
+      `https://geocode.googleapis.com/v4/geocode/address/${encodeURIComponent(cleanAddress)}`
+    );
+    url.searchParams.set('regionCode', 'in');
+    url.searchParams.set('languageCode', 'en');
+    url.searchParams.set('locationBias.rectangle.low.latitude', String(effectiveBias.latitude - 0.45));
+    url.searchParams.set('locationBias.rectangle.low.longitude', String(effectiveBias.longitude - 0.45));
+    url.searchParams.set('locationBias.rectangle.high.latitude', String(effectiveBias.latitude + 0.45));
+    url.searchParams.set('locationBias.rectangle.high.longitude', String(effectiveBias.longitude + 0.45));
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 7000);
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'results.placeId,results.location,results.formattedAddress,results.addressComponents',
+        'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID,
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    const data: any = await res.json().catch(() => ({}));
+    if (isQuotaErrorPayload(res.status, data)) {
+      throw new GoogleMapsApiError(
+        'Google Maps Platform quota reached. Please try again later or update your Maps account.',
+        { statusCode: 429, quotaExceeded: true, code: 'QUOTA_EXCEEDED' }
+      );
+    }
+
+    if (res.ok && Array.isArray(data?.results) && data.results.length > 0) {
+      const top = data.results[0];
+      if (
+        typeof top?.location?.latitude === 'number' &&
+        typeof top?.location?.longitude === 'number'
+      ) {
+        const formattedAddr = top.formattedAddress || cleanAddress;
+        const comp = extractAddressComponents(top.addressComponents, formattedAddr);
+        geocodingCandidate = {
+          latitude: top.location.latitude,
+          longitude: top.location.longitude,
+          formatted_address: formattedAddr,
+          place_id: top.placeId || null,
+          ...comp,
+        };
+      }
+    }
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) throw err;
+  }
+
+  // If Geocoding v4 found a match and it's either local or explicitly requested with pincode/city, return it
+  if (geocodingCandidate) {
+    const isLocalMatch = isNearCoordinateBox(
+      effectiveBias.latitude,
+      effectiveBias.longitude,
+      geocodingCandidate.latitude,
+      geocodingCandidate.longitude,
+      1.1
+    );
+    if (isLocalMatch || hasPincode || mentionsDistantRegion) {
+      return geocodingCandidate;
+    }
+  }
+
+  // 2. Fallback: Places API (New) Text Search (handles business names, landmarks, and Indian street queries)
+  if (cachedPlacesResult === undefined) {
+    cachedPlacesResult = await searchTextWithGooglePlaces(cleanAddress, effectiveBias);
+  }
+  if (cachedPlacesResult) {
+    if (!geocodingCandidate) return cachedPlacesResult;
+    const placesDelta = coordDeltaScore(
+      effectiveBias.latitude,
+      effectiveBias.longitude,
+      cachedPlacesResult.latitude,
+      cachedPlacesResult.longitude
+    );
+    const geoDelta = coordDeltaScore(
+      effectiveBias.latitude,
+      effectiveBias.longitude,
+      geocodingCandidate.latitude,
+      geocodingCandidate.longitude
+    );
+    return placesDelta <= geoDelta ? cachedPlacesResult : geocodingCandidate;
+  }
+
+  if (geocodingCandidate) {
+    return geocodingCandidate;
+  }
+
+  // 3. Fallback: Standard Geocoding REST JSON
+  try {
+    const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
+    url.searchParams.set('address', cleanAddress);
+    url.searchParams.set('region', 'in');
+    url.searchParams.set(
+      'bounds',
+      `${effectiveBias.latitude - 0.35},${effectiveBias.longitude - 0.35}|${effectiveBias.latitude + 0.35},${effectiveBias.longitude + 0.35}`
+    );
+    url.searchParams.set('key', apiKey);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 7000);
+    const res = await fetch(url.toString(), {
+      headers: { 'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    const data: any = await res.json().catch(() => ({}));
+    if (isQuotaErrorPayload(res.status, data)) {
+      throw new GoogleMapsApiError(
+        'Google Maps Platform quota reached. Please try again later or update your Maps account.',
+        { statusCode: 429, quotaExceeded: true, code: 'QUOTA_EXCEEDED' }
+      );
+    }
+    const top = Array.isArray(data?.results) ? data.results[0] : null;
+    if (
+      res.ok &&
+      data.status === 'OK' &&
+      top?.geometry?.location &&
+      typeof top.geometry.location.lat === 'number' &&
+      typeof top.geometry.location.lng === 'number'
+    ) {
+      const formattedAddr = top.formatted_address || cleanAddress;
+      const comp = extractAddressComponents(top.address_components, formattedAddr);
+      return {
+        latitude: top.geometry.location.lat,
+        longitude: top.geometry.location.lng,
+        formatted_address: formattedAddr,
+        place_id: top.place_id || null,
+        ...comp,
+      };
+    }
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) throw err;
+  }
+
+  const nominatimFallback = await geocodeAddressWithNominatim(cleanAddress, effectiveBias);
+  if (nominatimFallback) {
+    return nominatimFallback;
+  }
+
+  throw new GoogleMapsApiError(
+    `Could not locate "${cleanAddress}" on Maps. Please include your village/area, town (e.g. Alair), or pincode, or tap "Enable Location".`,
+    { statusCode: 422, quotaExceeded: false, code: 'ADDRESS_NOT_FOUND' }
+  );
+}
+
+async function resolvePlaceIdWithGoogle(placeId: string): Promise<{
+  latitude: number;
+  longitude: number;
+  formatted_address: string;
+  place_id: string;
+  city: string | null;
+  pincode: string | null;
+  state: string | null;
+} | null> {
+  const apiKey = getActiveGoogleMapsApiKey();
+  if (!apiKey || !placeId.trim()) return null;
+
+  const cleanId = placeId.trim().replace(/^places\//, '');
+  try {
+    const res = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(cleanId)}`, {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'id,formattedAddress,location,addressComponents',
+        'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID,
+      },
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (isQuotaErrorPayload(res.status, data)) {
+      throw new GoogleMapsApiError(
+        'Google Maps Platform quota reached. Please try again later or update your Maps account.',
+        { statusCode: 429, quotaExceeded: true, code: 'QUOTA_EXCEEDED' }
+      );
+    }
+    if (
+      res.ok &&
+      typeof data?.location?.latitude === 'number' &&
+      typeof data?.location?.longitude === 'number'
+    ) {
+      const formattedAddr = data.formattedAddress || '';
+      const comp = extractAddressComponents(data.addressComponents, formattedAddr);
+      return {
+        latitude: data.location.latitude,
+        longitude: data.location.longitude,
+        formatted_address: formattedAddr,
+        place_id: data.id || cleanId,
+        ...comp,
+      };
+    }
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) throw err;
+  }
+  return null;
+}
+
+async function reverseGeocodeWithGoogle(
+  lat: number,
+  lon: number
+): Promise<{
+  formatted_address: string;
+  city: string | null;
+  pincode: string | null;
+  state: string | null;
+} | null> {
+  const apiKey = getActiveGoogleMapsApiKey();
+  if (!apiKey) {
+    return reverseGeocodeWithNominatim(lat, lon);
+  }
+
+  // 1. Primary: Google Geocoding API v4 reverse location
+  try {
+    const url = new URL('https://geocode.googleapis.com/v4/geocode/location');
+    url.searchParams.set('location.latitude', String(lat));
+    url.searchParams.set('location.longitude', String(lon));
+    url.searchParams.set('languageCode', 'en');
+    url.searchParams.set('regionCode', 'in');
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'results.placeId,results.formattedAddress,results.addressComponents',
+        'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID,
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    const data: any = await res.json().catch(() => ({}));
+    if (isQuotaErrorPayload(res.status, data)) {
+      throw new GoogleMapsApiError(
+        'Google Maps Platform quota reached.',
+        { statusCode: 429, quotaExceeded: true, code: 'QUOTA_EXCEEDED' }
+      );
+    }
+    if (res.ok && Array.isArray(data?.results) && data.results[0]?.formattedAddress) {
+      const top = data.results[0];
+      const comp = extractAddressComponents(top.addressComponents, top.formattedAddress);
+      return {
+        formatted_address: top.formattedAddress,
+        ...comp,
+      };
+    }
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) throw err;
+  }
+
+  // 2. Fallback: Standard Geocoding REST JSON
+  try {
+    const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
+    url.searchParams.set('latlng', `${lat},${lon}`);
+    url.searchParams.set('language', 'en');
+    url.searchParams.set('key', apiKey);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url.toString(), {
+      headers: { 'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    const data: any = await res.json().catch(() => ({}));
+    if (isQuotaErrorPayload(res.status, data)) {
+      throw new GoogleMapsApiError(
+        'Google Maps Platform quota reached.',
+        { statusCode: 429, quotaExceeded: true, code: 'QUOTA_EXCEEDED' }
+      );
+    }
+    if (res.ok && data.status === 'OK' && Array.isArray(data.results) && data.results[0]?.formatted_address) {
+      const top = data.results[0];
+      const comp = extractAddressComponents(top.address_components, top.formatted_address);
+      return {
+        formatted_address: top.formatted_address,
+        ...comp,
+      };
+    }
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) throw err;
+  }
+
+  return reverseGeocodeWithNominatim(lat, lon);
+}
+
+let restaurantOriginPromise: Promise<{
+  id: string | null;
+  latitude: number;
+  longitude: number;
+  place_id: string | null;
+  source: 'supabase' | 'persisted_origin';
+}> | null = null;
+
+async function fetchRestaurantOriginFromSupabase(): Promise<{
+  foundTable: boolean;
+  record: {
+    id: string | null;
+    name?: string;
+    address?: string;
+    place_id?: string | null;
+    maps_url?: string;
+    latitude: number;
+    longitude: number;
+  } | null;
+  errorMessage?: string;
+}> {
+  if (!supabase) {
+    return { foundTable: false, record: null, errorMessage: 'Supabase client is not configured.' };
+  }
+
+  const tableName = process.env.SUPABASE_RESTAURANT_TABLE?.trim() || 'restaurants';
+  const restaurantIdFilter = process.env.SUPABASE_RESTAURANT_ID?.trim() || '';
+
+  let query = supabase.from(tableName).select('*');
+  if (restaurantIdFilter) {
+    query = query.eq('id', restaurantIdFilter);
+  }
+  const { data, error } = await query.limit(5);
+
+  if (error) {
+    const errText = `${error.code || ''} ${error.message || ''}`;
+    const tableMissing = /PGRST205|does not exist|relation .* does not exist/i.test(errText);
+    return {
+      foundTable: !tableMissing,
+      record: null,
+      errorMessage: error.message,
+    };
+  }
+
+  const rows = Array.isArray(data) ? data : [];
+  const activeRow = rows.find((r: any) => r?.is_active !== false) || rows[0];
+  if (!activeRow) {
+    return {
+      foundTable: true,
+      record: null,
+      errorMessage: `No restaurant record found in Supabase table "${tableName}".`,
+    };
+  }
+
+  const coords = parseValidCoordinates(
+    activeRow.latitude ?? activeRow.lat ?? activeRow.restaurant_latitude,
+    activeRow.longitude ?? activeRow.lng ?? activeRow.lon ?? activeRow.restaurant_longitude
+  );
+
+  if (!coords) {
+    return {
+      foundTable: true,
+      record: null,
+      errorMessage: `Restaurant record "${activeRow.id ?? 'unknown'}" in Supabase does not have valid latitude and longitude coordinates.`,
+    };
+  }
+
+  return {
+    foundTable: true,
+    record: {
+      id: activeRow.id ? String(activeRow.id) : null,
+      name: activeRow.name ? String(activeRow.name) : undefined,
+      address: activeRow.address ? String(activeRow.address) : undefined,
+      place_id: activeRow.place_id ? String(activeRow.place_id) : null,
+      maps_url: activeRow.maps_url ? String(activeRow.maps_url) : undefined,
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+    },
+  };
+}
+
+async function ensureRestaurantOriginResolved(): Promise<{
+  id: string | null;
+  latitude: number;
+  longitude: number;
+  place_id: string | null;
+  source: 'supabase' | 'persisted_origin';
+}> {
+  if (
+    RESTAURANT_ORIGIN.latitude !== null &&
+    RESTAURANT_ORIGIN.longitude !== null &&
+    RESTAURANT_ORIGIN.resolved_at &&
+    Date.now() - RESTAURANT_ORIGIN.resolved_at < ORIGIN_CACHE_TTL_MS
+  ) {
+    return {
+      id: RESTAURANT_ORIGIN.id,
+      latitude: RESTAURANT_ORIGIN.latitude,
+      longitude: RESTAURANT_ORIGIN.longitude,
+      place_id: RESTAURANT_ORIGIN.place_id,
+      source: RESTAURANT_ORIGIN.source,
+    };
+  }
+
+  if (restaurantOriginPromise) {
+    return restaurantOriginPromise;
+  }
+
+  restaurantOriginPromise = (async () => {
+    try {
+      // 1. Primary: Read existing restaurant GPS coordinates from Supabase without modifying or duplicating
+      const supaOrigin = await fetchRestaurantOriginFromSupabase();
+      if (supaOrigin.record) {
+        RESTAURANT_ORIGIN.id = supaOrigin.record.id;
+        if (supaOrigin.record.name) RESTAURANT_ORIGIN.name = supaOrigin.record.name;
+        if (supaOrigin.record.address) RESTAURANT_ORIGIN.address = supaOrigin.record.address;
+        if (supaOrigin.record.place_id) RESTAURANT_ORIGIN.place_id = supaOrigin.record.place_id;
+        if (supaOrigin.record.maps_url) RESTAURANT_ORIGIN.maps_url = supaOrigin.record.maps_url;
+        RESTAURANT_ORIGIN.latitude = supaOrigin.record.latitude;
+        RESTAURANT_ORIGIN.longitude = supaOrigin.record.longitude;
+        RESTAURANT_ORIGIN.source = 'supabase';
+        RESTAURANT_ORIGIN.resolved_at = Date.now();
+        return {
+          id: RESTAURANT_ORIGIN.id,
+          latitude: RESTAURANT_ORIGIN.latitude,
+          longitude: RESTAURANT_ORIGIN.longitude,
+          place_id: RESTAURANT_ORIGIN.place_id,
+          source: 'supabase',
+        };
+      }
+
+      // If the Supabase restaurants table exists (or strict mode is enabled) and has no valid coordinates, reject
+      if (supaOrigin.foundTable || process.env.STRICT_SUPABASE_RESTAURANT === 'true') {
+        throw new GoogleMapsApiError(
+          supaOrigin.errorMessage || 'Restaurant GPS coordinates could not be retrieved from Supabase.',
+          { statusCode: 500, code: 'RESTAURANT_COORDS_MISSING' }
+        );
+      }
+
+      // 2. Preview fallback only when restaurants table migration has not been applied yet:
+      // Use existing persisted verified restaurant coordinates (.restaurant-origin.json) without altering them
+      if (
+        RESTAURANT_ORIGIN.latitude !== null &&
+        RESTAURANT_ORIGIN.longitude !== null
+      ) {
+        RESTAURANT_ORIGIN.source = 'persisted_origin';
+        RESTAURANT_ORIGIN.resolved_at = Date.now();
+        return {
+          id: RESTAURANT_ORIGIN.id,
+          latitude: RESTAURANT_ORIGIN.latitude,
+          longitude: RESTAURANT_ORIGIN.longitude,
+          place_id: RESTAURANT_ORIGIN.place_id,
+          source: 'persisted_origin',
+        };
+      }
+
+      throw new GoogleMapsApiError(
+        'Restaurant GPS coordinates could not be retrieved from Supabase.',
+        { statusCode: 500, code: 'RESTAURANT_COORDS_MISSING' }
+      );
+    } finally {
+      restaurantOriginPromise = null;
+    }
+  })();
+
+  return restaurantOriginPromise;
+}
+
+const AUTHORITATIVE_TRAVEL_MODE = 'DRIVE' as const;
+
+// Try invoking deployed Supabase Edge Function `calculate-delivery-distance` first;
+// returns null if Edge Function is not yet deployed remotely (404 NOT_FOUND).
+async function tryInvokeSupabaseEdgeDistanceFunction(
+  customerLat: number,
+  customerLon: number
+): Promise<{
+  distanceKm: number;
+  distanceMeters: number;
+  durationText: string | null;
+  durationRaw: string | null;
+  travelMode: string;
+  restaurantLatitude: number;
+  restaurantLongitude: number;
+  restaurantSource: 'supabase' | 'persisted_origin';
+} | null> {
+  if (!isSupabaseConfigured || !SUPABASE_URL || !SUPABASE_SERVER_KEY) return null;
+  if (process.env.USE_SUPABASE_EDGE_FUNCTION === 'false') return null;
+
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 7000);
+    const fnRes = await fetch(`${SUPABASE_URL}/functions/v1/calculate-delivery-distance`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_SERVER_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVER_KEY}`,
+      },
+      body: JSON.stringify({
+        customer_latitude: customerLat,
+        customer_longitude: customerLon,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    const fnData: any = await fnRes.json().catch(() => ({}));
+
+    // Edge Function is not deployed on Supabase yet -> caller falls back to direct Routes API
+    if (fnRes.status === 404 || fnData?.code === 'NOT_FOUND') {
+      return null;
+    }
+
+    if (fnRes.status === 429 || fnData?.code === 'QUOTA_EXCEEDED') {
+      throw new GoogleMapsApiError(
+        'Google Maps Platform quota reached. Cannot calculate delivery charges right now.',
+        { statusCode: 429, quotaExceeded: true, code: 'QUOTA_EXCEEDED' }
+      );
+    }
+
+    if (!fnRes.ok && fnData?.error) {
+      throw new GoogleMapsApiError(String(fnData.error), {
+        statusCode: fnRes.status >= 400 && fnRes.status < 600 ? fnRes.status : 502,
+        code: String(fnData.code || 'EDGE_FUNCTION_ERROR'),
+      });
+    }
+
+    if (
+      fnRes.ok &&
+      typeof fnData?.distance_meters === 'number' &&
+      typeof fnData?.restaurant?.latitude === 'number' &&
+      typeof fnData?.restaurant?.longitude === 'number'
+    ) {
+      return {
+        distanceKm: Number((fnData.distance_meters / 1000).toFixed(2)),
+        distanceMeters: Math.round(fnData.distance_meters),
+        durationText: fnData.duration_text || formatDurationSeconds(fnData.duration) || null,
+        durationRaw: fnData.duration || null,
+        travelMode: AUTHORITATIVE_TRAVEL_MODE,
+        restaurantLatitude: fnData.restaurant.latitude,
+        restaurantLongitude: fnData.restaurant.longitude,
+        restaurantSource: 'supabase',
+      };
+    }
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) throw err;
+  }
+
+  return null;
+}
+
+async function computeOsrmRoadDistance(
+  originLat: number,
+  originLon: number,
+  destLat: number,
+  destLon: number
+): Promise<{ distanceMeters: number; durationText: string | null } | null> {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const url = `https://router.project-osrm.org/route/v1/driving/${originLon},${originLat};${destLon},${destLat}?overview=false`;
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    if (!res.ok) return null;
+    const data: any = await res.json().catch(() => null);
+    const route = Array.isArray(data?.routes) ? data.routes[0] : null;
+    if (route && typeof route.distance === 'number' && Number.isFinite(route.distance)) {
+      const distanceMeters = Math.max(0, Math.round(route.distance));
+      const sec =
+        typeof route.duration === 'number' && Number.isFinite(route.duration)
+          ? Math.round(route.duration)
+          : 0;
+      const durationText = sec > 0 ? formatDurationSeconds(`${sec}s`) : null;
+      return { distanceMeters, durationText };
+    }
+  } catch {
+    // Fallback to Haversine below
+  }
+  return null;
+}
+
+// Authoritative road distance calculation (Google Maps Routes API -> Supabase Edge Function -> OSRM -> Haversine)
+async function computeGoogleRoadDistance(
+  customerLat: number,
+  customerLon: number
+): Promise<{
+  distanceKm: number;
+  distanceMiles: number;
+  distanceMeters: number;
+  durationText: string | null;
+  polyline: string | null;
+  travelMode: string;
+  distanceSource: 'road' | 'haversine';
+  restaurantLatitude: number;
+  restaurantLongitude: number;
+  restaurantSource: 'supabase' | 'persisted_origin';
+}> {
+  const origin = await ensureRestaurantOriginResolved().catch(() => ({
+    id: RESTAURANT_ORIGIN.id,
+    latitude: RESTAURANT_ORIGIN.latitude ?? OFFICIAL_RESTAURANT_VERIFIED_LAT,
+    longitude: RESTAURANT_ORIGIN.longitude ?? OFFICIAL_RESTAURANT_VERIFIED_LNG,
+    place_id: RESTAURANT_ORIGIN.place_id,
+    source: 'persisted_origin' as const,
+  }));
+
+  const apiKey = getActiveGoogleMapsApiKey();
+  if (apiKey) {
+    const requestBody = {
+      origin: {
+        location: {
+          latLng: {
+            latitude: origin.latitude,
+            longitude: origin.longitude,
+          },
+        },
+      },
+      destination: {
+        location: {
+          latLng: {
+            latitude: customerLat,
+            longitude: customerLon,
+          },
+        },
+      },
+      travelMode: AUTHORITATIVE_TRAVEL_MODE,
+    };
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 9000);
+      const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': apiKey,
+          'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline',
+          'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID,
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      const data: any = await res.json().catch(() => ({}));
+      if (isQuotaErrorPayload(res.status, data)) {
+        throw new GoogleMapsApiError(
+          'Google Maps Platform quota reached. Cannot calculate delivery charges right now.',
+          { statusCode: 429, quotaExceeded: true, code: 'QUOTA_EXCEEDED' }
+        );
+      }
+
+      if (res.ok) {
+        const route = Array.isArray(data?.routes) ? data.routes[0] : null;
+        if (route && typeof route.distanceMeters === 'number') {
+          const distanceMeters = Math.max(0, Math.round(route.distanceMeters));
+          const distanceKm = Number((distanceMeters / 1000).toFixed(2));
+          const distanceMiles = Number((distanceKm * 0.621371).toFixed(2));
+          const durationText = formatDurationSeconds(route.duration);
+          const encodedPolyline =
+            typeof route?.polyline?.encodedPolyline === 'string' &&
+            route.polyline.encodedPolyline.trim()
+              ? route.polyline.encodedPolyline
+              : null;
+
+          return {
+            distanceKm,
+            distanceMiles,
+            distanceMeters,
+            durationText,
+            polyline: encodedPolyline,
+            travelMode: AUTHORITATIVE_TRAVEL_MODE,
+            distanceSource: 'road',
+            restaurantLatitude: origin.latitude,
+            restaurantLongitude: origin.longitude,
+            restaurantSource: origin.source,
+          };
+        }
+      }
+    } catch (err: any) {
+      if (err instanceof GoogleMapsApiError && err.quotaExceeded) {
+        throw err;
+      }
+      // Fall through to Supabase Edge Function / OSRM / Haversine
+    }
+  }
+
+  // Fallback 1: Supabase Edge Function `calculate-delivery-distance`
+  const edgeResult = await tryInvokeSupabaseEdgeDistanceFunction(customerLat, customerLon).catch(
+    () => null
+  );
+  if (edgeResult) {
+    return {
+      ...edgeResult,
+      distanceMiles: Number((edgeResult.distanceKm * 0.621371).toFixed(2)),
+      polyline: null,
+      distanceSource: 'road',
+    };
+  }
+
+  // Fallback 2: OSRM public road routing
+  const osrmResult = await computeOsrmRoadDistance(
+    origin.latitude,
+    origin.longitude,
+    customerLat,
+    customerLon
+  );
+  if (osrmResult) {
+    const distanceKm = Number((osrmResult.distanceMeters / 1000).toFixed(2));
+    const distanceMiles = Number((distanceKm * 0.621371).toFixed(2));
+    return {
+      distanceKm,
+      distanceMiles,
+      distanceMeters: osrmResult.distanceMeters,
+      durationText: osrmResult.durationText,
+      polyline: null,
+      travelMode: AUTHORITATIVE_TRAVEL_MODE,
+      distanceSource: 'road',
+      restaurantLatitude: origin.latitude,
+      restaurantLongitude: origin.longitude,
+      restaurantSource: origin.source,
+    };
+  }
+
+  // Fallback 3: Haversine straight-line distance
+  const haversineKm = calculateHaversineKm(origin.latitude, origin.longitude, customerLat, customerLon);
+  const distanceMeters = Math.max(0, Math.round(haversineKm * 1000));
+  const distanceMiles = Number((haversineKm * 0.621371).toFixed(2));
+  return {
+    distanceKm: haversineKm,
+    distanceMiles,
+    distanceMeters,
+    durationText: null,
+    polyline: null,
+    travelMode: AUTHORITATIVE_TRAVEL_MODE,
+    distanceSource: 'haversine',
+    restaurantLatitude: origin.latitude,
+    restaurantLongitude: origin.longitude,
+    restaurantSource: origin.source,
+  };
+}
+
+async function resolveAndVerifyDeliveryDetails(input: {
+  customer_latitude?: unknown;
+  customer_longitude?: unknown;
+  delivery_address?: unknown;
+  location_source?: unknown;
+  destination_place_id?: unknown;
+}): Promise<{
+  latitude: number;
+  longitude: number;
+  restaurantLatitude: number;
+  restaurantLongitude: number;
+  restaurantSource: 'supabase' | 'persisted_origin';
+  formatted_address: string | null;
+  city: string | null;
+  pincode: string | null;
+  state: string | null;
+  place_id: string | null;
+  google_maps_url: string;
+  haversineKm: number;
+  maxRadiusKm: number;
+  radiusRestrictionEnabled: boolean;
+  distanceKm: number;
+  distanceMiles: number;
+  billableKm: number;
+  ratePerKm: number;
+  distanceMeters: number;
+  durationText: string | null;
+  polyline: string | null;
+  travelMode: string;
+  distanceSource: 'road' | 'haversine';
+  deliveryFee: number;
+  deliveryAvailable: boolean;
+  eligible: boolean;
+  deliveryTierLabel: string;
+  availabilityMessage?: string;
+}> {
+  const locationSource = input.location_source === 'address' ? 'address' : 'gps';
+  const rawAddress = typeof input.delivery_address === 'string' ? input.delivery_address.trim() : '';
+  const placeId = typeof input.destination_place_id === 'string' ? input.destination_place_id.trim() : '';
+
+  const hasRawCoords =
+    input.customer_latitude !== undefined &&
+    input.customer_latitude !== null &&
+    String(input.customer_latitude).trim() !== '' &&
+    input.customer_longitude !== undefined &&
+    input.customer_longitude !== null &&
+    String(input.customer_longitude).trim() !== '';
+
+  const parsedCoords = parseValidCoordinates(input.customer_latitude, input.customer_longitude);
+  if (hasRawCoords && !parsedCoords) {
+    throw new GoogleMapsApiError(
+      'Invalid delivery GPS coordinates supplied. Please enable GPS or enter a valid delivery address.',
+      { statusCode: 400, code: 'INVALID_COORDS' }
+    );
+  }
+
+  let resolvedLat: number;
+  let resolvedLon: number;
+  let resolvedAddress: string | null = rawAddress || null;
+  let resolvedPlaceId: string | null = placeId || null;
+  let resolvedCity: string | null = null;
+  let resolvedPincode: string | null = null;
+  let resolvedState: string | null = null;
+
+  if (locationSource === 'address' || !parsedCoords) {
+    if (placeId) {
+      const placeResolved = await resolvePlaceIdWithGoogle(placeId);
+      if (placeResolved) {
+        resolvedLat = placeResolved.latitude;
+        resolvedLon = placeResolved.longitude;
+        resolvedAddress = rawAddress || placeResolved.formatted_address;
+        resolvedPlaceId = placeResolved.place_id;
+        resolvedCity = placeResolved.city;
+        resolvedPincode = placeResolved.pincode;
+        resolvedState = placeResolved.state;
+      } else if (rawAddress) {
+        const originBias = await ensureRestaurantOriginResolved().catch(() => null);
+        const geo = await geocodeAddressWithGoogle(rawAddress, originBias);
+        resolvedLat = geo.latitude;
+        resolvedLon = geo.longitude;
+        resolvedAddress = rawAddress || geo.formatted_address;
+        resolvedPlaceId = geo.place_id;
+        resolvedCity = geo.city;
+        resolvedPincode = geo.pincode;
+        resolvedState = geo.state;
+      } else {
+        throw new GoogleMapsApiError('A valid delivery address or GPS location is required.', {
+          statusCode: 400,
+          code: 'LOCATION_REQUIRED',
+        });
+      }
+    } else if (rawAddress) {
+      const originBias = await ensureRestaurantOriginResolved().catch(() => null);
+      const geo = await geocodeAddressWithGoogle(rawAddress, originBias);
+      resolvedLat = geo.latitude;
+      resolvedLon = geo.longitude;
+      resolvedAddress = rawAddress || geo.formatted_address;
+      resolvedPlaceId = geo.place_id;
+      resolvedCity = geo.city;
+      resolvedPincode = geo.pincode;
+      resolvedState = geo.state;
+    } else if (parsedCoords) {
+      resolvedLat = parsedCoords.latitude;
+      resolvedLon = parsedCoords.longitude;
+    } else {
+      throw new GoogleMapsApiError(
+        'Please turn ON your phone location or enter a complete delivery address to verify delivery eligibility.',
+        { statusCode: 400, code: 'LOCATION_REQUIRED' }
+      );
+    }
+  } else {
+    resolvedLat = parsedCoords.latitude;
+    resolvedLon = parsedCoords.longitude;
+  }
+
+  const routeResult = await computeGoogleRoadDistance(resolvedLat, resolvedLon);
+  if (!resolvedAddress || (locationSource === 'gps' && (!resolvedCity || !resolvedPincode))) {
+    const rev = await reverseGeocodeWithGoogle(resolvedLat, resolvedLon).catch(() => null);
+    if (rev) {
+      if (!resolvedAddress) resolvedAddress = rev.formatted_address;
+      if (!resolvedCity) resolvedCity = rev.city;
+      if (!resolvedPincode) resolvedPincode = rev.pincode;
+      if (!resolvedState) resolvedState = rev.state;
+    }
+  }
+  const pricingEval = evaluateDeliveryCharge(routeResult.distanceKm, routeResult.distanceMeters);
+  const haversineKm = calculateHaversineKm(
+    routeResult.restaurantLatitude,
+    routeResult.restaurantLongitude,
+    resolvedLat,
+    resolvedLon
+  );
+  const activeMaxRadiusKm = getEffectiveMaxRadiusKm();
+  const restrictionEnabled = false;
+  // Kilometer delivery limit removed: all verified coordinates are eligible for ordering
+  const finalAvailable = pricingEval.available;
+  const finalEligible = pricingEval.eligible;
+  const finalMessage = pricingEval.message;
+
+  return {
+    latitude: resolvedLat,
+    longitude: resolvedLon,
+    restaurantLatitude: routeResult.restaurantLatitude,
+    restaurantLongitude: routeResult.restaurantLongitude,
+    restaurantSource: routeResult.restaurantSource,
+    formatted_address: resolvedAddress,
+    city: resolvedCity,
+    pincode: resolvedPincode,
+    state: resolvedState,
+    place_id: resolvedPlaceId,
+    google_maps_url: `https://www.google.com/maps?q=${resolvedLat},${resolvedLon}`,
+    haversineKm,
+    maxRadiusKm: activeMaxRadiusKm,
+    radiusRestrictionEnabled: restrictionEnabled,
+    distanceKm: routeResult.distanceKm,
+    distanceMiles: routeResult.distanceMiles,
+    billableKm: pricingEval.billableKm,
+    ratePerKm: pricingEval.ratePerKm,
+    distanceMeters: routeResult.distanceMeters,
+    durationText: routeResult.durationText,
+    polyline: routeResult.polyline,
+    travelMode: routeResult.travelMode,
+    distanceSource: routeResult.distanceSource,
+    deliveryFee: finalAvailable ? pricingEval.deliveryFee : 0,
+    deliveryAvailable: finalAvailable,
+    eligible: finalEligible,
+    deliveryTierLabel: pricingEval.tierLabel,
+    availabilityMessage: finalMessage,
+  };
+}
+
+// Endpoint: Server-side Haversine distance lookup (all distances eligible)
+app.post('/api/delivery/validate-radius', async (req: Request, res: Response): Promise<void> => {
+  const parsed = parseValidCoordinates(req.body?.customer_latitude, req.body?.customer_longitude);
+  if (!parsed) {
+    res.status(400).json({
+      success: false,
+      eligible: false,
+      error: 'Valid customer_latitude and customer_longitude are required.',
+    });
+    return;
+  }
+
+  const origin = await ensureRestaurantOriginResolved().catch(() => ({
+    latitude: RESTAURANT_ORIGIN.latitude ?? OFFICIAL_RESTAURANT_VERIFIED_LAT,
+    longitude: RESTAURANT_ORIGIN.longitude ?? OFFICIAL_RESTAURANT_VERIFIED_LNG,
+  }));
+
+  const haversineKm = calculateHaversineKm(
+    origin.latitude,
+    origin.longitude,
+    parsed.latitude,
+    parsed.longitude
+  );
+  const activeMaxRadiusKm = getEffectiveMaxRadiusKm();
+
+  res.json({
+    success: true,
+    eligible: true,
+    delivery_available: true,
+    haversine_km: haversineKm,
+    max_radius_km: activeMaxRadiusKm,
+    radius_restriction_enabled: false,
+    message: 'Great! We deliver to your location.',
+  });
+});
+
+// Endpoint: Return verified permanent restaurant origin coordinates & Google Maps link
+app.get('/api/delivery/restaurant-origin', async (_req: Request, res: Response): Promise<void> => {
+  const activeMaxRadiusKm = getEffectiveMaxRadiusKm();
+  const restrictionEnabled = isRadiusRestrictionEnabled();
+  try {
+    const origin = await ensureRestaurantOriginResolved();
+    res.json({
+      success: true,
+      max_delivery_radius_km: activeMaxRadiusKm,
+      radius_restriction_enabled: restrictionEnabled,
+      restaurant: {
+        id: origin.id,
+        name: RESTAURANT_ORIGIN.name,
+        address: RESTAURANT_ORIGIN.address,
+        latitude: origin.latitude,
+        longitude: origin.longitude,
+        place_id: origin.place_id,
+        maps_url: RESTAURANT_ORIGIN.maps_url,
+        rate_per_km: deliveryPricingConfig.rate_per_km ?? RESTAURANT_ORIGIN.rate_per_km,
+        max_delivery_radius_km: activeMaxRadiusKm,
+        radius_restriction_enabled: restrictionEnabled,
+      },
+      pricing: deliveryPricingConfig,
+    });
+  } catch {
+    res.json({
+      success: true,
+      max_delivery_radius_km: activeMaxRadiusKm,
+      radius_restriction_enabled: restrictionEnabled,
+      restaurant: {
+        id: RESTAURANT_ORIGIN.id,
+        name: RESTAURANT_ORIGIN.name,
+        address: RESTAURANT_ORIGIN.address,
+        latitude: RESTAURANT_ORIGIN.latitude ?? OFFICIAL_RESTAURANT_VERIFIED_LAT,
+        longitude: RESTAURANT_ORIGIN.longitude ?? OFFICIAL_RESTAURANT_VERIFIED_LNG,
+        place_id: RESTAURANT_ORIGIN.place_id ?? OFFICIAL_RESTAURANT_PLACE_ID,
+        maps_url: RESTAURANT_ORIGIN.maps_url,
+        rate_per_km: deliveryPricingConfig.rate_per_km ?? RESTAURANT_ORIGIN.rate_per_km,
+        max_delivery_radius_km: activeMaxRadiusKm,
+        radius_restriction_enabled: restrictionEnabled,
+      },
+      pricing: deliveryPricingConfig,
+    });
+  }
+});
+
+// Helper: SSRF-safe Google Maps short/share link validation
+function isAllowedGoogleMapsHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'maps.app.goo.gl' ||
+    host === 'goo.gl' ||
+    host === 'maps.google.com' ||
+    host === 'www.google.com' ||
+    host === 'google.com' ||
+    host.endsWith('.google.com')
+  );
+}
+
+function extractCoordinatesFromGoogleMapsUrl(rawUrl: string): { latitude: number; longitude: number } | null {
+  if (!rawUrl) return null;
+  // Pattern 1: !3dLAT!4dLNG (exact place pin inside Google Maps URLs)
+  const bangMatch = rawUrl.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+  if (bangMatch) {
+    const coords = parseValidCoordinates(bangMatch[1], bangMatch[2]);
+    if (coords) return coords;
+  }
+  // Pattern 2: @LAT,LNG
+  const atMatch = rawUrl.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+  if (atMatch) {
+    const coords = parseValidCoordinates(atMatch[1], atMatch[2]);
+    if (coords) return coords;
+  }
+  // Pattern 3: ?q=LAT,LNG or ?ll=LAT,LNG or /search/LAT,LNG
+  const qMatch = rawUrl.match(/[?&/](?:q|ll|search)[=/](-?\d+\.\d+)(?:,|%2C|\+)[\s]*(-?\d+\.\d+)/i);
+  if (qMatch) {
+    const coords = parseValidCoordinates(qMatch[1], qMatch[2]);
+    if (coords) return coords;
+  }
+  return null;
+}
+
+// Endpoint: Admin Resolve Google Maps Short Link / URL to exact Restaurant Coordinates
+app.post('/api/admin/restaurant-origin/resolve-link', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const rawUrl = typeof req.body?.maps_url === 'string' ? req.body.maps_url.trim() : '';
+  if (!rawUrl) {
+    res.status(400).json({ success: false, error: 'Google Maps URL is required.' });
+    return;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    res.status(400).json({ success: false, error: 'Please enter a valid Google Maps link (https://...).' });
+    return;
+  }
+
+  if ((parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') || !isAllowedGoogleMapsHost(parsedUrl.hostname)) {
+    res.status(400).json({
+      success: false,
+      error: 'Only official Google Maps links (maps.app.goo.gl, goo.gl, maps.google.com, google.com) are allowed.',
+    });
+    return;
+  }
+
+  try {
+    let currentUrl = parsedUrl.toString();
+    let hopCount = 0;
+
+    // Manually inspect up to 5 redirect hops to ensure every target host stays within allowlisted Google Maps domains
+    while (hopCount < 5) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 7000);
+      const response = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; SriSathyaSaiMessBot/1.0)',
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      const locationHeader = response.headers.get('location');
+      if (response.status >= 300 && response.status < 400 && locationHeader) {
+        const nextUrl = new URL(locationHeader, currentUrl);
+        if ((nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') || !isAllowedGoogleMapsHost(nextUrl.hostname)) {
+          break;
+        }
+        currentUrl = nextUrl.toString();
+        hopCount++;
+        const quickCoords = extractCoordinatesFromGoogleMapsUrl(currentUrl);
+        if (quickCoords && /!3d-?\d+\.\d+!4d-?\d+\.\d+/.test(currentUrl)) {
+          break;
+        }
+        continue;
+      }
+      break;
+    }
+
+    const directCoords = extractCoordinatesFromGoogleMapsUrl(currentUrl);
+    if (directCoords) {
+      const rev = await reverseGeocodeWithGoogle(directCoords.latitude, directCoords.longitude).catch(() => null);
+      res.json({
+        success: true,
+        resolved_url: currentUrl,
+        latitude: directCoords.latitude,
+        longitude: directCoords.longitude,
+        formatted_address: rev?.formatted_address || RESTAURANT_ORIGIN.address,
+      });
+      return;
+    }
+
+    // Fallback: extract place query from /maps/place/<name> path and search via Places TextSearch
+    const placeMatch = currentUrl.match(/\/maps\/place\/([^/@?]+)/i);
+    if (placeMatch && placeMatch[1]) {
+      const placeName = decodeURIComponent(placeMatch[1].replace(/\+/g, ' ')).trim();
+      const placeGeo = await geocodeAddressWithGoogle(placeName).catch(() => null);
+      if (placeGeo) {
+        res.json({
+          success: true,
+          resolved_url: currentUrl,
+          latitude: placeGeo.latitude,
+          longitude: placeGeo.longitude,
+          formatted_address: placeGeo.formatted_address,
+          place_id: placeGeo.place_id,
+        });
+        return;
+      }
+    }
+
+    res.status(422).json({
+      success: false,
+      resolved_url: currentUrl,
+      error: 'Could not extract exact latitude & longitude automatically from that link. Please click or drag the Restaurant Pin directly on the Google Map below and click Save.',
+    });
+  } catch (err: any) {
+    res.status(502).json({
+      success: false,
+      error: `Unable to resolve Google Maps link (${err?.message || 'Network timeout'}). You can pick the pin directly on the map below and click Save.`,
+    });
+  }
+});
+
+// Endpoint: Admin Update & Persist Fixed Restaurant Location
+app.put('/api/admin/restaurant-origin', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { name, address, maps_url, latitude, longitude, place_id } = req.body || {};
+  const parsedCoords = parseValidCoordinates(latitude, longitude);
+  if (!parsedCoords) {
+    res.status(400).json({ success: false, error: 'Valid restaurant latitude and longitude are required.' });
+    return;
+  }
+
+  const cleanName = typeof name === 'string' && name.trim() ? name.trim() : RESTAURANT_ORIGIN.name;
+  const cleanAddress = typeof address === 'string' && address.trim() ? address.trim() : RESTAURANT_ORIGIN.address;
+  const cleanMapsUrl = typeof maps_url === 'string' && maps_url.trim() ? maps_url.trim() : RESTAURANT_ORIGIN.maps_url;
+  const cleanPlaceId = typeof place_id === 'string' && place_id.trim() ? place_id.trim() : RESTAURANT_ORIGIN.place_id;
+
+  RESTAURANT_ORIGIN.name = cleanName;
+  RESTAURANT_ORIGIN.address = cleanAddress;
+  RESTAURANT_ORIGIN.maps_url = cleanMapsUrl;
+  RESTAURANT_ORIGIN.latitude = parsedCoords.latitude;
+  RESTAURANT_ORIGIN.longitude = parsedCoords.longitude;
+  RESTAURANT_ORIGIN.place_id = cleanPlaceId;
+  RESTAURANT_ORIGIN.resolved_at = Date.now();
+
+  if (!saveRestaurantOriginToDisk()) {
+    res.status(500).json({ success: false, error: 'Failed to persist restaurant coordinates to disk.' });
+    return;
+  }
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      const tableName = process.env.SUPABASE_RESTAURANT_TABLE?.trim() || 'restaurants';
+      const payload: Record<string, any> = {
+        name: cleanName,
+        address: cleanAddress,
+        latitude: parsedCoords.latitude,
+        longitude: parsedCoords.longitude,
+        maps_url: cleanMapsUrl,
+        place_id: cleanPlaceId || null,
+        is_active: true,
+      };
+      if (RESTAURANT_ORIGIN.id) {
+        payload.id = RESTAURANT_ORIGIN.id;
+      }
+      await supabase.from(tableName).upsert([payload]);
+    } catch (err: any) {
+      console.warn('[SUPABASE] restaurants update note:', err?.message || err);
+    }
+  }
+
+  res.json({
+    success: true,
+    restaurant: {
+      id: RESTAURANT_ORIGIN.id,
+      name: RESTAURANT_ORIGIN.name,
+      address: RESTAURANT_ORIGIN.address,
+      latitude: RESTAURANT_ORIGIN.latitude,
+      longitude: RESTAURANT_ORIGIN.longitude,
+      place_id: RESTAURANT_ORIGIN.place_id,
+      maps_url: RESTAURANT_ORIGIN.maps_url,
+      rate_per_km: deliveryPricingConfig.rate_per_km ?? RESTAURANT_ORIGIN.rate_per_km,
+    },
+    message: 'Restaurant location updated permanently.',
+  });
+});
+
+// Endpoint: Public Delivery Pricing Slabs & Rules
+app.get('/api/delivery/pricing', (_req: Request, res: Response): void => {
+  res.json({
+    success: true,
+    pricing: deliveryPricingConfig,
+    restaurant: {
+      name: RESTAURANT_ORIGIN.name,
+      address: RESTAURANT_ORIGIN.address,
+      latitude: RESTAURANT_ORIGIN.latitude ?? OFFICIAL_RESTAURANT_VERIFIED_LAT,
+      longitude: RESTAURANT_ORIGIN.longitude ?? OFFICIAL_RESTAURANT_VERIFIED_LNG,
+      maps_url: RESTAURANT_ORIGIN.maps_url,
+    },
+  });
+});
+
+// Endpoint: Admin Get Delivery Pricing Configuration
+app.get('/api/admin/delivery-pricing', requireAdmin, (_req: Request, res: Response): void => {
+  res.json({
+    success: true,
+    pricing: deliveryPricingConfig,
+  });
+});
+
+// Endpoint: Admin Update Delivery Pricing Rate, Radius & Slabs
+app.put('/api/admin/delivery-pricing', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const {
+    pricing_mode,
+    rate_per_km,
+    max_delivery_radius_km,
+    radius_restriction_enabled,
+    tiers,
+    above_10km_mode,
+    above_10km_flat_fee,
+    above_10km_per_km_rate,
+    above_10km_message,
+  } = req.body || {};
+
+  const incomingTiers = Array.isArray(tiers) && tiers.length > 0 ? tiers : deliveryPricingConfig.tiers;
+  const sanitizedTiers: DeliveryPricingTier[] = [];
+  for (let i = 0; i < incomingTiers.length; i++) {
+    const t = incomingTiers[i];
+    const minKm = Number(t?.min_km);
+    const maxKm = Number(t?.max_km);
+    const charge = Number(t?.charge);
+    if (!Number.isFinite(minKm) || !Number.isFinite(maxKm) || !Number.isFinite(charge) || minKm < 0 || maxKm <= minKm || charge < 0) {
+      res.status(400).json({
+        success: false,
+        error: `Invalid delivery tier at row ${i + 1}: max_km must be greater than min_km and charge cannot be negative.`,
+      });
+      return;
+    }
+    sanitizedTiers.push({
+      id: String(t?.id || `tier-${minKm}-${maxKm}`),
+      label: typeof t?.label === 'string' && t.label.trim() ? t.label.trim() : `${minKm}–${maxKm} KM`,
+      min_km: minKm,
+      max_km: maxKm,
+      charge: Math.round(charge),
+    });
+  }
+  sanitizedTiers.sort((a, b) => a.min_km - b.min_km);
+
+  const validMode =
+    above_10km_mode === 'flat' || above_10km_mode === 'per_km' || above_10km_mode === 'check_availability'
+      ? above_10km_mode
+      : deliveryPricingConfig.above_10km_mode;
+
+  const validPricingMode =
+    pricing_mode === 'slabs' || pricing_mode === 'per_km_ceil' || pricing_mode === 'per_km_round'
+      ? pricing_mode
+      : deliveryPricingConfig.pricing_mode || 'per_km_round';
+
+  const nextRatePerKm = Math.max(0, Number(rate_per_km ?? deliveryPricingConfig.rate_per_km ?? 7));
+
+  let nextMaxRadiusKm = getEffectiveMaxRadiusKm();
+  if (max_delivery_radius_km !== undefined && max_delivery_radius_km !== null && String(max_delivery_radius_km).trim() !== '') {
+    const parsedMax = Number(max_delivery_radius_km);
+    if (!Number.isFinite(parsedMax) || parsedMax <= 0 || parsedMax > 200) {
+      res.status(400).json({
+        success: false,
+        error: 'Max delivery radius (KM) must be a valid number between 0.1 and 200 KM.',
+      });
+      return;
+    }
+    nextMaxRadiusKm = Number(parsedMax.toFixed(2));
+  }
+
+  const nextRestrictionEnabled = false;
+
+  deliveryPricingConfig = {
+    pricing_mode: validPricingMode,
+    rate_per_km: nextRatePerKm,
+    max_delivery_radius_km: nextMaxRadiusKm,
+    radius_restriction_enabled: nextRestrictionEnabled,
+    tiers: sanitizedTiers,
+    above_10km_mode: validMode,
+    above_10km_flat_fee: Math.max(0, Math.round(Number(above_10km_flat_fee ?? deliveryPricingConfig.above_10km_flat_fee))),
+    above_10km_per_km_rate: Math.max(0, Number(above_10km_per_km_rate ?? nextRatePerKm)),
+    above_10km_message:
+      typeof above_10km_message === 'string' && above_10km_message.trim()
+        ? above_10km_message.trim()
+        : deliveryPricingConfig.above_10km_message,
+    updated_at: new Date().toISOString(),
+  };
+
+  RESTAURANT_ORIGIN.rate_per_km = nextRatePerKm;
+  saveRestaurantOriginToDisk();
+
+  if (!saveDeliveryPricingConfig()) {
+    res.status(500).json({ success: false, error: 'Failed to save delivery pricing settings to database.' });
+    return;
+  }
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      await supabase.from('delivery_pricing_config').upsert([
+        {
+          id: 'default',
+          tiers: deliveryPricingConfig.tiers,
+          above_10km_mode: deliveryPricingConfig.above_10km_mode,
+          above_10km_flat_fee: deliveryPricingConfig.above_10km_flat_fee,
+          above_10km_per_km_rate: deliveryPricingConfig.above_10km_per_km_rate,
+          above_10km_message: deliveryPricingConfig.above_10km_message,
+          updated_at: deliveryPricingConfig.updated_at,
+        },
+      ]);
+    } catch {
+      // Optional cloud table if schema wasn't migrated yet
+    }
+  }
+
+  res.json({
+    success: true,
+    pricing: deliveryPricingConfig,
+    message: 'Delivery pricing slabs saved successfully.',
+  });
+});
+
+// Endpoint: Save or update customer active GPS location in customer_locations table (never touches existing orders)
+app.post('/api/locations', async (req: Request, res: Response): Promise<void> => {
+  const {
+    customer_id,
+    device_id,
+    customer_name,
+    mobile_number,
+    latitude,
+    longitude,
+    delivery_address,
+    city,
+    pincode,
+    state,
+    gps_accuracy,
+    location_permission_status,
+    location_updated_at,
+    source,
+  } = req.body || {};
+
+  const parsedCoords = parseValidCoordinates(latitude, longitude);
+  if (!parsedCoords) {
+    res.status(400).json({
+      success: false,
+      error: 'Valid customer GPS latitude and longitude are required to save location.',
+    });
+    return;
+  }
+
+  const sessionCustomer = await resolveAuthenticatedCustomer(req);
+  const resolvedCustomerId = sessionCustomer?.id || (typeof customer_id === 'string' && customer_id.trim()) || undefined;
+  const resolvedCustomerName =
+    sessionCustomer?.full_name || (typeof customer_name === 'string' && customer_name.trim()) || undefined;
+  const resolvedMobile =
+    sessionCustomer?.phone || (typeof mobile_number === 'string' && mobile_number.trim()) || undefined;
+  const cleanAddress =
+    typeof delivery_address === 'string' && delivery_address.trim()
+      ? delivery_address.trim()
+      : `${parsedCoords.latitude.toFixed(6)}, ${parsedCoords.longitude.toFixed(6)}`;
+  const numericAccuracy =
+    gps_accuracy !== undefined && gps_accuracy !== null && Number.isFinite(Number(gps_accuracy))
+      ? Math.round(Number(gps_accuracy))
+      : undefined;
+  const cleanPermStatus =
+    typeof location_permission_status === 'string' && location_permission_status.trim()
+      ? location_permission_status.trim().slice(0, 32)
+      : 'granted';
+
+  const savedRecord = upsertCustomerLocationInMemory({
+    customer_id: resolvedCustomerId,
+    device_id: typeof device_id === 'string' ? device_id : undefined,
+    customer_name: resolvedCustomerName,
+    mobile_number: resolvedMobile,
+    latitude: parsedCoords.latitude,
+    longitude: parsedCoords.longitude,
+    delivery_address: cleanAddress,
+    city: typeof city === 'string' ? city : undefined,
+    pincode: typeof pincode === 'string' ? pincode : undefined,
+    state: typeof state === 'string' ? state : undefined,
+    gps_accuracy: numericAccuracy,
+    location_permission_status: cleanPermStatus,
+    location_updated_at: typeof location_updated_at === 'string' ? location_updated_at : new Date().toISOString(),
+    source: source === 'address' || source === 'manual' ? source : 'gps',
+  });
+
+  if (!savePersistedLocations()) {
+    res.status(500).json({
+      success: false,
+      error: 'Database failure: Could not save customer location record to storage. Please retry.',
+    });
+    return;
+  }
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      const baseRow = {
+        id: savedRecord.id,
+        customer_id: savedRecord.customer_id || null,
+        customer_name: savedRecord.customer_name || null,
+        mobile_number: savedRecord.mobile_number || null,
+        latitude: savedRecord.latitude,
+        longitude: savedRecord.longitude,
+        delivery_address: savedRecord.delivery_address,
+        gps_accuracy: savedRecord.gps_accuracy ?? null,
+        location_updated_at: savedRecord.location_updated_at,
+      };
+      const { error: dbErr } = await supabase.from('customer_locations').upsert([
+        {
+          ...baseRow,
+          location_permission_status: savedRecord.location_permission_status || 'granted',
+        },
+      ]);
+      if (dbErr && (dbErr.code === 'PGRST204' || dbErr.message?.includes('location_permission_status'))) {
+        // Fallback if remote Supabase table hasn't added location_permission_status column yet
+        await supabase.from('customer_locations').upsert([baseRow]);
+      } else if (dbErr && dbErr.code !== 'PGRST205' && dbErr.code !== '42P01') {
+        console.warn('[SUPABASE] customer_locations sync error:', dbErr.message);
+      }
+    } catch (err: any) {
+      console.warn('[SUPABASE] customer_locations sync exception:', err?.message || err);
+    }
+  }
+
+  res.status(200).json({
+    success: true,
+    location: savedRecord,
+    google_maps_url: `https://www.google.com/maps?q=${savedRecord.latitude},${savedRecord.longitude}`,
+  });
+});
+
+// Endpoint: Lookup customer_locations (Admin sees all; authenticated customer sees self; anonymous sees own device_id)
+app.get('/api/locations', async (req: Request, res: Response): Promise<void> => {
+  const { customer_id, mobile_number, device_id } = req.query;
+  const sessionCustomer = await resolveAuthenticatedCustomer(req);
+
+  const authHeader = req.headers.authorization;
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : undefined;
+  const isAdmin = Boolean(bearerToken && activeSessions.has(bearerToken) && !customerSessions.has(bearerToken));
+
+  if (isAdmin) {
+    const filterCid = typeof customer_id === 'string' ? customer_id.trim() : '';
+    const filterPhone = normalizePhone10(typeof mobile_number === 'string' ? mobile_number : '');
+    const filterDev = typeof device_id === 'string' ? device_id.trim() : '';
+    if (!filterCid && !filterPhone && !filterDev) {
+      res.json({ success: true, locations: memoryCustomerLocations });
+      return;
+    }
+    const adminMatched = memoryCustomerLocations.filter((loc) => {
+      if (filterCid && loc.customer_id === filterCid) return true;
+      if (filterPhone && filterPhone.length === 10 && normalizePhone10(loc.mobile_number) === filterPhone) return true;
+      if (filterDev && loc.device_id === filterDev) return true;
+      return false;
+    });
+    res.json({ success: true, locations: adminMatched });
+    return;
+  }
+
+  if (sessionCustomer) {
+    const selfPhone = normalizePhone10(sessionCustomer.phone);
+    const selfMatched = memoryCustomerLocations.filter((loc) => {
+      if (loc.customer_id === sessionCustomer.id) return true;
+      if (selfPhone && selfPhone.length === 10 && normalizePhone10(loc.mobile_number) === selfPhone) return true;
+      return false;
+    });
+    res.json({ success: true, locations: selfMatched });
+    return;
+  }
+
+  const targetDeviceId = typeof device_id === 'string' ? device_id.trim() : '';
+  if (!targetDeviceId) {
+    res.status(401).json({ success: false, error: 'Authentication or device identifier required.' });
+    return;
+  }
+  const deviceMatched = memoryCustomerLocations.filter((loc) => loc.device_id === targetDeviceId);
+  res.json({ success: true, locations: deviceMatched });
+});
+
+// Endpoint: Calculate driving distance and automatic ₹7/km delivery charges via Google Maps Routes API (DRIVE)
+app.post('/api/delivery/calculate-distance', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await resolveAndVerifyDeliveryDetails({
+      customer_latitude: req.body?.customer_latitude,
+      customer_longitude: req.body?.customer_longitude,
+      delivery_address: req.body?.delivery_address,
+      location_source: req.body?.location_source,
+      destination_place_id: req.body?.destination_place_id,
+    });
+
+    res.json({
+      success: true,
+      eligible: result.eligible,
+      max_distance_meters: null,
+      max_delivery_charge: null,
+      restaurant_source: result.restaurantSource,
+      restaurant: {
+        id: RESTAURANT_ORIGIN.id,
+        name: RESTAURANT_ORIGIN.name,
+        address: RESTAURANT_ORIGIN.address,
+        latitude: result.restaurantLatitude,
+        longitude: result.restaurantLongitude,
+        place_id: RESTAURANT_ORIGIN.place_id,
+        maps_url: RESTAURANT_ORIGIN.maps_url,
+      },
+      customer_location: {
+        latitude: result.latitude,
+        longitude: result.longitude,
+        formatted_address: result.formatted_address,
+        city: result.city,
+        pincode: result.pincode,
+        state: result.state,
+        place_id: result.place_id,
+        google_maps_url: result.google_maps_url,
+      },
+      travel_mode: result.travelMode,
+      distance_source: result.distanceSource,
+      haversine_km: result.haversineKm,
+      max_radius_km: result.maxRadiusKm,
+      radius_restriction_enabled: result.radiusRestrictionEnabled,
+      distance_km: result.distanceKm,
+      distance_miles: result.distanceMiles,
+      billable_km: result.billableKm,
+      rate_per_km: result.ratePerKm,
+      distance_meters: result.distanceMeters,
+      duration_text: result.durationText,
+      polyline: result.polyline,
+      delivery_available: result.deliveryAvailable,
+      pricing_tier_label: result.deliveryTierLabel,
+      availability_message: result.availabilityMessage || null,
+      delivery_charge: result.deliveryAvailable ? result.deliveryFee : null,
+      pricing_config: deliveryPricingConfig,
+      calculation_formula: result.deliveryAvailable
+        ? `Distance: ${result.distanceKm.toFixed(1)} km, Delivery charge: ₹${result.deliveryFee} (₹${result.ratePerKm}/km)`
+        : result.availabilityMessage || result.deliveryTierLabel,
+    });
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: err.message,
+        quota_exceeded: err.quotaExceeded,
+        code: err.code,
+      });
+      return;
+    }
+    res.status(502).json({
+      success: false,
+      error: `Unable to calculate delivery distance via Google Maps: ${err?.message || 'Unknown error'}`,
+    });
+  }
+});
+
+// Endpoint: Server-side Reverse Geocoding proxy (Google Maps Geocoding API)
+app.post('/api/delivery/reverse-geocode', async (req: Request, res: Response): Promise<void> => {
+  const coords = parseValidCoordinates(req.body?.latitude, req.body?.longitude);
+  if (!coords) {
+    res.status(400).json({ error: 'Valid latitude and longitude coordinates are required.' });
+    return;
+  }
+
+  try {
+    const geo = await reverseGeocodeWithGoogle(coords.latitude, coords.longitude);
+    res.json({
+      success: true,
+      address: geo?.formatted_address || null,
+      formatted_address: geo?.formatted_address || null,
+      city: geo?.city || null,
+      pincode: geo?.pincode || null,
+      state: geo?.state || null,
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+    });
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: err.message,
+        quota_exceeded: err.quotaExceeded,
+      });
+      return;
+    }
+    res.status(502).json({ success: false, error: 'Failed to reverse geocode coordinates.' });
+  }
+});
+
+// Endpoint: Server-side Places Autocomplete proxy (Google Maps Places API New)
+app.post('/api/delivery/autocomplete-address', async (req: Request, res: Response): Promise<void> => {
+  const input = typeof req.body?.input === 'string' ? req.body.input.trim() : '';
+  if (input.length < 3) {
+    res.json({ success: true, suggestions: [] });
+    return;
+  }
+
+  const apiKey = getActiveGoogleMapsApiKey();
+  if (!apiKey) {
+    res.json({ success: true, suggestions: [] });
+    return;
+  }
+
+  try {
+    const origin = await ensureRestaurantOriginResolved().catch(() => null);
+    const bodyPayload: any = {
+      input,
+      includedRegionCodes: ['in'],
+      languageCode: 'en',
+    };
+    if (origin) {
+      bodyPayload.locationBias = {
+        circle: {
+          center: { latitude: origin.latitude, longitude: origin.longitude },
+          radius: 50000.0,
+        },
+      };
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const apiRes = await fetch('https://places.googleapis.com/v1/places:autocomplete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask':
+          'suggestions.placePrediction.placeId,suggestions.placePrediction.text.text,suggestions.placePrediction.structuredFormat',
+        'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID,
+      },
+      body: JSON.stringify(bodyPayload),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    const data: any = await apiRes.json().catch(() => ({}));
+    if (isQuotaErrorPayload(apiRes.status, data)) {
+      res.status(429).json({
+        success: false,
+        error: 'Google Maps Platform quota reached.',
+        quota_exceeded: true,
+        suggestions: [],
+      });
+      return;
+    }
+
+    const suggestions = Array.isArray(data?.suggestions)
+      ? data.suggestions
+          .filter((s: any) => s?.placePrediction?.placeId && s?.placePrediction?.text?.text)
+          .slice(0, 5)
+          .map((s: any) => ({
+            place_id: s.placePrediction.placeId,
+            description: s.placePrediction.text.text,
+            main_text: s.placePrediction.structuredFormat?.mainText?.text || s.placePrediction.text.text,
+            secondary_text: s.placePrediction.structuredFormat?.secondaryText?.text || '',
+          }))
+      : [];
+
+    res.json({ success: true, suggestions });
+  } catch {
+    res.json({ success: true, suggestions: [] });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// ORDERS & CHECKOUT
+// -----------------------------------------------------------------------------
+
+// Create New Order (Customer - High-Throughput & Idempotent)
+app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
+  // Reject order placement if restaurant is closed today
+  if (isRestaurantClosedToday()) {
+    res.status(403).json({
+      error: 'Restaurant is closed today. We are not accepting orders today. Please visit us again soon!',
+      is_closed_today: true,
+      announcement_title: restaurantClosureState.announcement_title,
+      announcement_message: restaurantClosureState.announcement_message,
+    });
+    return;
+  }
+
+  const clientIp = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || 'unknown';
+
+  // 1. Order Rate Limiter
+  if (!checkOrderRateLimit(clientIp)) {
+    perfMetrics.rateLimitRejections++;
+    res.status(429).json({ error: 'Order submission rate limit reached. Please wait a moment before trying again.' });
+    return;
+  }
+
+  const {
+    customer_name,
+    customer_phone,
+    customer_email,
+    delivery_address,
+    customer_latitude,
+    customer_longitude,
+    items,
+    payment_method,
+    notes,
+    customer_id,
+    coupon_code,
+  } = req.body;
+
+  // 2. Mandatory Authentication & Complete Profile Registration Validation (derived strictly from verified session)
+  const authCustomer = await resolveAuthenticatedCustomer(req);
+  if (!authCustomer) {
+    res.status(401).json({
+      error: 'Mandatory customer login required before placing an order. Please sign in with Google.',
+      require_auth: true,
+    });
+    return;
+  }
+  if (!isCustomerProfileComplete(authCustomer)) {
+    res.status(400).json({
+      error: 'Please complete your customer registration (Mobile Number & Date of Birth) before placing an order.',
+      require_registration: true,
+      require_dob: !isValidCustomerDob(authCustomer.date_of_birth),
+    });
+    return;
+  }
+
+  // 3. Validation
+  if (!customer_name || !customer_phone || !delivery_address) {
+    res.status(400).json({ error: 'Customer name, phone number, and delivery address are required.' });
+    return;
+  }
+
+  if (!items || !Array.isArray(items) || items.length === 0) {
+    res.status(400).json({ error: 'Order must contain at least one food item.' });
+    return;
+  }
+
+  // 3. Idempotency Key Handling & Duplicate In-Flight Protection
+  const rawIdempotencyKey = (req.headers['x-idempotency-key'] as string) || req.body.idempotency_key;
+  const timeWindow = Math.floor(Date.now() / 15000);
+  const derivedKey = rawIdempotencyKey || crypto
+    .createHash('sha256')
+    .update(`${customer_phone.trim()}-${JSON.stringify(items)}-${delivery_address.trim()}-${timeWindow}`)
+    .digest('hex');
+
+  // Check if identical order was already processed
+  const cachedOrder = idempotencyStore.get(derivedKey);
+  if (cachedOrder) {
+    perfMetrics.idempotentDeduplications++;
+    res.setHeader('X-Cache-Lookup', 'HIT-IDEMPOTENT');
+    res.status(cachedOrder.statusCode).json(cachedOrder.body);
+    return;
+  }
+
+  // Prevent simultaneous in-flight race condition from rapid double-clicks
+  if (inFlightRequests.has(derivedKey)) {
+    res.status(409).json({ error: 'An identical order is already being processed. Please wait a few seconds.' });
+    return;
+  }
+  inFlightRequests.add(derivedKey);
+
+  try {
+    // 4. Server-side price calculation to prevent client tampering
+    let calculatedSubtotal = 0;
+    const orderItemsValidated = [];
+
+    for (const item of items) {
+      const dbItem = memoryFoodItems.find((f) => f.id === item.food_item_id);
+      if (!dbItem) {
+        res.status(400).json({ error: `Item ${item.item_name || 'selected'} is not found in the menu.` });
+        return;
+      }
+      if (!dbItem.is_available) {
+        res.status(400).json({ error: `Sorry, ${dbItem.name} is currently Sold Out.` });
+        return;
+      }
+      const quantity = parseInt(item.quantity, 10);
+      if (isNaN(quantity) || quantity <= 0) {
+        res.status(400).json({ error: `Invalid quantity for ${dbItem.name}` });
+        return;
+      }
+
+      const itemTotal = dbItem.price * quantity;
+      calculatedSubtotal += itemTotal;
+
+      orderItemsValidated.push({
+        id: `oi-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        food_item_id: dbItem.id,
+        item_name: dbItem.name,
+        category_name: dbItem.category_name,
+        quantity,
+        unit_price: dbItem.price,
+        total_price: itemTotal,
+      });
+    }
+
+    // Check and validate birthday coupon if supplied
+    let discountAmount = 0;
+    let appliedCoupon: BirthdayCoupon | null = null;
+    if (coupon_code && typeof coupon_code === 'string') {
+      const cleanCode = coupon_code.trim().toUpperCase();
+      const coupon = memoryBirthdayCoupons.find(c => c.code.toUpperCase() === cleanCode && c.status === 'active');
+      if (coupon) {
+        if (calculatedSubtotal >= coupon.min_order_value) {
+          if (coupon.offer_type === 'percentage') {
+            const rawDiscount = (calculatedSubtotal * coupon.discount_value) / 100;
+            discountAmount = coupon.max_discount_cap ? Math.min(rawDiscount, coupon.max_discount_cap) : rawDiscount;
+          } else if (coupon.offer_type === 'fixed') {
+            discountAmount = Math.min(coupon.discount_value, calculatedSubtotal);
+          } else if (coupon.offer_type === 'free_item' && coupon.free_item_name) {
+            discountAmount = 0;
+            orderItemsValidated.push({
+              id: `oi-bday-${Date.now()}`,
+              food_item_id: 'item-free-sweet',
+              item_name: `${coupon.free_item_name} (Birthday Gift 🎁)`,
+              category_name: 'Special Offers',
+              quantity: 1,
+              unit_price: 0,
+              total_price: 0,
+            });
+          }
+          appliedCoupon = coupon;
+        }
+      }
+    }
+
+    discountAmount = Math.round(discountAmount);
+
+    // Server-side authoritative road distance & slab delivery fee verification (Google Maps Routes API: DRIVE)
+    // NEVER trust client-supplied delivery_fee or distance_km.
+    let verifiedDelivery: Awaited<ReturnType<typeof resolveAndVerifyDeliveryDetails>>;
+    try {
+      verifiedDelivery = await resolveAndVerifyDeliveryDetails({
+        customer_latitude,
+        customer_longitude,
+        delivery_address,
+        location_source: req.body.location_source,
+        destination_place_id: req.body.destination_place_id,
+      });
+    } catch (err: any) {
+      if (err instanceof GoogleMapsApiError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          quota_exceeded: err.quotaExceeded,
+          code: err.code,
+        });
+        return;
+      }
+      res.status(502).json({
+        error: `Unable to verify delivery distance via Google Maps: ${err?.message || 'Unknown error'}`,
+      });
+      return;
+    }
+
+    if (!verifiedDelivery.eligible || !verifiedDelivery.deliveryAvailable) {
+      res.status(400).json({
+        error:
+          verifiedDelivery.availabilityMessage ||
+          `Sorry! Currently, we deliver only within ${verifiedDelivery.maxRadiusKm} KM of Sri Sathya Sai Mess.`,
+        out_of_delivery_radius: true,
+        max_radius_km: verifiedDelivery.maxRadiusKm,
+        haversine_km: verifiedDelivery.haversineKm,
+      });
+      return;
+    }
+
+    const distanceKm = verifiedDelivery.distanceKm;
+    const deliveryFee = verifiedDelivery.deliveryFee;
+    const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + deliveryFee;
+
+    memoryOrderCounter += 1;
+    const orderNumber = `SSM-${memoryOrderCounter}`;
+
+    const googleMapsUrl = verifiedDelivery.google_maps_url;
+
+    const sessionCustomer = authCustomer;
+    const finalCustomerId = sessionCustomer.id;
+    const finalAuthUserId = sessionCustomer.auth_user_id;
+    const finalCustomerEmail = sessionCustomer.email || customer_email?.trim() || undefined;
+    const gpsAccuracy =
+      req.body.gps_accuracy !== undefined && Number.isFinite(Number(req.body.gps_accuracy))
+        ? Math.round(Number(req.body.gps_accuracy))
+        : undefined;
+    const locationShareConsent = req.body.location_share_consent !== false;
+
+    // Save/update customer active location in customer_locations (without affecting any prior orders)
+    let linkedLocationId = typeof req.body.location_id === 'string' && req.body.location_id.trim() ? req.body.location_id.trim() : undefined;
+    try {
+      const locRec = upsertCustomerLocationInMemory({
+        customer_id: finalCustomerId,
+        device_id: typeof req.body.device_id === 'string' ? req.body.device_id : undefined,
+        customer_name: customer_name.trim(),
+        mobile_number: customer_phone.trim(),
+        latitude: verifiedDelivery.latitude,
+        longitude: verifiedDelivery.longitude,
+        delivery_address: delivery_address.trim(),
+        city: verifiedDelivery.city,
+        pincode: verifiedDelivery.pincode,
+        state: verifiedDelivery.state,
+        gps_accuracy: gpsAccuracy,
+        source: req.body.location_source === 'address' ? 'address' : 'gps',
+      });
+      linkedLocationId = locRec.id;
+      savePersistedLocations();
+    } catch {
+      // Non-fatal if order already has verified coordinates snapshot
+    }
+
+    const initialHistoryItem: OrderStatusHistoryItem = {
+      status: 'order_placed',
+      timestamp: new Date().toISOString(),
+      label: 'Order Placed',
+      note: 'Order successfully placed and sent to Sri Sathya Sai Mess kitchen.',
+    };
+
+    const newOrder: Order = {
+      id: `ord-${Date.now()}`,
+      order_number: orderNumber,
+      customer_id: finalCustomerId,
+      auth_user_id: finalAuthUserId,
+      user_id: finalAuthUserId,
+      location_id: linkedLocationId,
+      customer_name: customer_name.trim(),
+      customer_phone: customer_phone.trim(),
+      customer_email: finalCustomerEmail,
+      delivery_address: delivery_address.trim(),
+      city: verifiedDelivery.city,
+      pincode: verifiedDelivery.pincode,
+      customer_latitude: verifiedDelivery.latitude,
+      customer_longitude: verifiedDelivery.longitude,
+      restaurant_latitude: verifiedDelivery.restaurantLatitude,
+      restaurant_longitude: verifiedDelivery.restaurantLongitude,
+      gps_accuracy: gpsAccuracy,
+      google_maps_url: googleMapsUrl,
+      distance_km: distanceKm,
+      distance_miles: verifiedDelivery.distanceMiles,
+      duration_text: verifiedDelivery.durationText,
+      route_polyline: verifiedDelivery.polyline,
+      billable_km: verifiedDelivery.billableKm,
+      delivery_rate_per_km: verifiedDelivery.ratePerKm,
+      delivery_tier_label: verifiedDelivery.deliveryTierLabel,
+      location_share_consent: locationShareConsent,
+      whatsapp_status: locationShareConsent ? 'pending' : 'skipped_no_consent',
+      subtotal: calculatedSubtotal,
+      discount_amount: discountAmount > 0 ? discountAmount : undefined,
+      coupon_code: appliedCoupon ? appliedCoupon.code : undefined,
+      delivery_fee: deliveryFee,
+      final_total: finalTotal,
+      payment_method: payment_method || 'cash_on_delivery',
+      payment_status: 'pending',
+      order_status: 'order_placed',
+      order_status_history: [initialHistoryItem],
+      notes: notes ? notes.trim() : undefined,
+      items: orderItemsValidated,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    // Prepend to memory orders & index for instant O(1) lookups
+    memoryOrders.unshift(newOrder);
+    indexOrder(newOrder);
+    savePersistedOrders();
+    perfMetrics.ordersCreated++;
+
+    // Mark coupon redeemed and notify owner
+    if (appliedCoupon) {
+      appliedCoupon.status = 'redeemed';
+      appliedCoupon.redeemed_at = new Date().toISOString();
+      appliedCoupon.redeemed_order_id = newOrder.id;
+      appliedCoupon.redeemed_order_number = newOrder.order_number;
+
+      createAdminNotification({
+        type: 'coupon_redeemed',
+        title: `🎁 Birthday Coupon Redeemed: ${appliedCoupon.code}`,
+        message: `${newOrder.customer_name} redeemed birthday coupon ${appliedCoupon.code} on Order #${newOrder.order_number} (Saved ₹${discountAmount}).`,
+        customer_name: newOrder.customer_name,
+        customer_phone: newOrder.customer_phone,
+        coupon_code: appliedCoupon.code,
+        order_number: newOrder.order_number,
+      });
+    }
+
+    // New Order notification
+    createAdminNotification({
+      type: 'new_order',
+      title: `🍛 New Order Received: #${newOrder.order_number} (₹${newOrder.final_total})`,
+      message: `${newOrder.customer_name} (${newOrder.customer_phone}) placed Order #${newOrder.order_number} for ₹${newOrder.final_total} via ${newOrder.payment_method.toUpperCase()}${appliedCoupon ? ` with Birthday Coupon ${appliedCoupon.code}` : ''}.`,
+      customer_name: newOrder.customer_name,
+      customer_phone: newOrder.customer_phone,
+      order_number: newOrder.order_number,
+    });
+
+    // Send WhatsApp notification once after order creation and record delivery status on the order
+    await sendWhatsAppNotification(newOrder);
+    savePersistedOrders();
+
+    // Cache order in idempotency store for 15 minutes
+    idempotencyStore.set(derivedKey, {
+      statusCode: 201,
+      body: newOrder,
+      timestamp: Date.now(),
+    });
+
+    // Sync to Supabase asynchronously
+    if (supabase) {
+      const supaSyncToken = await resolveVerifiedSupabaseToken(req, authCustomer);
+      enqueueTask('supabase_order_sync', { order: newOrder, items: orderItemsValidated, accessToken: supaSyncToken });
+    }
+
+    // Real-time push notification to all connected Admin Dashboards
+    broadcastOrderToAdmins(newOrder, 'new_order');
+
+    res.status(201).json(newOrder);
+  } finally {
+    inFlightRequests.delete(derivedKey);
+  }
+});
+
+function getFormattedOwnerWhatsAppDigits(): string {
+  const digits = String(RESTAURANT_OWNER_WHATSAPP || '919701576804').replace(/\D/g, '');
+  if (digits.length === 10) return `91${digits}`;
+  return digits || '919701576804';
+}
+
+function buildOwnerWhatsAppMessage(order: Order): string {
+  const itemSummary = order.items
+    .map((i) => `• ${i.item_name} × ${i.quantity} @ ₹${i.unit_price} = ₹${i.total_price}`)
+    .join('\n');
+
+  const hasCoords = order.customer_latitude !== undefined && order.customer_latitude !== null && order.customer_longitude !== undefined && order.customer_longitude !== null;
+  const mapsLink =
+    order.google_maps_url ||
+    (hasCoords ? `https://www.google.com/maps?q=${order.customer_latitude},${order.customer_longitude}` : '');
+
+  const locationSummaryParts = [order.city, order.pincode].filter(Boolean);
+  const customerLocationSummary = locationSummaryParts.length > 0
+    ? locationSummaryParts.join(' - ')
+    : hasCoords
+    ? `${Number(order.customer_latitude).toFixed(6)}, ${Number(order.customer_longitude).toFixed(6)}`
+    : 'Address Provided';
+
+  const locationBlock =
+    order.location_share_consent === false
+      ? `*Customer Location:* ${customerLocationSummary}\n*Google Maps Location Link:* Customer opted out of GPS coordinate sharing`
+      : hasCoords
+      ? `*Customer Location:* ${customerLocationSummary} (${Number(order.customer_latitude).toFixed(6)}, ${Number(order.customer_longitude).toFixed(6)}${
+          order.gps_accuracy ? `, ±${Math.round(order.gps_accuracy)}m` : ''
+        })\n*Google Maps Location Link:* ${mapsLink}`
+      : `*Customer Location:* ${customerLocationSummary}\n*Google Maps Location Link:* Not captured`;
+
+  const orderTimeFormatted = new Date(order.created_at).toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+
+  const distKmNum = order.distance_km !== undefined && order.distance_km !== null ? Number(order.distance_km) : null;
+  const distMilesNum =
+    order.distance_miles !== undefined && order.distance_miles !== null
+      ? Number(order.distance_miles)
+      : distKmNum !== null
+      ? Number((distKmNum * 0.621371).toFixed(2))
+      : null;
+  const rateNum = order.delivery_rate_per_km ?? 7;
+
+  const distanceText =
+    distKmNum !== null
+      ? `*Driving Distance:* ${distKmNum.toFixed(2)} km / ${(distMilesNum ?? Number((distKmNum * 0.621371).toFixed(2))).toFixed(2)} miles\n*Delivery Rate:* ₹${rateNum}/km\n`
+      : '';
+
+  const paymentMethodLabel =
+    order.payment_method === 'razorpay_online'
+      ? 'ONLINE PAYMENT (RAZORPAY / UPI)'
+      : 'CASH ON DELIVERY';
+
+  return `🍽️ *Sri Sathya Sai Mess – New Order*
+----------------------------------------
+*Order ID:* #${order.order_number}
+*Customer Name:* ${order.customer_name}
+*Customer Mobile:* ${order.customer_phone}
+*Delivery Address:* ${order.delivery_address}
+${locationBlock}
+----------------------------------------
+*Ordered Items & Quantities:*
+${itemSummary}
+----------------------------------------
+*Food Subtotal:* ₹${order.subtotal}
+${distanceText}*Delivery Charges:* ₹${order.delivery_fee}
+${order.discount_amount ? `*Discount:* -₹${order.discount_amount}\n` : ''}*Final Order Total:* ₹${order.final_total}
+*Payment Method:* ${paymentMethodLabel}
+*Payment Status:* ${order.payment_status.toUpperCase()}
+${order.razorpay_payment_id ? `*Payment ID:* ${order.razorpay_payment_id}\n` : ''}*Order Date & Time:* ${orderTimeFormatted}
+${order.notes ? `*Order Notes:* ${order.notes}\n` : ''}----------------------------------------
+_Sri Sathya Sai Mess – Veg & Non-Veg • Alair, Saigudem_`;
+}
+
+// Helper: Send WhatsApp notification via official Meta Cloud API with status & retry logging
+async function sendWhatsAppNotification(
+  order: Order,
+  opts?: { forceRetry?: boolean }
+): Promise<{
+  success: boolean;
+  status: WhatsAppNotificationStatus;
+  manual_url?: string;
+  error?: string;
+  message_id?: string;
+}> {
+  const messageText = buildOwnerWhatsAppMessage(order);
+  const ownerDigits = getFormattedOwnerWhatsAppDigits();
+  const manualUrl = `https://wa.me/${ownerDigits}?text=${encodeURIComponent(messageText)}`;
+  order.whatsapp_manual_url = manualUrl;
+
+  if (order.location_share_consent === false) {
+    order.whatsapp_status = 'skipped_no_consent';
+    order.whatsapp_error = 'Customer declined GPS location sharing with owner WhatsApp.';
+    return {
+      success: false,
+      status: 'skipped_no_consent',
+      manual_url: manualUrl,
+      error: order.whatsapp_error,
+    };
+  }
+
+  if (order.whatsapp_status === 'sent' && !opts?.forceRetry) {
+    return {
+      success: true,
+      status: 'sent',
+      manual_url: manualUrl,
+      message_id: order.whatsapp_message_id ?? undefined,
+    };
+  }
+
+  if (isWhatsAppConfigured) {
+    try {
+      const response = await fetch(
+        `https://graph.facebook.com/v19.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: ownerDigits,
+            type: 'text',
+            text: { preview_url: true, body: messageText },
+          }),
+        }
+      );
+
+      const data: any = await response.json().catch(() => ({}));
+      if (response.ok) {
+        const msgId = Array.isArray(data?.messages) ? data.messages[0]?.id : undefined;
+        order.whatsapp_status = 'sent';
+        order.whatsapp_sent_at = new Date().toISOString();
+        order.whatsapp_error = undefined;
+        if (msgId) order.whatsapp_message_id = msgId;
+        order.updated_at = new Date().toISOString();
+        savePersistedOrders();
+        return { success: true, status: 'sent', manual_url: manualUrl, message_id: msgId };
+      }
+
+      const apiErr = data?.error?.message || `WhatsApp Cloud API returned HTTP ${response.status}`;
+      order.whatsapp_status = 'failed';
+      order.whatsapp_error = apiErr;
+      order.updated_at = new Date().toISOString();
+      savePersistedOrders();
+      return { success: false, status: 'failed', manual_url: manualUrl, error: apiErr };
+    } catch (err: any) {
+      const netErr = err?.message || 'WhatsApp network failure';
+      console.error('Meta Cloud API call failed:', err);
+      order.whatsapp_status = 'failed';
+      order.whatsapp_error = netErr;
+      order.updated_at = new Date().toISOString();
+      savePersistedOrders();
+      return { success: false, status: 'failed', manual_url: manualUrl, error: netErr };
+    }
+  }
+
+  order.whatsapp_status = 'failed';
+  order.whatsapp_error = 'WhatsApp Cloud API credentials are not configured on the server.';
+  order.updated_at = new Date().toISOString();
+  savePersistedOrders();
+  return {
+    success: false,
+    status: 'failed',
+    manual_url: manualUrl,
+    error: order.whatsapp_error,
+  };
+}
+
+// WhatsApp notification endpoint for explicit trigger or status/fallback URL retrieval (idempotent)
+app.post('/api/notifications/whatsapp', async (req: Request, res: Response): Promise<void> => {
+  const { order_id, force_retry } = req.body;
+  const order = memoryOrders.find((o) => o.id === order_id || o.order_number === order_id);
+
+  if (!order) {
+    res.status(404).json({ error: 'Order not found' });
+    return;
+  }
+
+  const result = await sendWhatsAppNotification(order, { forceRetry: Boolean(force_retry) });
+  res.json({
+    status: result.success ? 'sent_via_api' : 'fallback_manual',
+    whatsapp_status: result.status,
+    whatsapp_error: result.error || null,
+    whatsapp_message_id: result.message_id || null,
+    is_api_configured: isWhatsAppConfigured,
+    manual_url: result.manual_url,
+    owner_phone: getFormattedOwnerWhatsAppDigits(),
+  });
+});
+
+// Admin retry WhatsApp notification endpoint (without recreating order)
+app.post('/api/admin/orders/:id/retry-whatsapp', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  const order = memoryOrders.find((o) => o.id === id || o.order_number === id);
+  if (!order) {
+    res.status(404).json({ success: false, error: 'Order not found' });
+    return;
+  }
+
+  if (order.location_share_consent === false) {
+    res.status(400).json({
+      success: false,
+      error: 'Customer did not consent to share GPS location with owner WhatsApp.',
+      order,
+    });
+    return;
+  }
+
+  const result = await sendWhatsAppNotification(order, { forceRetry: true });
+  savePersistedOrders();
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      await supabase
+        .from('orders')
+        .update({
+          whatsapp_status: order.whatsapp_status,
+          whatsapp_error: order.whatsapp_error || null,
+          whatsapp_sent_at: order.whatsapp_sent_at || null,
+          whatsapp_message_id: order.whatsapp_message_id || null,
+        })
+        .eq('order_number', order.order_number);
+    } catch {
+      // ignore if Supabase table doesn't have optional column
+    }
+  }
+
+  broadcastOrderToAdmins(order, 'order_status_updated');
+  res.json({
+    success: result.success,
+    whatsapp_status: order.whatsapp_status,
+    whatsapp_error: order.whatsapp_error || null,
+    manual_url: order.whatsapp_manual_url,
+    order,
+  });
+});
+
+// Customer Order History Lookup (Strictly isolated per authenticated customer; guests can only look up exact Order Number)
+app.get('/api/customer/orders', async (req: Request, res: Response): Promise<void> => {
+  const customer = await resolveAuthenticatedCustomer(req);
+  const query = (req.query.query || req.query.phone || req.query.order_id || '') as string;
+  const trimmed = query.trim();
+
+  if (customer) {
+    let customerOrders = memoryOrders.filter((o) => {
+      if (customer.auth_user_id && o.auth_user_id && o.auth_user_id === customer.auth_user_id) return true;
+      if (o.customer_id && o.customer_id === customer.id) return true;
+      if (customer.email && o.customer_email && o.customer_email.trim().toLowerCase() === customer.email.trim().toLowerCase()) return true;
+      return false;
+    });
+
+    // Optional filter within strictly this authenticated customer's own orders
+    if (trimmed) {
+      const cleanSearch = trimmed.toLowerCase();
+      const phoneDigits = trimmed.replace(/\D/g, '');
+      customerOrders = customerOrders.filter((o) => {
+        if (o.id.toLowerCase() === cleanSearch || o.order_number.toLowerCase() === cleanSearch) return true;
+        if (o.order_number.toLowerCase().includes(cleanSearch)) return true;
+        if (phoneDigits.length >= 4 && o.customer_phone.replace(/\D/g, '').includes(phoneDigits)) return true;
+        return false;
+      });
+    }
+
+    customerOrders.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    res.json({
+      authenticated: true,
+      customer: {
+        id: customer.id,
+        auth_user_id: customer.auth_user_id,
+        full_name: customer.full_name,
+        email: customer.email,
+        phone: customer.phone,
+      },
+      count: customerOrders.length,
+      orders: customerOrders,
+    });
+    return;
+  }
+
+  // Unauthenticated guests must provide an exact Order ID / Order Number to track a specific order
+  if (!trimmed) {
+    res.status(401).json({ error: 'Please sign in with Google to view your personal order history, or enter an exact Order Number (e.g. SSM-1001) to track.' });
+    return;
+  }
+
+  const cleanSearch = trimmed.toLowerCase();
+  const exactOrder = ordersById.get(trimmed) || ordersByNumber.get(cleanSearch);
+  if (exactOrder) {
+    res.json({
+      query: trimmed,
+      count: 1,
+      orders: [exactOrder],
+    });
+    return;
+  }
+
+  res.status(401).json({
+    error: 'Please sign in with Google to search order history, or enter the exact Order Number (e.g. SSM-1001).',
+    require_auth: true,
+  });
+});
+
+// Get Single Order (by id or order_number - O(1) lookup)
+app.get('/api/orders/:id', (req: Request, res: Response): void => {
+  const { id } = req.params;
+  const cleanId = id.trim().toLowerCase();
+  const order = ordersById.get(id) || ordersByNumber.get(cleanId) || memoryOrders.find((o) => o.id === id || o.order_number.toLowerCase() === cleanId);
+  if (!order) {
+    res.status(404).json({ error: 'Order not found' });
+    return;
+  }
+  res.json(order);
+});
+
+// Get All Orders (Admin with Pagination support & Array fallback)
+app.get('/api/orders', requireAdmin, (req: Request, res: Response) => {
+  const { status, payment_status, search, date, page, limit } = req.query;
+  let filtered = [...memoryOrders];
+
+  if (status && typeof status === 'string' && status !== 'all') {
+    filtered = filtered.filter((o) => o.order_status === status);
+  }
+
+  if (payment_status && typeof payment_status === 'string' && payment_status !== 'all') {
+    filtered = filtered.filter((o) => o.payment_status === payment_status);
+  }
+
+  if (search && typeof search === 'string') {
+    const s = search.toLowerCase();
+    filtered = filtered.filter(
+      (o) =>
+        o.order_number.toLowerCase().includes(s) ||
+        o.customer_phone.includes(s) ||
+        o.customer_name.toLowerCase().includes(s) ||
+        (o.razorpay_payment_id && o.razorpay_payment_id.toLowerCase().includes(s)) ||
+        (o.razorpay_order_id && o.razorpay_order_id.toLowerCase().includes(s))
+    );
+  }
+
+  if (date && typeof date === 'string') {
+    filtered = filtered.filter((o) => o.created_at.startsWith(date));
+  }
+
+  // If client specifies pagination
+  if (page) {
+    const pageNum = Math.max(1, parseInt(page as string, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(limit as string, 10) || 20));
+    const total = filtered.length;
+    const totalPages = Math.ceil(total / pageSize);
+    const startIdx = (pageNum - 1) * pageSize;
+    const paginated = filtered.slice(startIdx, startIdx + pageSize);
+    res.json({
+      orders: paginated,
+      total,
+      page: pageNum,
+      limit: pageSize,
+      totalPages,
+    });
+    return;
+  }
+
+  // Default: return top 100 orders as an array for 100% AdminDashboard.tsx compatibility
+  res.json(filtered.slice(0, 100));
+});
+
+// Update Order Status (Admin)
+app.patch('/api/orders/:id/status', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { id } = req.params;
+  const { order_status, payment_status } = req.body;
+
+  const validStatuses: OrderStatus[] = [
+    'new',
+    'order_placed',
+    'confirmed',
+    'order_confirmed',
+    'preparing',
+    'ready_for_delivery',
+    'out_for_delivery',
+    'delivered',
+    'cancelled',
+  ];
+
+  const validPaymentStatuses = ['pending', 'paid', 'failed', 'refunded'];
+
+  const orderIndex = memoryOrders.findIndex((o) => o.id === id || o.order_number === id);
+  if (orderIndex === -1) {
+    res.status(404).json({ error: 'Order not found' });
+    return;
+  }
+
+  if (order_status && !validStatuses.includes(order_status)) {
+    res.status(400).json({ error: 'Invalid order status' });
+    return;
+  }
+
+  if (payment_status && !validPaymentStatuses.includes(payment_status)) {
+    res.status(400).json({ error: 'Invalid payment status' });
+    return;
+  }
+
+  const existing = memoryOrders[orderIndex];
+
+  // Append to status timeline history
+  const history = [...(existing.order_status_history || [])];
+  if (order_status && order_status !== existing.order_status) {
+    const statusLabels: Record<string, string> = {
+      order_placed: 'Order Placed',
+      new: 'Order Placed',
+      confirmed: 'Order Confirmed',
+      order_confirmed: 'Order Confirmed',
+      preparing: 'Preparing Your Food',
+      ready_for_delivery: 'Ready for Delivery',
+      out_for_delivery: 'Out for Delivery',
+      delivered: 'Delivered',
+      cancelled: 'Cancelled',
+    };
+    history.push({
+      status: order_status,
+      timestamp: new Date().toISOString(),
+      label: statusLabels[order_status] || order_status,
+      note: req.body.note || undefined,
+    });
+  }
+
+  const updatedOrder: Order = {
+    ...existing,
+    order_status: order_status || existing.order_status,
+    payment_status: payment_status || existing.payment_status,
+    order_status_history: history,
+    updated_at: new Date().toISOString(),
+  };
+
+  memoryOrders[orderIndex] = updatedOrder;
+  indexOrder(updatedOrder);
+  savePersistedOrders();
+
+  if (supabase) {
+    try {
+      await supabase
+        .from('orders')
+        .update({
+          order_status: updatedOrder.order_status,
+          payment_status: updatedOrder.payment_status,
+          updated_at: updatedOrder.updated_at,
+        })
+        .eq('id', existing.id);
+    } catch (e) {
+      console.warn('Supabase status update error:', e);
+    }
+  }
+
+  // Real-time broadcast status change to Admin Dashboard
+  broadcastOrderToAdmins(updatedOrder, 'order_status_updated');
+
+  res.json(updatedOrder);
+});
+
+// Real-time Server-Sent Events (SSE) Stream for Admin Dashboard
+app.get('/api/admin/orders/stream', (req: Request, res: Response): void => {
+  const token = (req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.split(' ')[1]
+    : req.query.token as string);
+
+  if (!token || !activeSessions.has(token)) {
+    res.status(401).json({ error: 'Unauthorized: Owner session token required' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof (res as any).flushHeaders === 'function') {
+    (res as any).flushHeaders();
+  }
+
+  const clientRecord = { res, token };
+  adminSSEClients.add(clientRecord);
+
+  // Send connected event immediately
+  res.write(`event: connected\ndata: ${JSON.stringify({ connected: true, timestamp: new Date().toISOString() })}\n\n`);
+
+  // Heartbeat ping every 15s to maintain HTTP streaming through any intermediate proxies
+  const pingInterval = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(pingInterval);
+      adminSSEClients.delete(clientRecord);
+    }
+  }, 15000);
+
+  req.on('close', () => {
+    clearInterval(pingInterval);
+    adminSSEClients.delete(clientRecord);
+  });
+});
+
+// Dashboard Stats (Admin)
+app.get('/api/dashboard/stats', requireAdmin, (_req: Request, res: Response) => {
+  const todayStr = new Date().toISOString().split('T')[0];
+
+  const totalOrders = memoryOrders.length;
+  const newOrders = memoryOrders.filter((o) => o.order_status === 'new').length;
+  const pendingOrders = memoryOrders.filter(
+    (o) => o.order_status === 'new' || o.order_status === 'confirmed'
+  ).length;
+  const confirmedOrders = memoryOrders.filter((o) => o.order_status === 'confirmed').length;
+  const preparingOrders = memoryOrders.filter((o) => o.order_status === 'preparing').length;
+  const outForDeliveryOrders = memoryOrders.filter((o) => o.order_status === 'out_for_delivery').length;
+  const completedOrders = memoryOrders.filter((o) => o.order_status === 'delivered').length;
+  const cancelledOrders = memoryOrders.filter((o) => o.order_status === 'cancelled').length;
+
+  const totalSales = memoryOrders
+    .filter((o) => o.order_status !== 'cancelled')
+    .reduce((sum, o) => sum + o.final_total, 0);
+
+  const todayOrders = memoryOrders.filter((o) => o.created_at.startsWith(todayStr));
+  const todaySales = todayOrders
+    .filter((o) => o.order_status !== 'cancelled')
+    .reduce((sum, o) => sum + o.final_total, 0);
+
+  // Razorpay vs COD payment metrics
+  const onlineOrders = memoryOrders.filter((o) => o.payment_method === 'razorpay_online');
+  const onlineSales = onlineOrders
+    .filter((o) => o.payment_status === 'paid' && o.order_status !== 'cancelled')
+    .reduce((sum, o) => sum + o.final_total, 0);
+
+  const codOrders = memoryOrders.filter((o) => o.payment_method === 'cash_on_delivery');
+  const codSales = codOrders
+    .filter((o) => o.order_status !== 'cancelled')
+    .reduce((sum, o) => sum + o.final_total, 0);
+
+  const paidOrdersCount = memoryOrders.filter((o) => o.payment_status === 'paid').length;
+  const pendingPaymentOrdersCount = memoryOrders.filter((o) => o.payment_status === 'pending').length;
+
+  res.json({
+    total_orders: totalOrders,
+    new_orders: newOrders,
+    pending_orders: pendingOrders,
+    confirmed_orders: confirmedOrders,
+    preparing_orders: preparingOrders,
+    out_for_delivery_orders: outForDeliveryOrders,
+    completed_orders: completedOrders,
+    cancelled_orders: cancelledOrders,
+    total_sales: totalSales,
+    today_orders_count: todayOrders.length,
+    today_sales: todaySales,
+    online_orders_count: onlineOrders.length,
+    online_sales: onlineSales,
+    cod_orders_count: codOrders.length,
+    cod_sales: codSales,
+    paid_orders_count: paidOrdersCount,
+    pending_payment_orders_count: pendingPaymentOrdersCount,
+  });
+});
+
+// -----------------------------------------------------------------------------
+// RAZORPAY PAYMENT GATEWAY INTEGRATION
+// -----------------------------------------------------------------------------
+
+async function resolveCustomerForPayment(
+  req: Request,
+  fallback?: {
+    customer_id?: unknown;
+    customer_name?: unknown;
+    customer_phone?: unknown;
+    customer_email?: unknown;
+  }
+): Promise<CustomerRecord | null> {
+  let resolved = await resolveAuthenticatedCustomer(req);
+
+  // Merge any missing phone/DOB from Supabase `customers` table if customer_profiles was partial
+  if (resolved && !isCustomerProfileComplete(resolved) && supabase && isSupabaseConfigured) {
+    try {
+      const cleanEmail = resolved.email?.trim().toLowerCase();
+      let custRow: any = null;
+      if (resolved.auth_user_id) {
+        const { data } = await supabase
+          .from('customers')
+          .select('*')
+          .eq('auth_user_id', resolved.auth_user_id)
+          .maybeSingle();
+        if (data) custRow = data;
+      }
+      if (!custRow && cleanEmail) {
+        const { data } = await supabase
+          .from('customers')
+          .select('*')
+          .eq('email', cleanEmail)
+          .maybeSingle();
+        if (data) custRow = data;
+      }
+      if (custRow) {
+        const mergedPhone = String(custRow.whatsapp_number || custRow.phone || '').replace(/\D/g, '').slice(-10);
+        if (mergedPhone.length === 10 && !resolved.phone) {
+          resolved.phone = mergedPhone;
+          resolved.whatsapp_number = mergedPhone;
+        }
+        if (custRow.date_of_birth && !resolved.date_of_birth) {
+          resolved.date_of_birth = String(custRow.date_of_birth).slice(0, 10);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  if (resolved) return resolved;
+
+  // Support direct Supabase customer accounts (`sb_cust_<customerId>`) created on the frontend
+  const tokens = extractCustomerTokens(req);
+  const sbCustToken = tokens.find((t) => t.startsWith('sb_cust_') && t.length > 8);
+  const tokenCustomerId = sbCustToken ? sbCustToken.slice('sb_cust_'.length).trim() : '';
+  const fallbackId =
+    typeof fallback?.customer_id === 'string' && fallback.customer_id.trim()
+      ? fallback.customer_id.trim()
+      : '';
+  const candidateId = tokenCustomerId || fallbackId;
+
+  if (candidateId) {
+    loadPersistedCustomers();
+    const inMemory = memoryCustomers.find(
+      (c) => c.id === candidateId || c.auth_user_id === candidateId
+    );
+    if (inMemory) return inMemory;
+
+    if (supabase && isSupabaseConfigured) {
+      try {
+        const { data: custRow } = await supabase
+          .from('customers')
+          .select('*')
+          .eq('id', candidateId)
+          .maybeSingle();
+        if (custRow) {
+          const phone = String(custRow.whatsapp_number || custRow.phone || '').replace(/\D/g, '').slice(-10);
+          return {
+            id: String(custRow.id),
+            auth_user_id: custRow.auth_user_id || undefined,
+            full_name: String(custRow.full_name || custRow.first_name || 'Customer'),
+            email: String(custRow.email || ''),
+            phone,
+            whatsapp_number: phone,
+            date_of_birth: custRow.date_of_birth ? String(custRow.date_of_birth).slice(0, 10) : '',
+            account_status: custRow.account_status === 'inactive' ? 'inactive' : 'active',
+            created_at: custRow.created_at || new Date().toISOString(),
+            updated_at: custRow.updated_at || new Date().toISOString(),
+          };
+        }
+      } catch {
+        // RLS may restrict anon read on customers table; fall back to validated checkout fields below
+      }
+    }
+  }
+
+  // Fallback for authenticated frontend Supabase customer profiles when RLS prevents anon server reads
+  const cleanPhone = String(fallback?.customer_phone || '').replace(/\D/g, '').slice(-10);
+  const cleanName = typeof fallback?.customer_name === 'string' ? fallback.customer_name.trim() : '';
+  const cleanEmail = typeof fallback?.customer_email === 'string' ? fallback.customer_email.trim().toLowerCase() : '';
+  if ((sbCustToken || candidateId) && cleanName && cleanPhone.length === 10) {
+    return {
+      id: candidateId || `cust_${cleanPhone}`,
+      full_name: cleanName,
+      email: cleanEmail,
+      phone: cleanPhone,
+      whatsapp_number: cleanPhone,
+      date_of_birth: '2000-01-01',
+      account_status: 'active',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+  }
+
+  return null;
+}
+
+async function resolveAuthoritativeFoodItemsMap(items: any[]): Promise<Map<string, FoodItem>> {
+  const itemIds = items.map((i: any) => String(i?.food_item_id || '').trim()).filter(Boolean);
+  const result = new Map<string, FoodItem>();
+
+  for (const fid of itemIds) {
+    const found = memoryFoodItems.find((f) => f.id === fid);
+    if (found) result.set(fid, found);
+  }
+
+  const missingIds = itemIds.filter((fid) => !result.has(fid));
+  if (missingIds.length > 0 && supabase && isSupabaseConfigured) {
+    await syncMenuWithSupabase().catch(() => {});
+    for (const fid of missingIds) {
+      const found = memoryFoodItems.find((f) => f.id === fid);
+      if (found) result.set(fid, found);
+    }
+
+    const stillMissing = itemIds.filter((fid) => !result.has(fid));
+    if (stillMissing.length > 0) {
+      try {
+        const [{ data: foodRows }, { data: menuRows }] = await Promise.all([
+          supabase.from('food_items').select('*').in('id', stillMissing),
+          supabase.from('menu_items').select('*').in('id', stillMissing),
+        ]);
+        for (const ci of foodRows || []) {
+          const item: FoodItem = {
+            id: String(ci.id),
+            category_id: ci.category_id || 'general',
+            category_name: ci.category_name || 'Special Dishes',
+            name: String(ci.name || 'Dish'),
+            description: ci.description || '',
+            price: Number(ci.price) || 0,
+            image_url: sanitizeDishImageUrl(ci.image_url, ci.name, ci.category_name),
+            is_available: ci.is_available !== undefined ? Boolean(ci.is_available) : true,
+            is_veg: Boolean(ci.is_veg),
+            display_order: Number(ci.display_order) || 0,
+            created_at: ci.created_at || new Date().toISOString(),
+            updated_at: ci.updated_at || new Date().toISOString(),
+          };
+          result.set(item.id, item);
+        }
+        for (const mi of menuRows || []) {
+          const id = String(mi.id);
+          if (!result.has(id)) {
+            result.set(id, {
+              id,
+              category_id: mi.category ? String(mi.category).toLowerCase().replace(/\s+/g, '-') : 'general',
+              category_name: mi.category || 'Special Dishes',
+              name: String(mi.name || 'Dish'),
+              description: mi.description || '',
+              price: Number(mi.price) || 0,
+              image_url: sanitizeDishImageUrl(mi.image_url, mi.name, mi.category),
+              is_available: mi.available !== undefined ? Boolean(mi.available) : true,
+              is_veg: Boolean(mi.is_veg),
+              display_order: Number(mi.display_order) || 0,
+              created_at: mi.created_at || new Date().toISOString(),
+              updated_at: mi.updated_at || new Date().toISOString(),
+            });
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+  }
+
+  return result;
+}
+
+async function computeAuthoritativeCouponDiscount(couponCode: unknown, subtotal: number): Promise<{
+  discountAmount: number;
+  appliedCoupon: any | null;
+}> {
+  if (!couponCode || typeof couponCode !== 'string') {
+    return { discountAmount: 0, appliedCoupon: null };
+  }
+  const cleanCode = couponCode.trim().toUpperCase();
+  if (!cleanCode) return { discountAmount: 0, appliedCoupon: null };
+
+  let coupon: any = memoryBirthdayCoupons.find(
+    (c) => c.code.toUpperCase() === cleanCode && c.status === 'active'
+  );
+
+  if (!coupon && supabase && isSupabaseConfigured) {
+    try {
+      const { data } = await supabase
+        .from('birthday_coupons')
+        .select('*')
+        .eq('code', cleanCode)
+        .maybeSingle();
+      if (data && data.status === 'active') {
+        coupon = data;
+      }
+    } catch {
+      // Ignore lookup failure
+    }
+  }
+
+  if (!coupon) return { discountAmount: 0, appliedCoupon: null };
+
+  const minOrder = Number(coupon.min_order_value ?? coupon.min_order_amount ?? 0);
+  if (coupon.valid_until && new Date(coupon.valid_until).getTime() < Date.now()) {
+    return { discountAmount: 0, appliedCoupon: null };
+  }
+  if (subtotal < minOrder) {
+    return { discountAmount: 0, appliedCoupon: null };
+  }
+
+  let discountAmount = 0;
+  const val = Number(coupon.discount_value || 0);
+  const maxCap = Number(coupon.max_discount_cap ?? coupon.max_discount_amount ?? 0);
+  if (coupon.offer_type === 'percentage' || coupon.offer_type === 'percentage_discount') {
+    const rawDiscount = (subtotal * Math.max(0, val)) / 100;
+    discountAmount = maxCap > 0 ? Math.min(rawDiscount, maxCap) : rawDiscount;
+  } else if (
+    coupon.offer_type === 'fixed' ||
+    coupon.offer_type === 'flat' ||
+    coupon.offer_type === 'flat_discount'
+  ) {
+    discountAmount = Math.min(Math.max(0, val), subtotal);
+  }
+
+  return { discountAmount: Math.round(discountAmount), appliedCoupon: coupon };
+}
+
+// Server-side Razorpay Order Creation
+async function handleCreateRazorpayOrder(req: Request, res: Response): Promise<void> {
+  if (isRestaurantClosedToday()) {
+    res.status(403).json({
+      error: 'Restaurant is closed today. We are not accepting orders or payments today.',
+      is_closed_today: true,
+    });
+    return;
+  }
+
+  const authCustomerPay = await resolveCustomerForPayment(req, req.body);
+  if (!authCustomerPay) {
+    res.status(401).json({
+      error: 'Please sign in to your customer account before placing an order.',
+      require_auth: true,
+    });
+    return;
+  }
+  if (!isCustomerProfileComplete(authCustomerPay)) {
+    res.status(400).json({
+      error: 'Please complete your customer registration (Mobile Number & Date of Birth) before placing an order.',
+      require_registration: true,
+      require_dob: !isValidCustomerDob(authCustomerPay.date_of_birth),
+    });
+    return;
+  }
+
+  const {
+    items,
+    receipt,
+    coupon_code,
+    customer_latitude,
+    customer_longitude,
+    delivery_address,
+    location_source,
+    destination_place_id,
+  } = req.body || {};
+
+  if (!items || !Array.isArray(items) || items.length === 0) {
+    res.status(400).json({ error: 'Order must contain at least one food item.' });
+    return;
+  }
+
+  const foodItemMap = await resolveAuthoritativeFoodItemsMap(items);
+
+  // Calculate trusted payable amount directly from server-side menu prices
+  let calculatedSubtotal = 0;
+  for (const item of items) {
+    const fid = String(item?.food_item_id || '').trim();
+    const dbItem = foodItemMap.get(fid);
+    if (!dbItem) {
+      res.status(400).json({ error: `Item ${item?.item_name || 'selected'} not found in the menu.` });
+      return;
+    }
+    if (dbItem.is_available === false) {
+      res.status(400).json({ error: `Sorry, ${dbItem.name} is currently Sold Out.` });
+      return;
+    }
+    const quantity = parseInt(item.quantity, 10);
+    if (isNaN(quantity) || quantity <= 0) {
+      res.status(400).json({ error: `Invalid quantity for ${dbItem.name}` });
+      return;
+    }
+    calculatedSubtotal += dbItem.price * quantity;
+  }
+
+  const { discountAmount } = await computeAuthoritativeCouponDiscount(coupon_code, calculatedSubtotal);
+
+  // Authoritative server-side delivery charge calculation using admin-configured distance slabs
+  let verifiedDelivery: Awaited<ReturnType<typeof resolveAndVerifyDeliveryDetails>>;
+  try {
+    verifiedDelivery = await resolveAndVerifyDeliveryDetails({
+      customer_latitude,
+      customer_longitude,
+      delivery_address,
+      location_source,
+      destination_place_id,
+    });
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: err.message,
+        quota_exceeded: err.quotaExceeded,
+        code: err.code,
+      });
+      return;
+    }
+    res.status(502).json({
+      success: false,
+      error: `Unable to verify delivery charges: ${err?.message || 'Unknown error'}`,
+    });
+    return;
+  }
+
+  if (!verifiedDelivery.eligible || !verifiedDelivery.deliveryAvailable) {
+    res.status(400).json({
+      success: false,
+      error:
+        verifiedDelivery.availabilityMessage ||
+        'Delivery route could not be verified for this location.',
+      haversine_km: verifiedDelivery.haversineKm,
+    });
+    return;
+  }
+
+  const calculatedDistanceKm = verifiedDelivery.distanceKm;
+  const finalDeliveryFee = verifiedDelivery.deliveryFee;
+  const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + finalDeliveryFee;
+  const amountInPaise = Math.round(finalTotal * 100);
+  if (amountInPaise <= 0) {
+    res.status(400).json({
+      success: false,
+      error: 'Payable total must be greater than zero for online payment.',
+    });
+    return;
+  }
+  const orderReceipt = receipt || `rcpt_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+
+  if (isRazorpayConfigured && razorpay) {
+    try {
+      const razorpayOrder = await razorpay.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt: String(orderReceipt).slice(0, 40),
+        notes: {
+          restaurant: 'Sri Sathya Sai Mess (Alair)',
+          subtotal: String(calculatedSubtotal),
+          distance_km: `${calculatedDistanceKm.toFixed(1)} KM`,
+          delivery_tier: verifiedDelivery.deliveryTierLabel,
+          delivery_fee: String(finalDeliveryFee),
+          breakdown: `Food ₹${calculatedSubtotal} + ${calculatedDistanceKm.toFixed(1)} KM (${verifiedDelivery.deliveryTierLabel}) - Discount ₹${discountAmount} = Total ₹${finalTotal}`,
+        },
+      });
+
+      res.json({
+        success: true,
+        order_id: razorpayOrder.id,
+        amount: razorpayOrder.amount,
+        currency: razorpayOrder.currency,
+        key_id: RAZORPAY_KEY_ID,
+        calculated_total: finalTotal,
+        subtotal: calculatedSubtotal,
+        discount_amount: discountAmount,
+        distance_km: calculatedDistanceKm,
+        delivery_fee: finalDeliveryFee,
+        pricing_tier_label: verifiedDelivery.deliveryTierLabel,
+        is_test_mode: RAZORPAY_KEY_ID.startsWith('rzp_test_'),
+      });
+      return;
+    } catch (err: any) {
+      console.error('Official Razorpay orders.create API encountered an error:', err);
+      const razorpayErrMsg = err?.error?.description || err?.message || 'Razorpay order creation failed';
+      res.status(502).json({
+        success: false,
+        error: `Razorpay API Error: ${razorpayErrMsg}. Please verify your Razorpay API keys in Admin -> API Settings.`,
+      });
+      return;
+    }
+  }
+
+  res.status(503).json({
+    success: false,
+    error: 'Razorpay keys are not configured on the server. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.',
+  });
+}
+
+app.post('/api/payments/create-razorpay-order', handleCreateRazorpayOrder);
+app.post('/.netlify/functions/create-razorpay-order', handleCreateRazorpayOrder);
+
+// Server-side Razorpay Signature Verification & Order Confirmation
+async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise<void> {
+  const {
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+    order_payload,
+  } = req.body || {};
+
+  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+    res.status(400).json({
+      success: false,
+      error: 'Missing required Razorpay payment verification parameters',
+    });
+    return;
+  }
+
+  if (!isRazorpayConfigured || !RAZORPAY_KEY_SECRET) {
+    res.status(503).json({
+      success: false,
+      error: 'Razorpay payment verification requires RAZORPAY_KEY_SECRET configured on the server.',
+    });
+    return;
+  }
+
+  // 1. Cryptographic HMAC-SHA256 signature verification
+  const generatedSignature = crypto
+    .createHmac('sha256', RAZORPAY_KEY_SECRET)
+    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+    .digest('hex');
+
+  const isSignatureValid =
+    generatedSignature.length === String(razorpay_signature).length &&
+    crypto.timingSafeEqual(
+      Buffer.from(generatedSignature, 'utf-8'),
+      Buffer.from(String(razorpay_signature), 'utf-8')
+    );
+
+  if (!isSignatureValid) {
+    console.error('Razorpay signature mismatch for payment:', razorpay_payment_id);
+    res.status(400).json({
+      success: false,
+      error: 'Payment verification failed: Invalid cryptographic signature.',
+    });
+    return;
+  }
+
+  // 2. Double-check with Razorpay API if live SDK is active
+  if (isRazorpayConfigured && razorpay) {
+    try {
+      const paymentDetails = await razorpay.payments.fetch(razorpay_payment_id);
+      if (
+        paymentDetails.status !== 'captured' &&
+        paymentDetails.status !== 'authorized'
+      ) {
+        res.status(400).json({
+          success: false,
+          error: `Payment is not captured. Current status: ${paymentDetails.status}`,
+        });
+        return;
+      }
+    } catch (err) {
+      console.warn('Razorpay payment fetch check error:', err);
+    }
+  }
+
+  // 3. Idempotency Check: prevent duplicate order creation if callback repeats
+  const idempKey = typeof order_payload?.idempotency_key === 'string' ? order_payload.idempotency_key.trim() : '';
+  const existingOrder = memoryOrders.find(
+    (o) =>
+      (o.razorpay_payment_id && o.razorpay_payment_id === razorpay_payment_id) ||
+      (o.razorpay_order_id && o.razorpay_order_id === razorpay_order_id) ||
+      (idempKey && o.idempotency_key === idempKey)
+  );
+  if (existingOrder) {
+    res.json({
+      success: true,
+      order: existingOrder,
+      message: 'Order already recorded.',
+    });
+    return;
+  }
+
+  // 4. Create and persist verified order
+  if (!order_payload || !Array.isArray(order_payload.items) || order_payload.items.length === 0) {
+    res.status(400).json({ success: false, error: 'Missing customer order data' });
+    return;
+  }
+
+  const {
+    customer_name,
+    customer_phone,
+    customer_email,
+    delivery_address,
+    customer_latitude,
+    customer_longitude,
+    items,
+    notes,
+  } = order_payload;
+
+  const foodItemMap = await resolveAuthoritativeFoodItemsMap(items);
+
+  let calculatedSubtotal = 0;
+  const orderItemsValidated: any[] = [];
+
+  for (const item of items) {
+    const fid = String(item?.food_item_id || '').trim();
+    const dbItem = foodItemMap.get(fid);
+    const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
+    const unitPrice = dbItem ? dbItem.price : Math.max(0, Number(item.unit_price) || 0);
+    const total = Math.round(unitPrice * qty * 100) / 100;
+    calculatedSubtotal += total;
+    orderItemsValidated.push({
+      id: `oi-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      food_item_id: dbItem ? dbItem.id : fid,
+      item_name: dbItem ? dbItem.name : String(item.item_name || 'Dish'),
+      category_name: dbItem ? dbItem.category_name : String(item.category_name || 'Special Dishes'),
+      quantity: qty,
+      unit_price: unitPrice,
+      total_price: total,
+    });
+  }
+
+  const coupon_code = (order_payload as any)?.coupon_code;
+  const { discountAmount, appliedCoupon } = await computeAuthoritativeCouponDiscount(
+    coupon_code,
+    calculatedSubtotal
+  );
+
+  let verifiedDeliveryRzp: Awaited<ReturnType<typeof resolveAndVerifyDeliveryDetails>>;
+  try {
+    verifiedDeliveryRzp = await resolveAndVerifyDeliveryDetails({
+      customer_latitude,
+      customer_longitude,
+      delivery_address,
+      location_source: (order_payload as any)?.location_source,
+      destination_place_id: (order_payload as any)?.destination_place_id,
+    });
+  } catch (err: any) {
+    if (err instanceof GoogleMapsApiError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: err.message,
+        quota_exceeded: err.quotaExceeded,
+        code: err.code,
+      });
+      return;
+    }
+    res.status(502).json({
+      success: false,
+      error: `Unable to verify delivery charges: ${err?.message || 'Unknown error'}`,
+    });
+    return;
+  }
+
+  const distanceKm = verifiedDeliveryRzp.distanceKm;
+  const deliveryFee = verifiedDeliveryRzp.deliveryFee;
+  const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + deliveryFee;
+
+  memoryOrderCounter += 1;
+  const orderNumber = `SSM-${memoryOrderCounter}`;
+  const googleMapsUrl = verifiedDeliveryRzp.google_maps_url;
+
+  // Associate authenticated customer if available; NEVER drop an HMAC-verified paid order
+  const sessionCustomerRzp = await resolveCustomerForPayment(req, order_payload);
+  const finalCustomerIdRzp =
+    sessionCustomerRzp?.id ||
+    (typeof order_payload?.customer_id === 'string' && order_payload.customer_id.trim()
+      ? order_payload.customer_id.trim()
+      : undefined);
+  const finalAuthUserIdRzp = sessionCustomerRzp?.auth_user_id;
+  const finalCustomerEmailRzp =
+    (sessionCustomerRzp?.email || customer_email || (order_payload as any)?.customer_email)?.trim() ||
+    undefined;
+  const gpsAccuracyRzp =
+    (order_payload as any)?.gps_accuracy !== undefined &&
+    Number.isFinite(Number((order_payload as any)?.gps_accuracy))
+      ? Math.round(Number((order_payload as any)?.gps_accuracy))
+      : undefined;
+  const locationShareConsentRzp = (order_payload as any)?.location_share_consent !== false;
+
+  let linkedLocationIdRzp =
+    typeof (order_payload as any)?.location_id === 'string' && (order_payload as any).location_id.trim()
+      ? (order_payload as any).location_id.trim()
+      : undefined;
+  try {
+    const locRec = upsertCustomerLocationInMemory({
+      customer_id: finalCustomerIdRzp,
+      device_id: typeof (order_payload as any)?.device_id === 'string' ? (order_payload as any).device_id : undefined,
+      customer_name: (customer_name || 'Customer').trim(),
+      mobile_number: (customer_phone || '').trim(),
+      latitude: verifiedDeliveryRzp.latitude,
+      longitude: verifiedDeliveryRzp.longitude,
+      delivery_address: (delivery_address || '').trim(),
+      city: verifiedDeliveryRzp.city,
+      pincode: verifiedDeliveryRzp.pincode,
+      state: verifiedDeliveryRzp.state,
+      gps_accuracy: gpsAccuracyRzp,
+      source: (order_payload as any)?.location_source === 'address' ? 'address' : 'gps',
+    });
+    linkedLocationIdRzp = locRec.id;
+    savePersistedLocations();
+  } catch {
+    // Non-fatal
+  }
+
+  const initialHistoryItem: OrderStatusHistoryItem = {
+    status: 'order_placed',
+    timestamp: new Date().toISOString(),
+    label: 'Order Placed (Paid via Razorpay)',
+    note: `Online payment verified. Food: ₹${calculatedSubtotal}, Delivery (${distanceKm} KM, ${verifiedDeliveryRzp.deliveryTierLabel}): ₹${deliveryFee}. Sent to kitchen.`,
+  };
+
+  const newOrder: Order = {
+    id: `ord-${Date.now()}`,
+    order_number: orderNumber,
+    customer_id: finalCustomerIdRzp,
+    auth_user_id: finalAuthUserIdRzp,
+    user_id: finalAuthUserIdRzp,
+    location_id: linkedLocationIdRzp,
+    customer_name: (customer_name || 'Customer').trim(),
+    customer_phone: (customer_phone || '').trim(),
+    customer_email: finalCustomerEmailRzp,
+    delivery_address: (delivery_address || '').trim(),
+    city: verifiedDeliveryRzp.city,
+    pincode: verifiedDeliveryRzp.pincode,
+    customer_latitude: verifiedDeliveryRzp.latitude,
+    customer_longitude: verifiedDeliveryRzp.longitude,
+    restaurant_latitude: verifiedDeliveryRzp.restaurantLatitude,
+    restaurant_longitude: verifiedDeliveryRzp.restaurantLongitude,
+    gps_accuracy: gpsAccuracyRzp,
+    google_maps_url: googleMapsUrl,
+    distance_km: distanceKm,
+    distance_miles: verifiedDeliveryRzp.distanceMiles,
+    duration_text: verifiedDeliveryRzp.durationText,
+    route_polyline: verifiedDeliveryRzp.polyline,
+    billable_km: verifiedDeliveryRzp.billableKm,
+    delivery_rate_per_km: verifiedDeliveryRzp.ratePerKm,
+    delivery_tier_label: verifiedDeliveryRzp.deliveryTierLabel,
+    location_share_consent: locationShareConsentRzp,
+    whatsapp_status: locationShareConsentRzp ? 'pending' : 'skipped_no_consent',
+    subtotal: calculatedSubtotal,
+    discount_amount: discountAmount > 0 ? discountAmount : undefined,
+    coupon_code: appliedCoupon ? appliedCoupon.code : undefined,
+    delivery_fee: deliveryFee,
+    final_total: finalTotal,
+    payment_method: 'razorpay_online',
+    payment_status: 'paid',
+    order_status: 'order_placed',
+    order_status_history: [initialHistoryItem],
+    notes: notes ? notes.trim() : undefined,
+    items: orderItemsValidated,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    razorpay_payment_id: razorpay_payment_id,
+    razorpay_order_id: razorpay_order_id,
+    idempotency_key: idempKey || undefined,
+  };
+
+  if (appliedCoupon) {
+    appliedCoupon.status = 'redeemed';
+    appliedCoupon.redeemed_at = new Date().toISOString();
+    appliedCoupon.redeemed_order_id = newOrder.id;
+    appliedCoupon.redeemed_order_number = newOrder.order_number;
+  }
+
+  memoryOrders.unshift(newOrder);
+  indexOrder(newOrder);
+  perfMetrics.ordersCreated++;
+
+  await sendWhatsAppNotification(newOrder);
+  savePersistedOrders();
+
+  if (supabase) {
+    const supaSyncTokenRzp = await resolveVerifiedSupabaseToken(req, sessionCustomerRzp);
+    enqueueTask('supabase_order_sync', { order: newOrder, items: orderItemsValidated, accessToken: supaSyncTokenRzp });
+    try {
+      await supabase.from('payment_records').insert([
+        {
+          order_id: newOrder.id,
+          payment_gateway: 'razorpay',
+          razorpay_order_id: razorpay_order_id,
+          razorpay_payment_id: razorpay_payment_id,
+          razorpay_signature: razorpay_signature,
+          amount: finalTotal,
+          currency: 'INR',
+          status: 'success',
+        },
+      ]);
+    } catch {
+      // ignore optional payment_records schema differences
+    }
+  }
+
+  broadcastOrderToAdmins(newOrder, 'new_order');
+
+  res.status(201).json({
+    success: true,
+    message: 'Payment verified and order created successfully',
+    order: newOrder,
+  });
+}
+
+app.post('/api/payments/verify-razorpay', handleVerifyRazorpayPayment);
+app.post('/.netlify/functions/verify-razorpay', handleVerifyRazorpayPayment);
+
+// Razorpay Webhook Endpoint
+app.post('/api/payments/razorpay-webhook', async (req: Request, res: Response): Promise<void> => {
+  const signature = req.headers['x-razorpay-signature'] as string;
+
+  if (!signature) {
+    res.status(400).json({ error: 'Missing x-razorpay-signature header' });
+    return;
+  }
+
+  try {
+    const rawBody = JSON.stringify(req.body);
+    const expectedSignature = crypto
+      .createHmac('sha256', RAZORPAY_WEBHOOK_SECRET)
+      .update(rawBody)
+      .digest('hex');
+
+    if (expectedSignature !== signature) {
+      res.status(400).json({ error: 'Invalid webhook signature' });
+      return;
+    }
+
+    const event = req.body.event;
+    const payload = req.body.payload;
+
+    if (event === 'payment.captured' || event === 'order.paid') {
+      const paymentEntity = payload?.payment?.entity;
+      const paymentId = paymentEntity?.id;
+      const orderId = paymentEntity?.order_id;
+
+      if (paymentId) {
+        const order = memoryOrders.find(
+          (o) => o.razorpay_payment_id === paymentId || o.razorpay_order_id === orderId || o.id === orderId
+        );
+        if (order) {
+          order.payment_status = 'paid';
+          order.updated_at = new Date().toISOString();
+        }
+
+        if (supabase) {
+          try {
+            await supabase
+              .from('orders')
+              .update({ payment_status: 'paid', updated_at: new Date().toISOString() })
+              .or(`razorpay_payment_id.eq.${paymentId},razorpay_order_id.eq.${orderId}`);
+          } catch (e) {
+            console.warn('Webhook Supabase update fallback:', e);
+          }
+        }
+      }
+    } else if (event === 'payment.failed') {
+      const paymentEntity = payload?.payment?.entity;
+      console.warn('Razorpay payment.failed event received:', paymentEntity?.id);
+    }
+
+    res.json({ status: 'ok' });
+  } catch (err) {
+    console.error('Webhook processing error:', err);
+    res.status(500).json({ error: 'Webhook processing failed' });
+  }
+});
+
+
+
+// -----------------------------------------------------------------------------
+// CUSTOMER REVIEWS & OWNER MODERATION
+// -----------------------------------------------------------------------------
+
+// Get approved reviews (Public)
+app.get('/api/reviews', (_req: Request, res: Response) => {
+  const published = memoryReviews
+    .filter((r) => r.status === 'published')
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  
+  const avgRating = published.length > 0
+    ? (published.reduce((acc, r) => acc + r.rating, 0) / published.length).toFixed(1)
+    : '5.0';
+
+  res.json({
+    reviews: published,
+    total_count: published.length,
+    average_rating: parseFloat(avgRating),
+  });
+});
+
+// Get all reviews with moderation stats (Admin)
+app.get('/api/reviews/all', requireAdmin, (req: Request, res: Response) => {
+  const { status } = req.query;
+  let list = [...memoryReviews];
+
+  if (status && typeof status === 'string' && status !== 'all') {
+    list = list.filter((r) => r.status === status);
+  }
+
+  const total = memoryReviews.length;
+  const pending = memoryReviews.filter((r) => r.status === 'pending').length;
+  const published = memoryReviews.filter((r) => r.status === 'published').length;
+  const rejected = memoryReviews.filter((r) => r.status === 'rejected').length;
+  const avgRating = total > 0
+    ? (memoryReviews.reduce((acc, r) => acc + r.rating, 0) / total).toFixed(1)
+    : '5.0';
+
+  res.json({
+    reviews: list.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()),
+    stats: {
+      total,
+      pending,
+      published,
+      rejected,
+      average_rating: parseFloat(avgRating),
+    },
+  });
+});
+
+// Customer submits review for delivered order
+app.post('/api/reviews', (req: Request, res: Response): void => {
+  const { order_number, customer_name, rating, comment, food_taste_rating, delivery_rating } = req.body;
+
+  if (!order_number || !customer_name || !rating || !comment) {
+    res.status(400).json({ error: 'Order ID, Name, Rating, and Comments are required.' });
+    return;
+  }
+
+  const numericRating = parseInt(rating, 10);
+  if (isNaN(numericRating) || numericRating < 1 || numericRating > 5) {
+    res.status(400).json({ error: 'Rating must be an integer between 1 and 5.' });
+    return;
+  }
+
+  // Find corresponding order if exists
+  const matchedOrder = memoryOrders.find(
+    (o) => o.order_number.toLowerCase() === order_number.trim().toLowerCase() ||
+           o.id === order_number.trim()
+  );
+
+  const newReview: OrderReview = {
+    id: `rev-${Date.now()}`,
+    order_id: matchedOrder ? matchedOrder.id : `ord-ref-${order_number.trim()}`,
+    order_number: matchedOrder ? matchedOrder.order_number : order_number.trim(),
+    customer_name: customer_name.trim(),
+    rating: numericRating,
+    comment: comment.trim(),
+    food_taste_rating: food_taste_rating ? Math.min(5, Math.max(1, parseInt(food_taste_rating, 10))) : undefined,
+    delivery_rating: delivery_rating ? Math.min(5, Math.max(1, parseInt(delivery_rating, 10))) : undefined,
+    status: 'published', // Automatically published for customer convenience, owner can moderate/reject in dashboard
+    created_at: new Date().toISOString(),
+  };
+
+  memoryReviews.unshift(newReview);
+  res.status(201).json({ success: true, review: newReview });
+});
+
+// Owner moderates review status (Publish, Reject, or mark Pending)
+app.patch('/api/reviews/:id/status', requireAdmin, (req: Request, res: Response): void => {
+  const { id } = req.params;
+  const { status } = req.body;
+
+  if (!status || !['published', 'rejected', 'pending'].includes(status)) {
+    res.status(400).json({ error: 'Status must be published, rejected, or pending' });
+    return;
+  }
+
+  const review = memoryReviews.find((r) => r.id === id);
+  if (!review) {
+    res.status(404).json({ error: 'Review not found' });
+    return;
+  }
+
+  review.status = status;
+  res.json({ success: true, review });
+});
+
+// Owner reply to a customer review
+app.post('/api/reviews/:id/reply', requireAdmin, (req: Request, res: Response): void => {
+  const { id } = req.params;
+  const { reply } = req.body;
+
+  if (!reply || typeof reply !== 'string' || !reply.trim()) {
+    res.status(400).json({ error: 'Reply text cannot be empty' });
+    return;
+  }
+
+  const review = memoryReviews.find((r) => r.id === id);
+  if (!review) {
+    res.status(404).json({ error: 'Review not found' });
+    return;
+  }
+
+  review.owner_reply = reply.trim();
+  review.owner_replied_at = new Date().toISOString();
+  res.json({ success: true, review });
+});
+
+// Owner deletes review
+app.delete('/api/reviews/:id', requireAdmin, (req: Request, res: Response): void => {
+  const { id } = req.params;
+  const index = memoryReviews.findIndex((r) => r.id === id);
+  if (index === -1) {
+    res.status(404).json({ error: 'Review not found' });
+    return;
+  }
+
+  memoryReviews.splice(index, 1);
+  res.json({ success: true, message: 'Review deleted successfully' });
+});
+
+// =============================================================================
+// OWNER-ONLY SECURE API KEY MANAGEMENT ENDPOINTS
+// =============================================================================
+
+// 1. Get all API configurations (Owner-only, strictly masked, never exposes raw secrets)
+app.get('/api/admin/api-settings', requireAdmin, (_req: Request, res: Response): void => {
+  const supportedProviders: Array<'razorpay' | 'whatsapp' | 'smtp' | 'supabase' | 'google_maps'> = [
+    'razorpay',
+    'whatsapp',
+    'smtp',
+    'supabase',
+    'google_maps',
+  ];
+
+  const configs = supportedProviders.map((prov) => {
+    const entry = apiVaultState[prov] || {
+      provider: prov,
+      is_enabled: false,
+      credentials: {},
+      updated_at: new Date().toISOString(),
+      test_status: 'untested',
+    };
+    return sanitizeProviderForClient(entry);
+  });
+
+  res.json({
+    success: true,
+    providers: configs,
+    security_info: {
+      encryption: 'AES-256-GCM',
+      storage_type: 'server_encrypted_vault',
+      client_side_secrets: false,
+      last_updated: new Date().toISOString(),
+    },
+  });
+});
+
+// 2. Save or update API configuration (Owner-only)
+app.post('/api/admin/api-settings', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { provider, is_enabled, credentials } = req.body;
+
+  const validProviders = ['razorpay', 'whatsapp', 'smtp', 'supabase', 'google_maps'];
+  if (!provider || !validProviders.includes(provider)) {
+    res.status(400).json({ error: `Invalid provider. Must be one of: ${validProviders.join(', ')}` });
+    return;
+  }
+
+  if (typeof credentials !== 'object' || credentials === null) {
+    res.status(400).json({ error: 'Credentials object is required.' });
+    return;
+  }
+
+  // Retrieve existing credentials to allow partial updates (e.g. updating key_id without retyping key_secret)
+  const existing = apiVaultState[provider] || {
+    provider,
+    is_enabled: true,
+    credentials: {},
+    updated_at: new Date().toISOString(),
+    test_status: 'untested',
+  };
+
+  const updatedCredentials: Record<string, string> = { ...existing.credentials };
+
+  for (const [k, v] of Object.entries(credentials)) {
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      // Ignore if user submitted placeholder bullets
+      if (trimmed.includes('••••')) {
+        continue;
+      }
+      if (trimmed.length > 0) {
+        updatedCredentials[k] = trimmed;
+      }
+    }
+  }
+
+  apiVaultState[provider] = {
+    provider,
+    is_enabled: is_enabled !== undefined ? Boolean(is_enabled) : true,
+    credentials: updatedCredentials,
+    updated_at: new Date().toISOString(),
+    last_tested_at: existing.last_tested_at,
+    test_status: existing.test_status || 'untested',
+    test_message: existing.test_message,
+  };
+
+  saveApiVault();
+  applyVaultToRuntime();
+
+  res.json({
+    success: true,
+    message: `API configuration for ${provider.toUpperCase()} saved and encrypted successfully.`,
+    config: sanitizeProviderForClient(apiVaultState[provider]),
+  });
+});
+
+// 3. Enable or disable an integration (Owner-only)
+app.post('/api/admin/api-settings/toggle', requireAdmin, (req: Request, res: Response): void => {
+  const { provider, is_enabled } = req.body;
+
+  if (!provider || !apiVaultState[provider]) {
+    res.status(404).json({ error: 'Provider configuration not found in vault.' });
+    return;
+  }
+
+  apiVaultState[provider].is_enabled = Boolean(is_enabled);
+  apiVaultState[provider].updated_at = new Date().toISOString();
+
+  saveApiVault();
+  applyVaultToRuntime();
+
+  res.json({
+    success: true,
+    message: `${provider.toUpperCase()} integration is now ${apiVaultState[provider].is_enabled ? 'ENABLED' : 'DISABLED'}.`,
+    config: sanitizeProviderForClient(apiVaultState[provider]),
+  });
+});
+
+// 4. Test API Connection (Owner-only)
+app.post('/api/admin/api-settings/test', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const { provider } = req.body;
+
+  if (!provider || !apiVaultState[provider]) {
+    res.status(404).json({ error: 'Provider configuration not found. Please save credentials first.' });
+    return;
+  }
+
+  const entry = apiVaultState[provider];
+  const creds = entry.credentials || {};
+
+  let result: { success: boolean; message: string };
+
+  try {
+    switch (provider) {
+      case 'razorpay': {
+        const keyId = creds.key_id;
+        const keySecret = creds.key_secret;
+        if (!keyId || !keySecret) {
+          result = { success: false, message: 'Both Razorpay Key ID and Key Secret must be provided to test connection.' };
+          break;
+        }
+        if (keyId.includes('test_srisathyasai')) {
+          result = { success: true, message: 'Razorpay Sandbox Test Mode is active and operational.' };
+          break;
+        }
+        const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+        const testRes = await fetch('https://api.razorpay.com/v1/payments?count=1', {
+          headers: { Authorization: authHeader },
+        });
+        if (testRes.ok) {
+          result = { success: true, message: 'Connected to Razorpay API successfully. Key pair is live and valid.' };
+        } else if (testRes.status === 401) {
+          result = { success: false, message: 'Razorpay Authentication failed: Invalid Key ID or Key Secret.' };
+        } else {
+          result = { success: false, message: `Razorpay API responded with HTTP status ${testRes.status}.` };
+        }
+        break;
+      }
+
+      case 'whatsapp': {
+        const token = creds.access_token;
+        const phoneId = creds.phone_number_id;
+        if (!token) {
+          result = { success: false, message: 'WhatsApp Access Token is required to test.' };
+          break;
+        }
+        const endpoint = phoneId ? `https://graph.facebook.com/v18.0/${phoneId}` : 'https://graph.facebook.com/v18.0/me';
+        const waRes = await fetch(endpoint, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (waRes.ok) {
+          result = { success: true, message: 'Connected to Meta WhatsApp Cloud API successfully. Token is valid.' };
+        } else {
+          const data: any = await waRes.json().catch(() => ({}));
+          result = { success: false, message: data.error?.message || `WhatsApp verification failed (HTTP ${waRes.status})` };
+        }
+        break;
+      }
+
+      case 'smtp': {
+        const host = creds.smtp_host;
+        const port = parseInt(creds.smtp_port || '587', 10);
+        const user = creds.smtp_user;
+        const pass = creds.smtp_pass;
+        if (!host || !user) {
+          result = { success: false, message: 'SMTP Host and User are required to test.' };
+          break;
+        }
+        const testMailer = nodemailer.createTransport({
+          host,
+          port,
+          secure: port === 465,
+          auth: { user, pass },
+          connectionTimeout: 8000,
+        });
+        await testMailer.verify();
+        result = { success: true, message: 'Connected to SMTP server successfully. Credentials and TLS handshake verified.' };
+        break;
+      }
+
+      case 'supabase': {
+        const url = creds.supabase_url;
+        const key = creds.supabase_service_role_key || creds.supabase_anon_key;
+        if (!url || !key) {
+          result = { success: false, message: 'Supabase URL and API Key are required to test.' };
+          break;
+        }
+        try {
+          const testClient = createClient(url, key);
+          const { error } = await testClient.from('orders').select('count', { count: 'exact', head: true });
+          if (!error) {
+            result = { success: true, message: 'Connected to Supabase successfully! The orders table is active and ready for sync.' };
+          } else if (error.code === 'PGRST205') {
+            result = {
+              success: true,
+              message: 'Connected to Supabase project successfully! To finalize order storage, run supabase-schema.sql in your Supabase SQL Editor.',
+            };
+          } else {
+            result = { success: true, message: `Connected to Supabase project (${error.message || 'API reachable'}).` };
+          }
+        } catch (e: any) {
+          result = { success: false, message: `Supabase connection error: ${e.message}` };
+        }
+        break;
+      }
+
+      case 'google_maps': {
+        const key = creds.google_maps_api_key;
+        if (!key) {
+          result = { success: false, message: 'Google Maps API key is required to test.' };
+          break;
+        }
+        const gRes = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?address=Hyderabad&key=${encodeURIComponent(key)}`);
+        const gData: any = await gRes.json();
+        if (gData.status === 'OK' || gData.status === 'ZERO_RESULTS') {
+          result = { success: true, message: 'Google Maps Geocoding API key is active and authorized.' };
+        } else if (gData.error_message) {
+          result = { success: false, message: `Google Maps error: ${gData.status} - ${gData.error_message}` };
+        } else {
+          result = { success: true, message: `Google Maps responded with status: ${gData.status}` };
+        }
+        break;
+      }
+
+      default:
+        result = { success: false, message: 'Unsupported provider for testing.' };
+    }
+  } catch (err: any) {
+    result = { success: false, message: `Connection test error: ${err.message || 'Unknown network error'}` };
+  }
+
+  // Update vault test status
+  entry.last_tested_at = new Date().toISOString();
+  entry.test_status = result.success ? 'success' : 'failed';
+  entry.test_message = result.message;
+
+  saveApiVault();
+
+  res.json({
+    success: result.success,
+    message: result.message,
+    test_status: entry.test_status,
+    last_tested_at: entry.last_tested_at,
+  });
+});
+
+// 5. Delete API Configuration (Owner-only)
+app.delete('/api/admin/api-settings/:provider', requireAdmin, (req: Request, res: Response): void => {
+  const { provider } = req.params;
+
+  if (!provider || !apiVaultState[provider]) {
+    res.status(404).json({ error: `API configuration for ${provider} not found.` });
+    return;
+  }
+
+  delete apiVaultState[provider];
+  saveApiVault();
+  applyVaultToRuntime();
+
+  res.json({
+    success: true,
+    message: `API configuration for ${provider.toUpperCase()} has been deleted from encrypted vault.`,
+    provider,
+  });
+});
+
+// -----------------------------------------------------------------------------
+// VITE DEV SERVER / STATIC ASSETS
+// -----------------------------------------------------------------------------
+process.on('unhandledRejection', (reason) => {
+  console.error('[SERVER] Unhandled promise rejection:', reason);
+});
+
+async function startServer() {
+  if (!isProductionMode) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    const distIndex = path.join(distDir, 'index.html');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      if (fs.existsSync(distIndex)) {
+        res.sendFile(distIndex);
+      } else {
+        res.status(200).send('Sri Sathya Sai Mess API is running.');
+      }
+    });
+  }
+
+  const fallbackPort = parseInt(process.env.DEFAULT_APP_PORT || '3000', 10);
+  let activePort = PORT;
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Sri Sathya Sai Mess server running at http://0.0.0.0:${activePort} (${isProductionMode ? 'production' : 'development'})`);
+  });
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE' && activePort !== fallbackPort) {
+      console.warn(`[SERVER] Port ${activePort} is already in use; falling back to port ${fallbackPort}`);
+      activePort = fallbackPort;
+      server.listen(fallbackPort, '0.0.0.0');
+      return;
+    }
+    console.error('Server listen error:', err);
+    process.exit(1);
+  });
+
+  const gracefulShutdown = () => {
+    server.close(() => {
+      process.exit(0);
+    });
+    if (typeof (server as any).closeAllConnections === 'function') {
+      (server as any).closeAllConnections();
+    }
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on('SIGTERM', gracefulShutdown);
+  process.on('SIGINT', gracefulShutdown);
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

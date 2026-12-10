@@ -1,0 +1,1984 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  X,
+  MapPin,
+  CreditCard,
+  Banknote,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  Navigation,
+  ExternalLink,
+  Lock,
+  ArrowLeft,
+  Gift,
+  Sparkles,
+  Search,
+  RefreshCw,
+} from 'lucide-react';
+import { useCart } from '../context/CartContext';
+import { useLocation } from '../context/LocationContext';
+import { useCustomerAuth } from '../context/CustomerAuthContext';
+import { useRestaurantStatus } from '../context/RestaurantStatusContext';
+import { CustomerLocation, Order, PaymentMethod } from '../types/restaurant';
+import { requestCentralLocation, getOrCreateLocationDeviceId, LocationError, LocationErrorCode, GeolocationDiagnostics } from '../utils/locationService';
+import { openOwnerWhatsAppForOrder } from '../utils/whatsappOrder';
+import { LocationErrorGuide, LocationErrorGuideMode } from './LocationErrorGuide';
+import { GoogleDeliveryMap } from './GoogleDeliveryMap';
+import { safeFetchJson } from '../utils/safeFetch';
+import { createOrder } from '../services/supabaseService';
+import { getCustomerSupabaseClient } from '../lib/supabaseClient';
+import { supabase } from '../supabaseClient';
+
+interface CheckoutModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onOrderSuccess: (order: Order) => void;
+}
+
+async function ensureRazorpaySdkLoaded(): Promise<any> {
+  if (typeof window === 'undefined') return null;
+  if (typeof (window as any).Razorpay === 'function') {
+    return (window as any).Razorpay;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const existing = document.querySelector(
+      'script[src*="checkout.razorpay.com/v1/checkout.js"]'
+    ) as HTMLScriptElement | null;
+    if (existing) {
+      if (typeof (window as any).Razorpay === 'function') {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (typeof (window as any).Razorpay === 'function') resolve();
+        else reject(new Error('Razorpay checkout script timed out.'));
+      }, 6000);
+      existing.addEventListener(
+        'load',
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true }
+      );
+      existing.addEventListener(
+        'error',
+        () => {
+          clearTimeout(timer);
+          reject(new Error('Failed to load Razorpay Checkout SDK.'));
+        },
+        { once: true }
+      );
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('Failed to load Razorpay Checkout SDK.'));
+    document.head.appendChild(script);
+  });
+  return (window as any).Razorpay;
+}
+
+async function postPaymentWithFallback(
+  netlifyPath: string,
+  apiPath: string,
+  supabaseFnName: string,
+  payload: Record<string, any>,
+  headers: Record<string, string>,
+  custClient: any
+) {
+  const isUnmountedHostResponse = (res: { status: number; rawText: string }) =>
+    res.status === 404 || res.status === 405 || res.rawText.trim().startsWith('<');
+
+  // 1. Primary: Netlify Function (also aliased on Express server.ts)
+  const primary = await safeFetchJson<any>(netlifyPath, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!isUnmountedHostResponse(primary)) {
+    return primary;
+  }
+
+  // 2. Secondary: Express backend /api/payments/*
+  const secondary = await safeFetchJson<any>(apiPath, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!isUnmountedHostResponse(secondary)) {
+    return secondary;
+  }
+
+  // 3. Tertiary: Supabase Edge Function (works on static Netlify ZIP uploads)
+  const edgeClient = custClient || supabase;
+  if (edgeClient) {
+    try {
+      const edgeHeaders: Record<string, string> = {};
+      if (headers['X-Customer-Token']) edgeHeaders['x-customer-token'] = headers['X-Customer-Token'];
+      if (headers['X-Supabase-Token']) edgeHeaders['x-supabase-token'] = headers['X-Supabase-Token'];
+
+      const { data, error } = await edgeClient.functions.invoke(supabaseFnName, {
+        body: payload,
+        headers: edgeHeaders,
+      });
+
+      if (!error && data) {
+        return {
+          ok: true,
+          status: 200,
+          data,
+          rawText: JSON.stringify(data),
+        };
+      }
+
+      if (error) {
+        let errStatus = 500;
+        let errMsg = error.message || 'Edge function call failed.';
+        const ctx: any = (error as any).context;
+        if (ctx && typeof ctx.status === 'number') {
+          errStatus = ctx.status;
+          try {
+            const ctxText = await ctx.text();
+            if (ctxText) {
+              const parsed = JSON.parse(ctxText);
+              if (parsed?.error) errMsg = String(parsed.error);
+              return {
+                ok: false,
+                status: errStatus,
+                data: parsed,
+                rawText: ctxText,
+                error: errMsg,
+              };
+            }
+          } catch {
+            // Keep default message
+          }
+        }
+        if (errStatus !== 404 && !/not found|404|failed to send a request/i.test(errMsg)) {
+          return {
+            ok: false,
+            status: errStatus,
+            data: null,
+            rawText: '',
+            error: errMsg,
+          };
+        }
+      }
+    } catch {
+      // Fall through to helpful setup error below
+    }
+  }
+
+  return {
+    ok: false,
+    status: 503,
+    data: null,
+    rawText: '',
+    error:
+      'Online Razorpay payment is not active on this static host yet. Please deploy Netlify Functions or Supabase Edge Functions with RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET, or select Cash on Delivery.',
+  };
+}
+
+export const CheckoutModal: React.FC<CheckoutModalProps> = ({
+  isOpen,
+  onClose,
+  onOrderSuccess,
+}) => {
+  const {
+    cart,
+    subtotal,
+    deliveryFee,
+    distanceKm,
+    distanceMiles,
+    billableKm,
+    ratePerKm,
+    durationText,
+    routePolyline,
+    deliveryStatus,
+    deliveryError,
+    deliveryAvailable,
+    deliveryTierLabel,
+    availabilityMessage,
+    restaurantOrigin,
+    locationUpdatedAt,
+    locationSaveStatus,
+    locationSaveError,
+    savedLocationRecord,
+    locationSource,
+    userCoords,
+    confirmedAddress,
+    customerCity,
+    customerPincode,
+    updateUserLocation,
+    calculateDeliveryForAddress,
+    clearDeliveryCalculation,
+    setIsLocationModalOpen,
+    finalTotal,
+    clearCart,
+    hasSoldOutItems,
+    removeSoldOutItems,
+  } = useCart();
+  const {
+    canOrder,
+    t,
+    notifyOrderBlocked,
+    recheckLocationBeforePayment,
+  } = useLocation();
+  const blockedTooltip = t.turnOnToOrder;
+  const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
+  const { isClosedToday } = useRestaurantStatus();
+
+  // Helper to read initial customer values from auth profile, localStorage, or previous order searches
+  const getStoredName = () => {
+    if (customer?.full_name?.trim()) return customer.full_name.trim();
+    try {
+      const saved = localStorage.getItem('sai_mess_customer_name');
+      if (saved && saved.trim()) return saved.trim();
+      const raw = localStorage.getItem('sai_mess_customer_profile');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed.full_name?.trim()) return parsed.full_name.trim();
+      }
+    } catch {}
+    return '';
+  };
+
+  const getStoredPhone = () => {
+    const rawCustomerPhone = (customer as any)?.phone || (customer as any)?.whatsapp_number;
+    if (rawCustomerPhone) {
+      const clean = String(rawCustomerPhone).replace(/\D/g, '').slice(-10);
+      if (clean) return clean;
+    }
+    try {
+      const saved = localStorage.getItem('sai_mess_customer_phone');
+      if (saved) {
+        const cleanSaved = String(saved).replace(/\D/g, '').slice(-10);
+        if (cleanSaved) return cleanSaved;
+      }
+      const raw = localStorage.getItem('sai_mess_customer_profile');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const p = parsed.phone || parsed.whatsapp_number;
+        if (p) {
+          const cleanP = String(p).replace(/\D/g, '').slice(-10);
+          if (cleanP) return cleanP;
+        }
+      }
+      const lastSearch = localStorage.getItem('sai_mess_last_order_search');
+      if (lastSearch && /^\d{10}$/.test(lastSearch.trim())) {
+        return lastSearch.trim();
+      }
+    } catch {}
+    return '';
+  };
+
+  const getStoredEmail = () => {
+    if (customer?.email?.trim()) return customer.email.trim();
+    try {
+      const saved = localStorage.getItem('sai_mess_customer_email');
+      if (saved && saved.trim()) return saved.trim();
+      const raw = localStorage.getItem('sai_mess_customer_profile');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed.email?.trim()) return parsed.email.trim();
+      }
+    } catch {}
+    return '';
+  };
+
+  const getStoredAddress = () => {
+    try {
+      return (
+        localStorage.getItem('sai_mess_customer_address') ||
+        localStorage.getItem('sai_mess_delivery_address') ||
+        ''
+      );
+    } catch {}
+    return '';
+  };
+
+  const [customerName, setCustomerName] = useState<string>(getStoredName);
+  const [customerPhone, setCustomerPhone] = useState<string>(getStoredPhone);
+  const [customerEmail, setCustomerEmail] = useState<string>(getStoredEmail);
+  const [deliveryAddress, setDeliveryAddress] = useState<string>(getStoredAddress);
+  const [notes, setNotes] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash_on_delivery');
+
+  const lastAutoFilledCustomerIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (customer) {
+      const switchedAccount = lastAutoFilledCustomerIdRef.current !== customer.id;
+      lastAutoFilledCustomerIdRef.current = customer.id;
+      if (customer.full_name?.trim()) {
+        setCustomerName((prev) => (switchedAccount || !prev ? customer.full_name.trim() : prev));
+      }
+      const cleanPhone = String(customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
+      if (cleanPhone.length === 10) {
+        setCustomerPhone((prev) => (switchedAccount || !prev ? cleanPhone : prev));
+      }
+      if (customer.email?.trim()) {
+        setCustomerEmail(customer.email.trim());
+      }
+    } else {
+      lastAutoFilledCustomerIdRef.current = null;
+    }
+  }, [customer]);
+
+  // Address autocomplete & live recalculation state
+  const [addressSuggestions, setAddressSuggestions] = useState<
+    Array<{ place_id: string; description: string; main_text: string; secondary_text: string }>
+  >([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false);
+  const gpsAddressRef = useRef<string>(
+    (() => {
+      try {
+        return localStorage.getItem('sai_mess_delivery_address') || '';
+      } catch {
+        return '';
+      }
+    })()
+  );
+  const selectedPlaceIdRef = useRef<string | null>(null);
+  const lastCalculatedAddressRef = useRef<string>('');
+  const suppressAutocompleteRef = useRef<boolean>(false);
+  const addressDirtyRef = useRef<boolean>(false);
+  const autocompleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recalcTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const addressInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Coupon state
+  const [couponCode, setCouponCode] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<{
+    code: string;
+    offer_type: string;
+    discount_amount: number;
+    free_item_name?: string;
+    description: string;
+  } | null>(null);
+  const [validatingCoupon, setValidatingCoupon] = useState(false);
+  const [couponError, setCouponError] = useState<string | null>(null);
+
+  // Input change handlers with instant local persistence so inputs are never lost
+  const handleNameChange = (val: string) => {
+    setCustomerName(val);
+    try {
+      localStorage.setItem('sai_mess_customer_name', val);
+    } catch {}
+  };
+
+  const handlePhoneChange = (val: string) => {
+    const clean = val.replace(/\D/g, '').slice(0, 10);
+    setCustomerPhone(clean);
+    try {
+      localStorage.setItem('sai_mess_customer_phone', clean);
+    } catch {}
+  };
+
+  const handleEmailChange = (val: string) => {
+    setCustomerEmail(val);
+    try {
+      localStorage.setItem('sai_mess_customer_email', val);
+    } catch {}
+  };
+
+  const triggerAddressRecalculation = async (addr: string, placeId?: string | null) => {
+    const trimmed = addr.trim();
+    if (!trimmed || trimmed.length < 3) {
+      clearDeliveryCalculation('Please enter a complete delivery address (village, street, area, or pincode).');
+      return null;
+    }
+
+    lastCalculatedAddressRef.current = trimmed;
+    const resolved = await calculateDeliveryForAddress(trimmed, placeId || undefined);
+    if (resolved.ok && typeof resolved.latitude === 'number' && typeof resolved.longitude === 'number') {
+      setCoords({
+        latitude: resolved.latitude,
+        longitude: resolved.longitude,
+        google_maps_url: `https://www.google.com/maps?q=${resolved.latitude},${resolved.longitude}`,
+      });
+      setLocationStatus('granted');
+      return {
+        latitude: resolved.latitude,
+        longitude: resolved.longitude,
+      };
+    }
+    return null;
+  };
+
+  const handleAddressChange = (val: string) => {
+    setDeliveryAddress(val);
+    addressDirtyRef.current = true;
+    try {
+      localStorage.setItem('sai_mess_customer_address', val);
+    } catch {}
+
+    selectedPlaceIdRef.current = null;
+    suppressAutocompleteRef.current = false;
+
+    if (autocompleteTimerRef.current) clearTimeout(autocompleteTimerRef.current);
+    if (recalcTimerRef.current) clearTimeout(recalcTimerRef.current);
+
+    const trimmed = val.trim();
+    if (trimmed.length < 3) {
+      setAddressSuggestions([]);
+      setShowSuggestions(false);
+      if (trimmed.length === 0 && locationSource === 'address') {
+        clearDeliveryCalculation('Please enter a delivery address or use your current GPS location.');
+      }
+      return;
+    }
+
+    // Fetch address autocomplete suggestions via Netlify Function -> OpenStreetMap Nominatim fallback
+    autocompleteTimerRef.current = setTimeout(async () => {
+      if (suppressAutocompleteRef.current) return;
+      setIsLoadingSuggestions(true);
+      try {
+        const result = await safeFetchJson<{
+          suggestions?: Array<{ place_id: string; description: string; main_text: string; secondary_text: string }>;
+          quota_exceeded?: boolean;
+        }>('/.netlify/functions/delivery-distance', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'autocomplete', input: trimmed }),
+        });
+
+        if (result.status === 429 || result.data?.quota_exceeded) {
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+        }
+
+        if (result.ok && Array.isArray(result.data?.suggestions) && !suppressAutocompleteRef.current) {
+          setAddressSuggestions(result.data.suggestions);
+          setShowSuggestions(result.data.suggestions.length > 0);
+          return;
+        }
+
+        // Fallback to OpenStreetMap Nominatim for static zip hosting without Netlify Functions
+        const nomRes = await safeFetchJson<any[]>(
+          `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=5&countrycodes=in&q=${encodeURIComponent(trimmed)}`
+        );
+        if (nomRes.ok && Array.isArray(nomRes.data) && !suppressAutocompleteRef.current) {
+          const mapped = nomRes.data.map((r: any, idx: number) => {
+            const desc = String(r.display_name || '');
+            return {
+              place_id: `osm_${r.place_id || idx}`,
+              description: desc,
+              main_text: String(r.name || desc).split(',')[0],
+              secondary_text: desc.split(',').slice(1).join(',').trim(),
+            };
+          });
+          setAddressSuggestions(mapped);
+          setShowSuggestions(mapped.length > 0);
+        }
+      } catch {
+        setAddressSuggestions([]);
+      } finally {
+        setIsLoadingSuggestions(false);
+      }
+    }, 350);
+
+    // Live-recalculate road distance when customer edits their delivery address
+    if (trimmed !== gpsAddressRef.current.trim() && trimmed.length >= 4) {
+      recalcTimerRef.current = setTimeout(() => {
+        if (lastCalculatedAddressRef.current !== trimmed) {
+          triggerAddressRecalculation(trimmed, null);
+        }
+      }, 900);
+    }
+  };
+
+  const handleSelectSuggestion = async (suggestion: {
+    place_id: string;
+    description: string;
+  }) => {
+    if (autocompleteTimerRef.current) clearTimeout(autocompleteTimerRef.current);
+    if (recalcTimerRef.current) clearTimeout(recalcTimerRef.current);
+
+    addressDirtyRef.current = true;
+    suppressAutocompleteRef.current = true;
+    selectedPlaceIdRef.current = suggestion.place_id;
+    setShowSuggestions(false);
+    setAddressSuggestions([]);
+    setDeliveryAddress(suggestion.description);
+    try {
+      localStorage.setItem('sai_mess_customer_address', suggestion.description);
+    } catch {}
+
+    await triggerAddressRecalculation(suggestion.description, suggestion.place_id);
+  };
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    return () => {
+      if (autocompleteTimerRef.current) clearTimeout(autocompleteTimerRef.current);
+      if (recalcTimerRef.current) clearTimeout(recalcTimerRef.current);
+    };
+  }, []);
+
+  // Synchronize customer profile and GPS coordinates anytime modal is opened
+  useEffect(() => {
+    if (isOpen) {
+      addressDirtyRef.current = false;
+      const name = getStoredName();
+      const phone = getStoredPhone();
+      const email = getStoredEmail();
+      const addr = confirmedAddress || getStoredAddress();
+
+      if (name) setCustomerName(name);
+      if (phone) setCustomerPhone(phone);
+      if (email) setCustomerEmail(email);
+      if (addr) setDeliveryAddress(addr);
+
+      try {
+        gpsAddressRef.current = localStorage.getItem('sai_mess_delivery_address') || '';
+      } catch {}
+
+      if (userCoords) {
+        setCoords({
+          latitude: userCoords.latitude,
+          longitude: userCoords.longitude,
+          accuracy: userCoords.accuracy,
+          google_maps_url: `https://www.google.com/maps?q=${userCoords.latitude},${userCoords.longitude}`,
+        });
+        setLocationStatus('granted');
+
+        if (deliveryStatus === 'idle') {
+          if (locationSource === 'address' && addr.trim().length >= 3) {
+            triggerAddressRecalculation(addr.trim(), selectedPlaceIdRef.current);
+          } else {
+            updateUserLocation(userCoords, addr || null);
+          }
+        }
+      } else if (addr.trim().length >= 3 && deliveryStatus === 'idle') {
+        triggerAddressRecalculation(addr.trim(), selectedPlaceIdRef.current);
+      }
+    }
+  }, [customer, isOpen, confirmedAddress]);
+
+  // Auto-apply exclusive 1-person birthday coupon if customer is eligible
+  useEffect(() => {
+    if (isOpen && birthdayOffer?.coupon && birthdayOffer.coupon.status === 'active' && !isClosedToday) {
+      handleApplyCoupon(birthdayOffer.coupon.code);
+    }
+  }, [isOpen, birthdayOffer?.coupon?.code, subtotal, isClosedToday]);
+
+  const handleApplyCoupon = async (codeToUse?: string) => {
+    if (isClosedToday) {
+      setCouponError('Restaurant is closed today. Coupons cannot be redeemed today.');
+      return;
+    }
+    const code = (codeToUse || couponCode).trim().toUpperCase();
+    if (!code) return;
+    setCouponError(null);
+    setValidatingCoupon(true);
+    try {
+      const client = (await getCustomerSupabaseClient()) || supabase;
+      let matchedCoupon: any = null;
+
+      if (client) {
+        const { data: dbCoupon } = await client
+          .from('birthday_coupons')
+          .select('*')
+          .eq('code', code)
+          .maybeSingle();
+        if (dbCoupon) matchedCoupon = dbCoupon;
+      }
+
+      if (!matchedCoupon && birthdayOffer?.coupon && birthdayOffer.coupon.code.toUpperCase() === code) {
+        matchedCoupon = birthdayOffer.coupon;
+      }
+
+      if (!matchedCoupon) {
+        setCouponError('Invalid or expired coupon code');
+        setAppliedCoupon(null);
+        return;
+      }
+
+      if (matchedCoupon.status !== 'active') {
+        setCouponError(`Coupon is ${matchedCoupon.status || 'unavailable'}`);
+        setAppliedCoupon(null);
+        return;
+      }
+
+      if (matchedCoupon.valid_until && new Date(matchedCoupon.valid_until).getTime() < Date.now()) {
+        setCouponError('This birthday coupon has expired.');
+        setAppliedCoupon(null);
+        return;
+      }
+
+      const minOrder = Number(matchedCoupon.min_order_amount ?? matchedCoupon.min_order_value ?? 0);
+      if (subtotal < minOrder) {
+        setCouponError(`Minimum order amount of ₹${minOrder} required for this coupon.`);
+        setAppliedCoupon(null);
+        return;
+      }
+
+      let computedDiscount = 0;
+      const rawDiscountVal = Number(matchedCoupon.discount_value ?? matchedCoupon.discount_percentage ?? matchedCoupon.fixed_discount_amount ?? 0);
+      const maxCap = Number(matchedCoupon.max_discount_amount ?? matchedCoupon.max_discount_cap ?? 0);
+      if (matchedCoupon.offer_type === 'flat_discount' || matchedCoupon.offer_type === 'flat' || matchedCoupon.offer_type === 'fixed') {
+        computedDiscount = Math.min(subtotal, Math.max(0, rawDiscountVal));
+      } else if (matchedCoupon.offer_type === 'percentage_discount' || matchedCoupon.offer_type === 'percentage') {
+        computedDiscount = Math.round((subtotal * Math.max(0, rawDiscountVal)) / 100);
+        if (maxCap > 0) computedDiscount = Math.min(computedDiscount, maxCap);
+        computedDiscount = Math.min(subtotal, computedDiscount);
+      }
+
+      setAppliedCoupon({
+        code: matchedCoupon.code,
+        offer_type: matchedCoupon.offer_type,
+        discount_amount: computedDiscount,
+        free_item_name: matchedCoupon.free_item_name || undefined,
+        description:
+          matchedCoupon.description ||
+          birthdayOffer?.greeting_message ||
+          'Birthday Special Reward',
+      });
+      setCouponCode(matchedCoupon.code);
+    } catch (err: any) {
+      setCouponError(err.message || 'Error validating coupon');
+    } finally {
+      setValidatingCoupon(false);
+    }
+  };
+
+  const handleRemoveCoupon = () => {
+    setAppliedCoupon(null);
+    setCouponCode('');
+    setCouponError(null);
+  };
+
+  const discountAmount = appliedCoupon ? appliedCoupon.discount_amount : 0;
+  const payableTotal = Math.max(0, subtotal - discountAmount) + deliveryFee;
+
+  // Location state
+  const [locationStatus, setLocationStatus] = useState<
+    'idle' | 'requesting' | 'granted' | LocationErrorGuideMode
+  >('idle');
+  const [locationDiagnostics, setLocationDiagnostics] = useState<GeolocationDiagnostics | null>(null);
+  const [coords, setCoords] = useState<CustomerLocation | null>(() => {
+    if (userCoords) {
+      return {
+        latitude: userCoords.latitude,
+        longitude: userCoords.longitude,
+        accuracy: userCoords.accuracy,
+        google_maps_url: `https://www.google.com/maps?q=${userCoords.latitude},${userCoords.longitude}`,
+      };
+    }
+    return null;
+  });
+
+  // Processing state
+  const [locationShareConsent, setLocationShareConsent] = useState<boolean>(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const completedSubmissionKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (errorMessage && errorBannerRef.current) {
+      try {
+        errorBannerRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } catch {}
+    }
+  }, [errorMessage]);
+
+  // Handle Geolocation Request via central single-flight service
+  const handleRequestLocation = useCallback(async () => {
+    if (autocompleteTimerRef.current) clearTimeout(autocompleteTimerRef.current);
+    if (recalcTimerRef.current) clearTimeout(recalcTimerRef.current);
+
+    setLocationStatus('requesting');
+    setShowSuggestions(false);
+    selectedPlaceIdRef.current = null;
+    suppressAutocompleteRef.current = true;
+    addressDirtyRef.current = false;
+
+    try {
+      const result = await requestCentralLocation();
+      const gMapsUrl = `https://www.google.com/maps?q=${result.latitude},${result.longitude}`;
+      setCoords({
+        latitude: result.latitude,
+        longitude: result.longitude,
+        accuracy: result.accuracy,
+        google_maps_url: gMapsUrl,
+      });
+      if (result.address) {
+        gpsAddressRef.current = result.address;
+        lastCalculatedAddressRef.current = result.address;
+        setDeliveryAddress(result.address);
+        try {
+          localStorage.setItem('sai_mess_customer_address', result.address);
+        } catch {}
+      }
+      const summary = await updateUserLocation(
+        {
+          latitude: result.latitude,
+          longitude: result.longitude,
+          accuracy: result.accuracy,
+        },
+        result.address
+      );
+      if (summary.address) {
+        gpsAddressRef.current = summary.address;
+        lastCalculatedAddressRef.current = summary.address;
+        setDeliveryAddress(summary.address);
+      }
+      setLocationDiagnostics(null);
+      setLocationStatus('granted');
+    } catch (err: any) {
+      if (err instanceof LocationError) {
+        if (err.diagnostics) {
+          setLocationDiagnostics(err.diagnostics);
+        }
+        const code: LocationErrorCode = err.code;
+        if (code === 'IFRAME_BLOCKED') {
+          setLocationStatus('iframe_blocked');
+          return;
+        }
+        if (code === 'GPS_DISABLED') {
+          setLocationStatus('gps_disabled');
+          return;
+        }
+        if (code === 'PERMISSION_BLOCKED') {
+          setLocationStatus('permission_blocked');
+          return;
+        }
+        if (code === 'TIMEOUT') {
+          setLocationStatus('timeout');
+          return;
+        }
+        if (code === 'NETWORK_ERROR') {
+          setLocationStatus('network_error');
+          return;
+        }
+        if (code === 'LOCATION_UNAVAILABLE' || code === 'UNSUPPORTED') {
+          setLocationStatus('location_unavailable');
+          return;
+        }
+        if (code === 'PERMISSION_DENIED') {
+          setLocationStatus('permission_denied');
+          return;
+        }
+      }
+      setLocationStatus('location_unavailable');
+    }
+  }, [updateUserLocation]);
+
+  if (!isOpen) return null;
+
+  const handlePlaceOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return; // Prevent double-clicks / concurrent submissions
+    setErrorMessage('');
+
+    if (isClosedToday) {
+      setErrorMessage('Restaurant is closed today. We are not accepting orders today. Please visit us again soon!');
+      return;
+    }
+
+    if (isAuthLoading && !customer) {
+      setErrorMessage('Restoring your login session, please wait a moment...');
+      return;
+    }
+
+    // Mandatory Authentication check before checkout
+    if (!isAuthenticated || !customer) {
+      setErrorMessage('Please sign in to place your order.');
+      onClose();
+      openAuthModal('otp');
+      return;
+    }
+
+    // Mandatory complete customer registration check (Mobile Number + Date of Birth)
+    if (!isProfileComplete) {
+      setErrorMessage('Please complete your customer registration (Mobile Number & Date of Birth) before placing an order.');
+      openRegistrationModal();
+      return;
+    }
+
+    if (!customerName.trim()) {
+      setErrorMessage('Please enter your full name');
+      return;
+    }
+    const cleanPhone = customerPhone.replace(/\D/g, '');
+    if (!customerPhone.trim() || cleanPhone.length < 10) {
+      setErrorMessage('Please enter a valid 10-digit mobile number');
+      return;
+    }
+    const trimmedAddress = deliveryAddress.trim();
+    if (!trimmedAddress) {
+      setErrorMessage('Please enter your complete delivery address');
+      return;
+    }
+    if (cart.length === 0) {
+      setErrorMessage('Your cart is empty. Please add items to checkout.');
+      return;
+    }
+
+    const soldOutItems = cart.filter((i) => i.food_item.is_available === false);
+    if (hasSoldOutItems || soldOutItems.length > 0) {
+      const names = soldOutItems.map((i) => i.food_item.name).join(', ');
+      setErrorMessage(
+        `Some items in your bag just became Sold Out${names ? ` (${names})` : ''}. Please remove them to place your order.`
+      );
+      return;
+    }
+
+    // Ensure distance and coordinates match the latest customer selection (GPS or edited address)
+    let activeCoords = coords;
+    let activeLocationSource = locationSource;
+    const addressEditedAwayFromGps =
+      addressDirtyRef.current &&
+      trimmedAddress.length >= 3 &&
+      trimmedAddress !== gpsAddressRef.current.trim();
+
+    if (
+      (addressEditedAwayFromGps && lastCalculatedAddressRef.current !== trimmedAddress) ||
+      (!activeCoords && trimmedAddress.length >= 3) ||
+      deliveryStatus === 'idle'
+    ) {
+      setIsSubmitting(true);
+      if (addressEditedAwayFromGps || !activeCoords) {
+        activeLocationSource = 'address';
+        const resolved = await triggerAddressRecalculation(trimmedAddress, selectedPlaceIdRef.current);
+        if (!resolved) {
+          setIsSubmitting(false);
+          setErrorMessage(
+            deliveryError ||
+              'Unable to calculate road delivery distance for your address. Please refine your address or tap "Use Live GPS".'
+          );
+          return;
+        }
+        activeCoords = {
+          latitude: resolved.latitude,
+          longitude: resolved.longitude,
+          google_maps_url: `https://www.google.com/maps?q=${resolved.latitude},${resolved.longitude}`,
+        };
+      } else if (activeCoords) {
+        const summary = await updateUserLocation(
+          {
+            latitude: activeCoords.latitude,
+            longitude: activeCoords.longitude,
+            accuracy: activeCoords.accuracy,
+          },
+          trimmedAddress
+        );
+        if (!summary.ok) {
+          setIsSubmitting(false);
+          setErrorMessage(
+            summary.error ||
+              'Unable to calculate road delivery distance from Sri Sathya Sai Mess. Please try again or refine your address.'
+          );
+          return;
+        }
+      }
+    } else if (deliveryStatus !== 'calculated' || distanceKm === null) {
+      setErrorMessage(
+        deliveryError ||
+          'Road delivery distance must be calculated before placing your order. Please enable GPS or verify your delivery address.'
+      );
+      return;
+    }
+
+    if (!activeCoords) {
+      setIsSubmitting(false);
+      setErrorMessage(
+        'Please enable GPS location or enter a valid delivery address so we can calculate road distance.'
+      );
+      return;
+    }
+
+    setIsSubmitting(true);
+    const clientGeneratedIdempotencyKey = `idemp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+
+    // Automatically persist customer delivery phone to profile for future orders
+    if (customer && !customer.phone && cleanPhone.length === 10) {
+      updateCustomerProfile({ phone: cleanPhone }).catch(() => {});
+    }
+
+    // 1. Prepare Order Payload (Backend independently verifies driving distance & slab delivery fee)
+    const orderPayload = {
+      customer_name: customerName.trim(),
+      customer_phone: customerPhone.trim(),
+      customer_email: (customer?.email || customerEmail).trim() || undefined,
+      delivery_address: trimmedAddress,
+      customer_latitude: activeCoords.latitude,
+      customer_longitude: activeCoords.longitude,
+      gps_accuracy: activeCoords.accuracy ?? undefined,
+      location_id: savedLocationRecord?.id || undefined,
+      device_id: getOrCreateLocationDeviceId(),
+      location_share_consent: locationShareConsent,
+      location_source: activeLocationSource,
+      destination_place_id: selectedPlaceIdRef.current || undefined,
+      items: cart.map((i) => ({
+        food_item_id: i.food_item.id,
+        item_name: i.food_item.name,
+        category_name: i.food_item.category_name,
+        quantity: i.quantity,
+        unit_price: i.food_item.price,
+      })),
+      notes: notes.trim() || undefined,
+      customer_id: customer?.id || undefined,
+      coupon_code: appliedCoupon?.code || undefined,
+      idempotency_key: clientGeneratedIdempotencyKey,
+    };
+
+    try {
+      // -------------------------------------------------------------
+      // 2. CASH ON DELIVERY (COD) FLOW
+      // -------------------------------------------------------------
+      if (paymentMethod === 'cash_on_delivery') {
+        if (!canOrder) {
+          throw new Error(blockedTooltip);
+        }
+        if (activeLocationSource === 'gps') {
+          const preCodLocation = await recheckLocationBeforePayment();
+          if (!preCodLocation.ok) {
+            throw new Error(preCodLocation.reason || t.paymentRecheckFailed);
+          }
+          if (
+            typeof preCodLocation.latitude === 'number' &&
+            typeof preCodLocation.longitude === 'number'
+          ) {
+            orderPayload.customer_latitude = preCodLocation.latitude;
+            orderPayload.customer_longitude = preCodLocation.longitude;
+          }
+        }
+        const createdOrder = await createOrder(
+          {
+            order_number: `SSM-${Math.floor(1000 + Math.random() * 9000)}`,
+            customer_id: customer?.id,
+            customer_name: orderPayload.customer_name,
+            customer_phone: cleanPhone.slice(-10),
+            customer_email: orderPayload.customer_email,
+            delivery_address: orderPayload.delivery_address,
+            location_id: orderPayload.location_id,
+            customer_latitude: orderPayload.customer_latitude,
+            customer_longitude: orderPayload.customer_longitude,
+            gps_accuracy: orderPayload.gps_accuracy,
+            google_maps_url: `https://www.google.com/maps?q=${orderPayload.customer_latitude},${orderPayload.customer_longitude}`,
+            distance_km: distanceKm ?? undefined,
+            delivery_tier_label: deliveryTierLabel || undefined,
+            location_share_consent: orderPayload.location_share_consent,
+            subtotal,
+            delivery_fee: deliveryFee,
+            discount_amount: discountAmount,
+            coupon_code: appliedCoupon?.code || undefined,
+            idempotency_key: clientGeneratedIdempotencyKey,
+            final_total: payableTotal,
+            payment_method: 'cash_on_delivery',
+            payment_status: 'pending',
+            order_status: 'order_placed',
+            notes: [
+              orderPayload.notes,
+              appliedCoupon ? `Coupon Applied: ${appliedCoupon.code} (-₹${discountAmount})` : '',
+            ]
+              .filter(Boolean)
+              .join(' | ') || undefined,
+          } as any,
+          orderPayload.items.map((item) => ({
+            food_item_id: item.food_item_id,
+            item_name: item.item_name,
+            category_name: item.category_name,
+            quantity: item.quantity,
+            unit_price: item.unit_price,
+            total_price: item.unit_price * item.quantity,
+          }))
+        );
+
+        // Mark birthday coupon redeemed in Supabase if applied
+        if (appliedCoupon?.code) {
+          try {
+            const client = (await getCustomerSupabaseClient()) || supabase;
+            if (client) {
+              await client
+                .from('birthday_coupons')
+                .update({ status: 'redeemed', redeemed_at: new Date().toISOString() })
+                .eq('code', appliedCoupon.code);
+            }
+          } catch {}
+        }
+
+        if (!completedSubmissionKeysRef.current.has(clientGeneratedIdempotencyKey)) {
+          completedSubmissionKeysRef.current.add(clientGeneratedIdempotencyKey);
+          openOwnerWhatsAppForOrder(createdOrder, activeCoords);
+        }
+        clearCart();
+        setIsSubmitting(false);
+        onClose();
+        onOrderSuccess(createdOrder);
+        return;
+      }
+
+      // -------------------------------------------------------------
+      // 3. PAY ONLINE WITH RAZORPAY FLOW
+      // -------------------------------------------------------------
+      // Re-check GPS location right before Razorpay payment step only when using live GPS
+      if (activeLocationSource === 'gps') {
+        const prePaymentLocation = await recheckLocationBeforePayment();
+        if (!prePaymentLocation.ok) {
+          throw new Error(prePaymentLocation.reason || t.paymentRecheckFailed);
+        }
+        if (
+          typeof prePaymentLocation.latitude === 'number' &&
+          typeof prePaymentLocation.longitude === 'number'
+        ) {
+          orderPayload.customer_latitude = prePaymentLocation.latitude;
+          orderPayload.customer_longitude = prePaymentLocation.longitude;
+        }
+      }
+
+      const custSupabase = await getCustomerSupabaseClient().catch(() => null);
+      const authHeaders = getCustomerAuthHeaders({ 'Content-Type': 'application/json' });
+
+      // Step A: Create server-side Razorpay order (Netlify Function -> Express API -> Supabase Edge Function)
+      const rzpRes = await postPaymentWithFallback(
+        '/.netlify/functions/create-razorpay-order',
+        '/api/payments/create-razorpay-order',
+        'create-razorpay-order',
+        {
+          items: orderPayload.items,
+          receipt: `rcpt_${Date.now()}`,
+          coupon_code: appliedCoupon?.code || undefined,
+          customer_id: orderPayload.customer_id,
+          customer_name: orderPayload.customer_name,
+          customer_phone: orderPayload.customer_phone,
+          customer_email: orderPayload.customer_email,
+          customer_latitude: orderPayload.customer_latitude,
+          customer_longitude: orderPayload.customer_longitude,
+          delivery_address: orderPayload.delivery_address,
+          location_source: orderPayload.location_source,
+          destination_place_id: orderPayload.destination_place_id,
+        },
+        authHeaders,
+        custSupabase
+      );
+
+      const rzpData = rzpRes.data || {};
+      if (rzpRes.status === 429 || rzpData?.quota_exceeded) {
+        window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+      }
+      if (!rzpRes.ok || !rzpData.order_id || !rzpData.key_id) {
+        throw new Error(rzpRes.error || rzpData.error || 'Failed to initiate secure Razorpay payment.');
+      }
+
+      // Step B: Load official Razorpay Standard Checkout SDK
+      let RazorpayClass = (window as any).Razorpay;
+      if (typeof RazorpayClass !== 'function') {
+        try {
+          RazorpayClass = await ensureRazorpaySdkLoaded();
+        } catch {
+          RazorpayClass = null;
+        }
+      }
+
+      if (typeof RazorpayClass !== 'function') {
+        throw new Error(
+          'Razorpay payment gateway could not load in your browser. Please check your internet connection or select Cash on Delivery.'
+        );
+      }
+
+      const verifiedDist = rzpData.distance_km ?? distanceKm ?? 0;
+      const verifiedFee = rzpData.delivery_fee ?? deliveryFee;
+      const verifiedTotal = rzpData.calculated_total ?? payableTotal;
+      const verifiedTier = rzpData.pricing_tier_label || deliveryTierLabel || 'Distance Based';
+
+      const options = {
+        key: rzpData.key_id,
+        amount: rzpData.amount,
+        currency: rzpData.currency || 'INR',
+        name: 'Sri Sathya Sai Mess (Alair)',
+        description: `Food ₹${subtotal} + ${verifiedDist} KM Delivery (${verifiedTier}: ₹${verifiedFee}) = ₹${verifiedTotal}`,
+        order_id: rzpData.order_id,
+        prefill: {
+          name: customerName,
+          contact: cleanPhone.slice(-10),
+          email: customer?.email || customerEmail || undefined,
+        },
+        theme: {
+          color: '#5B4632',
+        },
+        handler: async (response: any) => {
+          try {
+            setIsVerifyingPayment(true);
+            const verifyRes = await postPaymentWithFallback(
+              '/.netlify/functions/verify-razorpay',
+              '/api/payments/verify-razorpay',
+              'verify-razorpay',
+              {
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+                order_payload: orderPayload,
+              },
+              getCustomerAuthHeaders({ 'Content-Type': 'application/json' }),
+              custSupabase
+            );
+
+            const verifyData = verifyRes.data || {};
+            if (verifyRes.status === 429 || verifyData?.quota_exceeded) {
+              window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+            }
+            if (verifyRes.ok && verifyData.success && verifyData.order) {
+              const dedupeKey = response.razorpay_payment_id || clientGeneratedIdempotencyKey;
+              if (!completedSubmissionKeysRef.current.has(dedupeKey)) {
+                completedSubmissionKeysRef.current.add(dedupeKey);
+                openOwnerWhatsAppForOrder(verifyData.order, activeCoords);
+              }
+              clearCart();
+              setIsSubmitting(false);
+              setIsVerifyingPayment(false);
+              onClose();
+              onOrderSuccess(verifyData.order);
+            } else {
+              throw new Error(verifyRes.error || verifyData.error || 'Payment verification failed on server.');
+            }
+          } catch (err: any) {
+            setIsVerifyingPayment(false);
+            setIsSubmitting(false);
+            setErrorMessage(err.message || 'Payment signature verification failed.');
+          }
+        },
+        modal: {
+          ondismiss: () => {
+            setIsSubmitting(false);
+            setErrorMessage('Razorpay checkout window was closed. Your order is not placed yet.');
+          },
+        },
+      };
+
+      const rzpInstance = new RazorpayClass(options);
+      rzpInstance.on('payment.failed', (failedRes: any) => {
+        setIsSubmitting(false);
+        setErrorMessage(
+          `Payment Failed: ${failedRes.error?.description || 'Transaction declined by bank or UPI'}`
+        );
+      });
+      rzpInstance.open();
+    } catch (err: any) {
+      setErrorMessage(err.message || 'An error occurred during checkout. Please try again.');
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="fixed inset-0 z-50 overflow-y-auto bg-stone-950/80 backdrop-blur-xs flex justify-center items-start sm:items-center p-2.5 sm:p-4 py-4 sm:py-8 overscroll-contain">
+        <div className="relative w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-stone-200 overflow-hidden my-auto sm:my-6 animate-in fade-in zoom-in-95 duration-150">
+          {/* Header */}
+          <div className="sticky top-0 z-20 px-3.5 sm:px-6 py-3 sm:py-4 bg-[#3F3021] text-stone-100 flex items-center justify-between border-b border-[#5B4632] shadow-xs">
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isSubmitting || isVerifyingPayment}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#5B4632] hover:bg-[#2A1F15] text-[#F4D9A0] font-bold text-xs transition cursor-pointer border border-[#F4D9A0]/30 active:scale-95 shrink-0"
+                title="Go Back to Food Menu"
+              >
+                <ArrowLeft className="w-4 h-4 text-[#F4D9A0]" />
+                <span className="hidden xs:inline">Back</span>
+              </button>
+              <div>
+                <span className="text-[10px] sm:text-xs text-[#F4D9A0] font-semibold tracking-wider uppercase block">
+                  Sri Sathya Sai Mess
+                </span>
+                <h2 className="text-sm sm:text-lg font-serif font-bold text-white leading-tight">Delivery & Checkout</h2>
+              </div>
+            </div>
+            <button
+              onClick={onClose}
+              disabled={isSubmitting || isVerifyingPayment}
+              className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-[#5B4632] transition-colors cursor-pointer"
+              aria-label="Close"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Form */}
+          <form onSubmit={handlePlaceOrder} className="p-4 sm:p-6 space-y-5 sm:space-y-6">
+            {/* Prominent Restaurant Closed Announcement on Checkout Page */}
+            {isClosedToday && (
+              <div className="bg-amber-50 border-2 border-amber-500 rounded-xl p-4 shadow-xs flex items-start gap-3">
+                <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h3 className="text-sm font-bold font-serif text-stone-900 flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-red-600 animate-ping inline-block" />
+                    Restaurant Will Be Closed Today
+                  </h3>
+                  <p className="text-xs text-stone-700 leading-relaxed font-medium">
+                    Sorry for the inconvenience. We are not accepting orders today. Please visit us again soon!
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {errorMessage && (
+              <div
+                ref={errorBannerRef}
+                className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span className="font-medium leading-relaxed">{errorMessage}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-300 text-red-850 hover:bg-red-100/80 font-bold text-xs self-start sm:self-center transition cursor-pointer shadow-2xs shrink-0"
+                  title="Return to Menu"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Go Back to Menu</span>
+                </button>
+              </div>
+            )}
+
+            {/* Sold Out Cart Items Alert Banner */}
+            {hasSoldOutItems && (
+              <div className="p-3.5 bg-red-50 border-2 border-red-300 rounded-xl text-xs text-red-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold block text-red-950">
+                      Sold Out Items in Your Bag
+                    </span>
+                    <span className="text-[11px] text-red-800 leading-relaxed block">
+                      {cart
+                        .filter((i) => i.food_item.is_available === false)
+                        .map((i) => i.food_item.name)
+                        .join(', ')}{' '}
+                      {cart.filter((i) => i.food_item.is_available === false).length === 1
+                        ? 'is currently Sold Out.'
+                        : 'are currently Sold Out.'}{' '}
+                      Remove them to continue.
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    removeSoldOutItems();
+                    setErrorMessage('');
+                  }}
+                  className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-lg transition-colors cursor-pointer shrink-0 shadow-xs"
+                >
+                  Remove Sold Out Items
+                </button>
+              </div>
+            )}
+
+            {/* Profile Registration Requirement Banner */}
+            {customer && !isProfileComplete && (
+              <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex items-center justify-between gap-3 text-xs text-amber-900 shadow-2xs">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xl shrink-0">🎂</span>
+                  <div>
+                    <span className="font-bold block text-amber-950">Complete Customer Registration</span>
+                    <span className="text-[11px] text-amber-800">Please save your Mobile Number and Date of Birth to enable food ordering.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openRegistrationModal()}
+                  className="px-3 py-1.5 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-xs rounded-lg transition-colors cursor-pointer shadow-xs whitespace-nowrap shrink-0"
+                >
+                  Complete Profile
+                </button>
+              </div>
+            )}
+
+            {/* Customer Contact Details */}
+            <div className="space-y-3 bg-[#FAF7F2] p-3.5 sm:p-4 rounded-xl border border-[#DFCFC0] shadow-2xs">
+              <div className="flex items-center justify-between flex-wrap gap-1.5">
+                <h3 className="text-xs sm:text-sm font-bold text-[#5B4632] uppercase tracking-wide flex items-center gap-2">
+                  <span className="w-5 h-5 rounded-full bg-[#C8792C] text-white flex items-center justify-center text-[10px] font-bold shrink-0">
+                    1
+                  </span>
+                  <span>Customer Contact Details</span>
+                </h3>
+                {customer ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-md border border-emerald-200">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    Auto-filled from account
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-[#725941] font-medium">
+                    Required for live order updates
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label className="block text-xs font-semibold text-[#5B4632] mb-1">
+                    Full Name <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Enter your full name"
+                    value={customerName}
+                    onChange={(e) => handleNameChange(e.target.value)}
+                    className="w-full px-3.5 py-2.5 text-xs sm:text-sm bg-white border border-[#DFCFC0] rounded-lg text-stone-900 placeholder:text-stone-400 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-[#C8792C]/30 focus:border-[#C8792C] transition-all font-medium"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#5B4632] mb-1">
+                    Mobile Number <span className="text-red-500">*</span>
+                  </label>
+                  <div className="relative flex items-center">
+                    <span className="absolute left-3 text-xs font-bold text-[#725941] select-none">
+                      +91
+                    </span>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      required
+                      placeholder="10-digit mobile number"
+                      maxLength={10}
+                      value={customerPhone}
+                      onChange={(e) => handlePhoneChange(e.target.value)}
+                      className="w-full pl-11 pr-3.5 py-2.5 text-xs sm:text-sm bg-white border border-[#DFCFC0] rounded-lg text-stone-900 placeholder:text-stone-400 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-[#C8792C]/30 focus:border-[#C8792C] transition-all font-medium tabular-nums tracking-wide"
+                    />
+                  </div>
+                  <p className="text-[10px] text-stone-500 mt-1">Receipt & delivery notifications will be sent to this number</p>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#5B4632] mb-1">
+                  Email Address <span className="text-stone-400 font-normal">(Optional, for digital receipt)</span>
+                </label>
+                <input
+                  type="email"
+                  placeholder="e.g. yourname@example.com"
+                  value={customerEmail}
+                  onChange={(e) => handleEmailChange(e.target.value)}
+                  className="w-full px-3.5 py-2 text-xs sm:text-sm bg-white border border-[#DFCFC0] rounded-lg text-stone-900 placeholder:text-stone-400 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-[#C8792C]/30 focus:border-[#C8792C] transition-all"
+                />
+              </div>
+            </div>
+
+            {/* Location & Address */}
+            <div className="space-y-3 pt-2 border-t border-stone-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-bold text-stone-800 uppercase tracking-wider">
+                  2. Delivery Location &amp; Address
+                </h3>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsLocationModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md bg-white text-[#5B4632] border border-[#DFCFC0] hover:bg-[#FAF7F2] transition-colors cursor-pointer"
+                  >
+                    <Search className="w-3 h-3 text-[#C8792C]" />
+                    <span>Change Location</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRequestLocation}
+                    disabled={locationStatus === 'requesting'}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {locationStatus === 'requesting' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Navigation className="w-3.5 h-3.5 text-amber-700" />
+                    )}
+                    <span>{locationStatus === 'requesting' ? 'Checking GPS...' : 'Use Live GPS'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {coords && (
+                <GoogleDeliveryMap
+                  mode="route-preview"
+                  restaurantLocation={restaurantOrigin}
+                  customerLocation={{
+                    latitude: coords.latitude,
+                    longitude: coords.longitude,
+                    address: deliveryAddress || confirmedAddress,
+                  }}
+                  encodedPolyline={routePolyline}
+                  distanceKm={distanceKm}
+                  distanceMiles={distanceMiles}
+                  durationText={durationText}
+                  height="195px"
+                  interactive={true}
+                />
+              )}
+
+              {coords && deliveryStatus === 'calculated' && distanceKm !== null && (
+                <div
+                  className={`p-3 rounded-lg text-xs space-y-1.5 border ${
+                    deliveryAvailable
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-300 text-amber-900'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold flex items-center gap-1.5">
+                      {deliveryAvailable ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                      )}
+                      <span>
+                        {locationSource === 'address'
+                          ? 'Delivery Address Verified via Google Maps'
+                          : 'Live GPS Coordinates Verified'}
+                      </span>
+                    </span>
+                    <a
+                      href={coords.google_maps_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] font-bold underline flex items-center gap-1 shrink-0"
+                    >
+                      <span>View Pin</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                  <div className="text-[11px] space-y-0.5 leading-snug">
+                    <p>
+                      <strong>Restaurant Location:</strong> {restaurantOrigin.name} ({restaurantOrigin.address})
+                    </p>
+                    <p className="break-words">
+                      <strong>Customer Address:</strong> {deliveryAddress || confirmedAddress || `${coords.latitude.toFixed(6)}, ${coords.longitude.toFixed(6)}`}
+                    </p>
+                    {(customerCity || customerPincode) && (
+                      <p>
+                        <strong>City / PIN:</strong>{' '}
+                        {[customerCity, customerPincode ? `PIN ${customerPincode}` : null]
+                          .filter(Boolean)
+                          .join(' • ')}
+                      </p>
+                    )}
+                    <p className="tabular-nums">
+                      <strong>Distance:</strong> {distanceKm.toFixed(1)} km &bull;{' '}
+                      <strong>Travel Time:</strong> {durationText || 'Calculated'}
+                    </p>
+                    <p className="tabular-nums">
+                      <strong>Delivery charge:</strong>{' '}
+                      {`₹${deliveryFee} (₹${ratePerKm}/km)`} &bull;{' '}
+                      <strong>Status:</strong>{' '}
+                      <span className="text-emerald-700 font-bold">
+                        Eligible (Any Distance • Route Verified)
+                      </span>
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[10px] opacity-80">
+                    {locationUpdatedAt && (
+                      <span>Detected: {new Date(locationUpdatedAt).toLocaleTimeString()}</span>
+                    )}
+                    {locationSaveStatus === 'saved' && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                        Saved in DB
+                      </span>
+                    )}
+                    {locationSaveStatus === 'error' && (
+                      <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-semibold">
+                        DB Save Failed: {locationSaveError || 'Could not save location'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {deliveryStatus === 'calculating' && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#C8792C] shrink-0" />
+                  <span>Calculating actual road distance from Sri Sathya Sai Mess...</span>
+                </div>
+              )}
+
+              {(deliveryStatus === 'error' || deliveryError) && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 space-y-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-red-900">
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>Distance Calculation Required</span>
+                  </div>
+                  <p className="text-[11px] text-red-700 leading-relaxed">
+                    {deliveryError ||
+                      'Could not calculate road distance. Please retry or contact Sri Sathya Sai Mess (+91 97015 76804).'}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (userCoords) {
+                          updateUserLocation(userCoords, deliveryAddress.trim() || null);
+                        } else {
+                          handleRequestLocation();
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-md text-[11px] cursor-pointer"
+                    >
+                      Retry Distance Calculation
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsLocationModalOpen(true)}
+                      className="px-3 py-1.5 bg-white border border-red-300 text-red-800 hover:bg-red-100 font-bold rounded-md text-[11px] cursor-pointer"
+                    >
+                      Refresh GPS Location
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {(locationStatus === 'iframe_blocked' ||
+                locationStatus === 'gps_disabled' ||
+                locationStatus === 'permission_denied' ||
+                locationStatus === 'permission_blocked' ||
+                locationStatus === 'location_unavailable' ||
+                locationStatus === 'timeout' ||
+                locationStatus === 'network_error') && (
+                <LocationErrorGuide
+                  mode={locationStatus}
+                  onRetry={handleRequestLocation}
+                  diagnostics={locationDiagnostics}
+                />
+              )}
+
+              <div className="relative">
+                <div className="flex items-center justify-between mb-1 gap-2">
+                  <label className="block text-xs font-medium text-stone-700">
+                    Complete Delivery Address <span className="text-red-500">*</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => triggerAddressRecalculation(deliveryAddress, selectedPlaceIdRef.current)}
+                    disabled={deliveryStatus === 'calculating' || deliveryAddress.trim().length < 3}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-[#C8792C] hover:text-[#B46A21] disabled:opacity-40 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${deliveryStatus === 'calculating' ? 'animate-spin' : ''}`} />
+                    <span>Recalculate Distance</span>
+                  </button>
+                </div>
+                <textarea
+                  ref={addressInputRef}
+                  required
+                  rows={2}
+                  placeholder="Search or enter Door/Flat No., Street, Village/Area, Landmark..."
+                  value={deliveryAddress}
+                  onChange={(e) => handleAddressChange(e.target.value)}
+                  onFocus={() => {
+                    if (addressSuggestions.length > 0) setShowSuggestions(true);
+                  }}
+                  onBlur={() => {
+                    setTimeout(() => setShowSuggestions(false), 180);
+                    const trimmed = deliveryAddress.trim();
+                    if (
+                      addressDirtyRef.current &&
+                      trimmed.length >= 3 &&
+                      trimmed !== gpsAddressRef.current.trim() &&
+                      lastCalculatedAddressRef.current !== trimmed
+                    ) {
+                      triggerAddressRecalculation(trimmed, selectedPlaceIdRef.current);
+                    }
+                  }}
+                  className="w-full px-3.5 py-2.5 text-xs sm:text-sm bg-white border border-stone-300 rounded-lg text-stone-900 placeholder:text-stone-400 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500/30 focus:border-amber-600 transition-all font-medium"
+                />
+
+                {showSuggestions && (addressSuggestions.length > 0 || isLoadingSuggestions) && (
+                  <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-[#DFCFC0] rounded-xl shadow-xl overflow-hidden max-h-56 overflow-y-auto">
+                    {isLoadingSuggestions && addressSuggestions.length === 0 ? (
+                      <div className="px-3.5 py-2.5 text-xs text-stone-500 flex items-center gap-2">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C8792C]" />
+                        <span>Searching delivery locations...</span>
+                      </div>
+                    ) : (
+                      addressSuggestions.map((s) => (
+                        <button
+                          key={s.place_id}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            handleSelectSuggestion(s);
+                          }}
+                          className="w-full text-left px-3.5 py-2.5 hover:bg-[#FAF7F2] border-b border-stone-100 last:border-b-0 flex items-start gap-2.5 transition-colors cursor-pointer"
+                        >
+                          <MapPin className="w-4 h-4 text-[#C8792C] shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <span className="block text-xs font-semibold text-stone-900 truncate">
+                              {s.main_text}
+                            </span>
+                            {s.secondary_text && (
+                              <span className="block text-[11px] text-stone-500 truncate">
+                                {s.secondary_text}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                <p className="text-[10px] text-stone-500 mt-1 flex items-center gap-1">
+                  <Search className="w-3 h-3 text-stone-400 shrink-0" />
+                  <span>Changing your address automatically recalculates Google Maps driving distance and delivery charges.</span>
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-stone-700 mb-1">
+                  Cooking / Delivery Instructions (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Extra spicy, pack extra onions, don't ring bell..."
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-stone-50 border border-stone-300 rounded-lg text-stone-900 focus:bg-white focus:outline-hidden focus:border-amber-600"
+                />
+              </div>
+
+              {/* Privacy & WhatsApp GPS Location Sharing Consent */}
+              <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-[#FAF7F2] border border-[#DFCFC0] text-[11px] text-[#4B3929] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={locationShareConsent}
+                  onChange={(e) => setLocationShareConsent(e.target.checked)}
+                  className="mt-0.5 rounded border-stone-300 text-[#C8792C] focus:ring-[#C8792C] cursor-pointer"
+                />
+                <span className="leading-snug">
+                  <strong className="text-[#3D2D1F]">Delivery Location Sharing Consent:</strong> I consent to share my GPS coordinates and Google Maps pin with the Sri Sathya Sai Mess owner via WhatsApp strictly for delivering this order.
+                </span>
+              </label>
+            </div>
+
+            {/* Payment Method Selection */}
+            <div className="space-y-3 pt-2 border-t border-[#EFE8DF]">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold text-[#5B4632] uppercase tracking-wider">
+                  3. Select Payment Option
+                </h3>
+                <span className="text-[11px] text-[#725941] flex items-center gap-1">
+                  <Lock className="w-3 h-3 text-emerald-600" />
+                  256-bit Encrypted
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3">
+                {/* 1. Cash on Delivery (COD - Primary & Keyless) */}
+                <label
+                  className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-all ${
+                    paymentMethod === 'cash_on_delivery'
+                      ? 'border-[#C8792C] bg-[#FAF7F2] ring-1 ring-[#C8792C] shadow-xs'
+                      : 'border-stone-200 hover:bg-[#FAF7F2]/50'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <input
+                      type="radio"
+                      name="payment_method"
+                      value="cash_on_delivery"
+                      checked={paymentMethod === 'cash_on_delivery'}
+                      onChange={() => setPaymentMethod('cash_on_delivery')}
+                      className="mt-1 text-[#C8792C] focus:ring-[#C8792C] cursor-pointer"
+                    />
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-[#5B4632] text-sm">
+                          Cash on Delivery (COD)
+                        </span>
+                        <span className="px-2 py-0.5 rounded text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                          Recommended • Direct Order
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#4B3929] mt-0.5">
+                        Pay with cash or scan delivery partner's UPI QR upon food arrival. Zero online keys or setup needed.
+                      </p>
+                    </div>
+                  </div>
+
+                  <Banknote className="w-5 h-5 text-[#C8792C] self-end sm:self-auto shrink-0" />
+                </label>
+
+                {/* 2. Pay Online with Razorpay */}
+                <label
+                  className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-all ${
+                    paymentMethod === 'razorpay_online'
+                      ? 'border-[#C8792C] bg-[#FAF7F2] ring-1 ring-[#C8792C] shadow-xs'
+                      : 'border-stone-200 hover:bg-[#FAF7F2]/50'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <input
+                      type="radio"
+                      name="payment_method"
+                      value="razorpay_online"
+                      checked={paymentMethod === 'razorpay_online'}
+                      onChange={() => setPaymentMethod('razorpay_online')}
+                      className="mt-1 text-[#C8792C] focus:ring-[#C8792C] cursor-pointer"
+                    />
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-[#5B4632] text-sm">
+                          Pay Online with Razorpay / UPI
+                        </span>
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#FAF7F2] text-[#5B4632] border border-[#DFCFC0]">
+                          UPI / Card / NetBanking
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#4B3929] mt-0.5">
+                        GPay, PhonePe, Paytm, Cards &amp; NetBanking • Instant verification
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 self-end sm:self-auto shrink-0">
+                    <span className="px-2 py-1 rounded bg-white border border-[#DFCFC0] text-[10px] font-bold text-[#5B4632]">
+                      UPI
+                    </span>
+                    <span className="px-2 py-1 rounded bg-white border border-[#DFCFC0] text-[10px] font-bold text-[#5B4632]">
+                      Cards
+                    </span>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            {/* Automatic Exclusive Birthday Offer Banner (No manual code input needed) */}
+            {appliedCoupon && (
+              <div className="p-3.5 bg-emerald-50/95 rounded-xl border border-emerald-300 flex items-center justify-between text-xs shadow-xs">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-2xl">🎂</span>
+                  <div>
+                    <span className="font-bold text-emerald-950 block text-xs">
+                      Exclusive 1-Person Birthday Gift Auto-Applied:
+                    </span>
+                    <span className="text-emerald-800 text-[11px] font-medium block">
+                      {appliedCoupon.description} &bull; Code: <strong className="font-mono">{appliedCoupon.code}</strong>
+                    </span>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded-full border border-emerald-300 shrink-0">
+                  Applied ✓
+                </span>
+              </div>
+            )}
+
+            {/* Billing Summary Box */}
+            <div className="p-4 bg-[#FAF7F2] rounded-xl border border-[#DFCFC0] space-y-2.5 text-xs">
+              <div className="flex justify-between gap-2 text-[#4B3929]">
+                <span className="text-[#725941] shrink-0">Restaurant Location</span>
+                <span className="font-semibold text-[#3D2D1F] text-right max-w-[65%]">
+                  {restaurantOrigin.name}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 text-[#4B3929]">
+                <span className="text-[#725941] shrink-0">Customer Location</span>
+                <span className="font-medium text-[#3D2D1F] text-right break-words max-w-[65%]">
+                  {deliveryAddress.trim() || confirmedAddress || 'Pending address'}
+                  {(customerCity || customerPincode) && (
+                    <span className="block text-[10px] text-[#725941]">
+                      {[customerCity, customerPincode ? `PIN ${customerPincode}` : null]
+                        .filter(Boolean)
+                        .join(' • ')}
+                    </span>
+                  )}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 text-[#4B3929]">
+                <span className="text-[#725941] shrink-0">Payment Method</span>
+                <span className="font-semibold text-[#3D2D1F] text-right">
+                  {paymentMethod === 'razorpay_online'
+                    ? 'Pay Online (Razorpay / UPI)'
+                    : 'Cash on Delivery (COD)'}
+                </span>
+              </div>
+              <div className="flex justify-between text-[#4B3929] pt-1.5 border-t border-[#DFCFC0]/70">
+                <span>Food Subtotal ({cart.length} dishes)</span>
+                <span className="font-semibold text-[#3D2D1F] tabular-nums">₹{subtotal}</span>
+              </div>
+              {appliedCoupon && discountAmount > 0 && (
+                <div className="flex justify-between text-emerald-700 font-semibold">
+                  <span className="flex items-center gap-1">
+                    <Gift className="w-3 h-3" />
+                    Birthday Discount ({appliedCoupon.code})
+                  </span>
+                  <span className="tabular-nums">-₹{discountAmount}</span>
+                </div>
+              )}
+              {appliedCoupon?.free_item_name && (
+                <div className="flex justify-between text-emerald-700 font-semibold">
+                  <span className="flex items-center gap-1">
+                    <Sparkles className="w-3 h-3" />
+                    Complimentary Dish
+                  </span>
+                  <span>{appliedCoupon.free_item_name} (FREE)</span>
+                </div>
+              )}
+              <div className="flex justify-between text-[#4B3929]">
+                <span className="flex items-center gap-1">
+                  <MapPin className="w-3.5 h-3.5 text-[#C8792C]" />
+                  <span>Distance</span>
+                </span>
+                <span className="font-bold text-[#3D2D1F] tabular-nums">
+                  {deliveryStatus === 'calculating'
+                    ? 'Calculating...'
+                    : distanceKm !== null
+                    ? `${distanceKm.toFixed(1)} km`
+                    : 'Pending location'}
+                </span>
+              </div>
+              <div className="flex justify-between text-[#4B3929]">
+                <span className="text-[#725941]">Estimated Travel Time</span>
+                <span className="font-semibold text-[#3D2D1F] tabular-nums">
+                  {deliveryStatus === 'calculating' ? 'Calculating...' : durationText || '—'}
+                </span>
+              </div>
+              <div className="flex justify-between text-[#4B3929]">
+                <span className="text-[#725941]">Delivery Eligibility</span>
+                <span
+                  className={`font-bold ${
+                    deliveryStatus !== 'calculated' || distanceKm === null
+                      ? 'text-[#725941]'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {deliveryStatus === 'calculating'
+                    ? 'Checking...'
+                    : deliveryStatus === 'calculated' && distanceKm !== null
+                    ? 'Eligible (Any Distance • Route Verified)'
+                    : 'Pending'}
+                </span>
+              </div>
+              <div className="flex justify-between items-center text-[#4B3929] bg-[#F4EDE4] p-2 rounded-lg border border-[#DFCFC0]/60">
+                <div>
+                  <span className="font-semibold text-[#3D2D1F] block tabular-nums">
+                    {distanceKm !== null
+                      ? `Distance: ${distanceKm.toFixed(1)} km, Delivery charge: ₹${deliveryFee} (₹${ratePerKm}/km)`
+                      : `Delivery charge (₹${ratePerKm}/km)`}
+                  </span>
+                  <span className="text-[11px] text-[#725941]">
+                    {deliveryStatus === 'calculating'
+                      ? 'Calculating driving route...'
+                      : distanceKm !== null
+                      ? `${distanceKm.toFixed(1)} km distance${durationText ? ` (${durationText})` : ''}`
+                      : 'Enter address or enable GPS'}
+                  </span>
+                </div>
+                <span className="font-bold tabular-nums text-[#C8792C] text-sm">
+                  {deliveryStatus === 'calculating'
+                    ? '...'
+                    : distanceKm !== null
+                    ? `₹${deliveryFee}`
+                    : '—'}
+                </span>
+              </div>
+              <div className="flex justify-between text-sm font-bold text-[#3D2D1F] pt-2 border-t border-[#DFCFC0]">
+                <span>Grand Total</span>
+                <span className="text-base text-[#C8792C] tabular-nums">₹{payableTotal}</span>
+              </div>
+            </div>
+
+            {/* Inline Error Alert near CTA so mobile users always see payment/validation errors */}
+            {errorMessage && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span className="font-medium leading-relaxed">{errorMessage}</span>
+              </div>
+            )}
+
+            {/* Submit CTA - Completely Mobile Friendly */}
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 pt-2 w-full">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isSubmitting || isVerifyingPayment}
+                className="w-full sm:w-auto min-h-[44px] px-5 py-3 text-xs font-bold text-stone-600 hover:text-stone-900 rounded-xl hover:bg-stone-100 transition-colors cursor-pointer text-center flex items-center justify-center border border-stone-200 sm:border-transparent"
+              >
+                {isClosedToday ? 'Close Window' : 'Cancel'}
+              </button>
+
+              {isClosedToday ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-stone-300 text-stone-600 font-bold text-xs sm:text-sm rounded-xl cursor-not-allowed opacity-90 shadow-none flex items-center justify-center gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-stone-600" />
+                  <span>Restaurant Closed Today &bull; Orders Blocked</span>
+                </button>
+              ) : !canOrder ? (
+                <span
+                  onClick={() => notifyOrderBlocked(true)}
+                  title={blockedTooltip}
+                  className="w-full sm:w-auto inline-flex cursor-not-allowed"
+                >
+                  <button
+                    type="button"
+                    disabled
+                    className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-stone-300 text-stone-600 font-bold text-xs sm:text-sm rounded-xl cursor-not-allowed pointer-events-none opacity-85 shadow-none flex items-center justify-center gap-2"
+                    title={blockedTooltip}
+                  >
+                    <MapPin className="w-4 h-4 shrink-0" />
+                    <span>{blockedTooltip}</span>
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={
+                    hasSoldOutItems ||
+                    isSubmitting ||
+                    isVerifyingPayment ||
+                    deliveryStatus === 'calculating' ||
+                    deliveryStatus === 'error'
+                  }
+                  className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-[#C8792C] hover:bg-[#B46A21] active:scale-[0.98] text-white font-bold text-xs sm:text-sm rounded-xl shadow-md shadow-amber-950/20 flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {hasSoldOutItems ? (
+                    <>
+                      <AlertCircle className="w-4 h-4 text-white shrink-0" />
+                      <span>Remove Sold Out Items First</span>
+                    </>
+                  ) : isSubmitting || isVerifyingPayment ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin text-white" />
+                      <span>
+                        {isVerifyingPayment
+                          ? 'Verifying Signature...'
+                          : paymentMethod === 'razorpay_online'
+                          ? 'Connecting to Razorpay...'
+                          : 'Confirming Order...'}
+                      </span>
+                    </>
+                  ) : deliveryStatus === 'calculating' ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin text-white" />
+                      <span>Calculating Distance...</span>
+                    </>
+                  ) : paymentMethod === 'razorpay_online' ? (
+                    <>
+                      <CreditCard className="w-4 h-4 text-white shrink-0" />
+                      <span>Pay Now via Razorpay (₹{payableTotal})</span>
+                    </>
+                  ) : (
+                    <>
+                      <Banknote className="w-4 h-4 text-white shrink-0" />
+                      <span>Place Cash on Delivery Order (₹{payableTotal})</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </form>
+        </div>
+      </div>
+    </>
+  );
+};

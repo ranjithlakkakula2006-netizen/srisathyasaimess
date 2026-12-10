@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.SriSathyaSaiMess" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">#5B4632</item>
+        <item name="colorPrimaryDark">#3D2D1F</item>
+        <item name="colorAccent">#EA580C</item>
+        <item name="android:statusBarColor">#3D2D1F</item>
+        <item name="android:windowBackground">#FAF7F2</item>
+    </style>
+</resources>

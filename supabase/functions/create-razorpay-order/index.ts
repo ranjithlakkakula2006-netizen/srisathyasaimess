@@ -1,0 +1,306 @@
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+const corsHeaders: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-customer-token, x-supabase-token',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+const DEFAULT_ORIGIN = {
+  id: 'sri-sathya-sai-mess',
+  name: 'Sri Sathya Sai Mess (Veg & Non-Veg)',
+  address: 'Alair, Saigudem, Telangana 508101, India',
+  latitude: 17.6529488,
+  longitude: 79.072832,
+  rate_per_km: 7,
+};
+
+function jsonResponse(body: Record<string, unknown>, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 100) / 100;
+}
+
+function calculateDeliveryFee(
+  distanceKm: number,
+  ratePerKm = 7,
+  pricingMode = 'per_km_round',
+  tiers?: any[]
+): { fee: number; tierLabel: string; ratePerKm: number } {
+  const safeDist = Math.max(0, Number(distanceKm) || 0);
+  const safeRate = Math.max(0, Number(ratePerKm) || 7);
+
+  if (pricingMode === 'slabs' && Array.isArray(tiers) && tiers.length > 0) {
+    const sorted = [...tiers].sort((a, b) => Number(a.min_km) - Number(b.min_km));
+    for (const tier of sorted) {
+      const minKm = Number(tier.min_km ?? 0);
+      const maxKm = Number(tier.max_km ?? 0);
+      if (safeDist >= minKm && safeDist <= maxKm) {
+        return {
+          fee: tier.is_free ? 0 : Math.max(0, Number(tier.fee ?? tier.charge ?? 0)),
+          tierLabel: String(tier.label || `${minKm} - ${maxKm} KM`),
+          ratePerKm: safeRate,
+        };
+      }
+    }
+  }
+
+  if (pricingMode === 'per_km_ceil') {
+    const billableKm = safeDist > 0 ? Math.max(1, Math.ceil(safeDist)) : 0;
+    return {
+      fee: Math.max(0, Math.round(billableKm * safeRate)),
+      tierLabel: `${billableKm} km × ₹${safeRate}/km`,
+      ratePerKm: safeRate,
+    };
+  }
+
+  return {
+    fee: Math.max(0, Math.round(safeDist * safeRate)),
+    tierLabel: `${safeDist.toFixed(1)} km × ₹${safeRate}/km`,
+    ratePerKm: safeRate,
+  };
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders });
+  }
+  if (req.method !== 'POST') {
+    return jsonResponse({ error: 'Method Not Allowed' }, 405);
+  }
+
+  let body: any = {};
+  try {
+    body = await req.json();
+  } catch {
+    return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+  }
+
+  const items = Array.isArray(body?.items) ? body.items : [];
+  if (items.length === 0) {
+    return jsonResponse({ error: 'Cart is empty.' }, 400);
+  }
+
+  for (const item of items) {
+    const qty = Number(item?.quantity);
+    const price = Number(item?.unit_price);
+    if (!Number.isFinite(qty) || qty < 1 || qty > 100 || !Number.isFinite(price) || price < 0) {
+      return jsonResponse({ error: 'Invalid item quantity or unit price.' }, 400);
+    }
+  }
+
+  const keyId = Deno.env.get('RAZORPAY_KEY_ID')?.trim() || '';
+  const keySecret = Deno.env.get('RAZORPAY_KEY_SECRET')?.trim() || '';
+  if (!keyId || !keySecret) {
+    return jsonResponse(
+      {
+        error:
+          'Online Razorpay payment is not configured yet. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Supabase Edge Function secrets (or Netlify Environment variables) or select Cash on Delivery.',
+      },
+      503
+    );
+  }
+
+  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() || '';
+  const supabaseKey =
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ||
+    Deno.env.get('SUPABASE_ANON_KEY')?.trim() ||
+    '';
+
+  const supabaseClient =
+    supabaseUrl && supabaseKey
+      ? createClient(supabaseUrl, supabaseKey, { auth: { persistSession: false } })
+      : null;
+
+  const itemIds = items.map((i: any) => String(i.food_item_id || '').trim()).filter(Boolean);
+  const dbPriceMap = new Map<string, number>();
+
+  if (supabaseClient && itemIds.length > 0) {
+    const [{ data: foodRows }, { data: menuRows }] = await Promise.all([
+      supabaseClient.from('food_items').select('id, price, is_available').in('id', itemIds),
+      supabaseClient.from('menu_items').select('id, price, available').in('id', itemIds),
+    ]);
+    for (const r of foodRows || []) {
+      if (r.is_available === false) {
+        return jsonResponse({ error: 'One or more selected items are currently sold out.' }, 400);
+      }
+      dbPriceMap.set(String(r.id), Number(r.price));
+    }
+    for (const r of menuRows || []) {
+      if (r.available === false && !dbPriceMap.has(String(r.id))) {
+        return jsonResponse({ error: 'One or more selected items are currently sold out.' }, 400);
+      }
+      if (!dbPriceMap.has(String(r.id))) {
+        dbPriceMap.set(String(r.id), Number(r.price));
+      }
+    }
+  }
+
+  let subtotal = 0;
+  for (const item of items) {
+    const fid = String(item.food_item_id || '').trim();
+    const authoritativePrice = dbPriceMap.has(fid) ? dbPriceMap.get(fid)! : Number(item.unit_price);
+    subtotal += authoritativePrice * Number(item.quantity);
+  }
+  subtotal = Math.round(subtotal * 100) / 100;
+
+  let origin = DEFAULT_ORIGIN;
+  let ratePerKm = 7;
+  let pricingMode = 'per_km_round';
+  let tiers: any[] | undefined;
+
+  if (supabaseClient) {
+    const [{ data: restRow }, { data: pricingRow }] = await Promise.all([
+      supabaseClient.from('restaurants').select('*').eq('is_active', true).limit(1).maybeSingle(),
+      supabaseClient.from('delivery_pricing_config').select('*').eq('id', 'default').maybeSingle(),
+    ]);
+    if (restRow && typeof restRow.latitude === 'number' && typeof restRow.longitude === 'number') {
+      origin = restRow;
+      if (Number.isFinite(Number(restRow.rate_per_km))) {
+        ratePerKm = Number(restRow.rate_per_km);
+      }
+    }
+    if (pricingRow) {
+      if (pricingRow.pricing_mode) pricingMode = String(pricingRow.pricing_mode);
+      if (Array.isArray(pricingRow.tiers) && pricingRow.tiers.length > 0) tiers = pricingRow.tiers;
+      if (Number.isFinite(Number(pricingRow.rate_per_km))) {
+        ratePerKm = Number(pricingRow.rate_per_km);
+      } else if (Number.isFinite(Number(pricingRow.above_10km_per_km_rate))) {
+        ratePerKm = Number(pricingRow.above_10km_per_km_rate);
+      }
+    }
+  }
+
+  const custLat = Number(body.customer_latitude);
+  const custLng = Number(body.customer_longitude);
+  let distanceKm = 0;
+  if (Number.isFinite(custLat) && Number.isFinite(custLng) && !(custLat === 0 && custLng === 0)) {
+    let rawKm = haversineKm(origin.latitude, origin.longitude, custLat, custLng);
+    const mapsKey = Deno.env.get('GOOGLE_MAPS_API_KEY')?.trim();
+    if (mapsKey) {
+      try {
+        const gRes = await fetch(
+          `https://maps.googleapis.com/maps/api/distancematrix/json?origins=${origin.latitude},${origin.longitude}&destinations=${custLat},${custLng}&mode=driving&key=${encodeURIComponent(mapsKey)}`
+        );
+        if (gRes.ok) {
+          const gData = await gRes.json().catch(() => null);
+          const meters = gData?.rows?.[0]?.elements?.[0]?.distance?.value;
+          if (typeof meters === 'number' && meters > 0) {
+            rawKm = Math.round((meters / 1000) * 100) / 100;
+          }
+        }
+      } catch {
+        // Fallback to Haversine
+      }
+    }
+    distanceKm = rawKm;
+  }
+
+  const feeCalc = calculateDeliveryFee(distanceKm, ratePerKm, pricingMode, tiers);
+
+  let discountAmount = 0;
+  const couponCode = String(body.coupon_code || '').trim().toUpperCase();
+  if (couponCode && supabaseClient) {
+    const { data: coupon } = await supabaseClient
+      .from('birthday_coupons')
+      .select('*')
+      .eq('code', couponCode)
+      .maybeSingle();
+
+    if (coupon) {
+      const minOrder = Number(coupon.min_order_amount ?? coupon.min_order_value ?? 0);
+      if (
+        coupon.status === 'active' &&
+        (!coupon.valid_until || new Date(coupon.valid_until).getTime() >= Date.now()) &&
+        subtotal >= minOrder
+      ) {
+        const val = Number(coupon.discount_value || 0);
+        const maxCap = Number(coupon.max_discount_amount ?? coupon.max_discount_cap ?? 0);
+        if (coupon.offer_type === 'flat_discount' || coupon.offer_type === 'flat' || coupon.offer_type === 'fixed') {
+          discountAmount = Math.min(subtotal, Math.max(0, val));
+        } else if (coupon.offer_type === 'percentage_discount' || coupon.offer_type === 'percentage') {
+          discountAmount = Math.round((subtotal * Math.max(0, val)) / 100);
+          if (maxCap > 0) discountAmount = Math.min(discountAmount, maxCap);
+          discountAmount = Math.min(subtotal, discountAmount);
+        }
+      }
+    }
+  }
+
+  const calculatedTotal = Math.max(0, subtotal - discountAmount) + feeCalc.fee;
+  const amountPaise = Math.round(calculatedTotal * 100);
+  if (amountPaise <= 0) {
+    return jsonResponse({ error: 'Payable total must be greater than zero.' }, 400);
+  }
+
+  try {
+    const authToken = btoa(`${keyId}:${keySecret}`);
+    const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${authToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: amountPaise,
+        currency: 'INR',
+        receipt: String(body.receipt || `rcpt_${Date.now()}`).slice(0, 40),
+        notes: {
+          restaurant: 'Sri Sathya Sai Mess',
+          distance_km: String(distanceKm),
+        },
+      }),
+    });
+
+    const rzpOrder: any = await rzpRes.json().catch(() => ({}));
+    if (!rzpRes.ok || !rzpOrder?.id) {
+      return jsonResponse(
+        {
+          error: rzpOrder?.error?.description || rzpOrder?.error || 'Razorpay order creation failed.',
+        },
+        502
+      );
+    }
+
+    return jsonResponse({
+      success: true,
+      order_id: rzpOrder.id,
+      amount: rzpOrder.amount,
+      currency: rzpOrder.currency || 'INR',
+      key_id: keyId,
+      calculated_total: calculatedTotal,
+      subtotal,
+      discount_amount: discountAmount,
+      distance_km: distanceKm,
+      delivery_fee: feeCalc.fee,
+      rate_per_km: feeCalc.ratePerKm,
+      pricing_tier_label: feeCalc.tierLabel,
+      max_radius_km: 0,
+      eligible: true,
+    });
+  } catch (err: unknown) {
+    return jsonResponse(
+      {
+        error: err instanceof Error ? err.message : 'Razorpay order creation failed.',
+      },
+      502
+    );
+  }
+});

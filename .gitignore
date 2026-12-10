@@ -1,0 +1,15 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.vault-master.key
+.secure-api-vault.enc
+.admin-sessions.json
+.admin-slot.json
+.owner-password.json
+.database-*.json
+uploads/

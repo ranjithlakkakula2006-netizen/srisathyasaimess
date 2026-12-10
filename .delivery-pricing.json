@@ -1,0 +1,34 @@
+{
+  "pricing_mode": "per_km_round",
+  "rate_per_km": 7,
+  "max_delivery_radius_km": 8,
+  "radius_restriction_enabled": false,
+  "tiers": [
+    {
+      "id": "tier-0-2",
+      "label": "0–2 KM",
+      "min_km": 0,
+      "max_km": 2,
+      "charge": 14
+    },
+    {
+      "id": "tier-2-5",
+      "label": "2–5 KM",
+      "min_km": 2,
+      "max_km": 5,
+      "charge": 35
+    },
+    {
+      "id": "tier-5-8",
+      "label": "5–8 KM",
+      "min_km": 5,
+      "max_km": 8,
+      "charge": 56
+    }
+  ],
+  "above_10km_mode": "per_km",
+  "above_10km_flat_fee": 70,
+  "above_10km_per_km_rate": 7,
+  "above_10km_message": "Delivery charges are calculated automatically based on road driving distance from Sri Sathya Sai Mess (₹7/km).",
+  "updated_at": "2026-11-26T05:52:00.000Z"
+}

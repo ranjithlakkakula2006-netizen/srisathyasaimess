@@ -1,0 +1,422 @@
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+const corsHeaders: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-customer-token, x-supabase-token',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+const DEFAULT_ORIGIN = {
+  latitude: 17.6529488,
+  longitude: 79.072832,
+  rate_per_km: 7,
+};
+
+function jsonResponse(body: Record<string, unknown>, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+async function verifyRazorpaySignatureHex(
+  orderId: string,
+  paymentId: string,
+  signature: string,
+  secret: string
+): Promise<boolean> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(`${orderId}|${paymentId}`));
+  const expectedHex = Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  if (expectedHex.length !== signature.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expectedHex.length; i++) {
+    diff |= expectedHex.charCodeAt(i) ^ signature.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 100) / 100;
+}
+
+function calculateDeliveryFee(
+  distanceKm: number,
+  ratePerKm = 7,
+  pricingMode = 'per_km_round',
+  tiers?: any[]
+): { fee: number; tierLabel: string } {
+  const safeDist = Math.max(0, Number(distanceKm) || 0);
+  const safeRate = Math.max(0, Number(ratePerKm) || 7);
+
+  if (pricingMode === 'slabs' && Array.isArray(tiers) && tiers.length > 0) {
+    const sorted = [...tiers].sort((a, b) => Number(a.min_km) - Number(b.min_km));
+    for (const tier of sorted) {
+      const minKm = Number(tier.min_km ?? 0);
+      const maxKm = Number(tier.max_km ?? 0);
+      if (safeDist >= minKm && safeDist <= maxKm) {
+        return {
+          fee: tier.is_free ? 0 : Math.max(0, Number(tier.fee ?? tier.charge ?? 0)),
+          tierLabel: String(tier.label || `${minKm} - ${maxKm} KM`),
+        };
+      }
+    }
+  }
+
+  if (pricingMode === 'per_km_ceil') {
+    const billableKm = safeDist > 0 ? Math.max(1, Math.ceil(safeDist)) : 0;
+    return {
+      fee: Math.max(0, Math.round(billableKm * safeRate)),
+      tierLabel: `${billableKm} km × ₹${safeRate}/km`,
+    };
+  }
+
+  return {
+    fee: Math.max(0, Math.round(safeDist * safeRate)),
+    tierLabel: `${safeDist.toFixed(1)} km × ₹${safeRate}/km`,
+  };
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders });
+  }
+  if (req.method !== 'POST') {
+    return jsonResponse({ error: 'Method Not Allowed' }, 405);
+  }
+
+  let body: any = {};
+  try {
+    body = await req.json();
+  } catch {
+    return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+  }
+
+  const razorpayOrderId = String(body.razorpay_order_id || '').trim();
+  const razorpayPaymentId = String(body.razorpay_payment_id || '').trim();
+  const razorpaySignature = String(body.razorpay_signature || '').trim();
+  const payload = body.order_payload;
+
+  if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature || !payload) {
+    return jsonResponse({ error: 'Missing required payment verification details.' }, 400);
+  }
+
+  const keySecret = Deno.env.get('RAZORPAY_KEY_SECRET')?.trim() || '';
+  if (!keySecret) {
+    return jsonResponse(
+      { error: 'RAZORPAY_KEY_SECRET is not configured in Supabase Edge Function secrets.' },
+      503
+    );
+  }
+
+  const isSigValid = await verifyRazorpaySignatureHex(
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+    keySecret
+  );
+  if (!isSigValid) {
+    return jsonResponse({ error: 'Invalid Razorpay payment signature.' }, 400);
+  }
+
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  if (items.length === 0) {
+    return jsonResponse({ error: 'Order items cannot be empty.' }, 400);
+  }
+
+  const cleanPhone = String(payload.customer_phone || '').replace(/\D/g, '').slice(-10);
+  if (!String(payload.customer_name || '').trim() || cleanPhone.length !== 10 || !String(payload.delivery_address || '').trim()) {
+    return jsonResponse({ error: 'Invalid customer name, 10-digit phone, or delivery address.' }, 400);
+  }
+
+  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim() || '';
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() || '';
+  const anonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim() || '';
+  const authHeader = req.headers.get('authorization') || '';
+  const supaJwtHeader = req.headers.get('x-supabase-token') || '';
+  const bearerJwt =
+    supaJwtHeader && supaJwtHeader.includes('.')
+      ? supaJwtHeader.trim()
+      : authHeader.startsWith('Bearer ') && authHeader.slice(7).includes('.')
+      ? authHeader.slice(7).trim()
+      : '';
+
+  if (!supabaseUrl || (!serviceRoleKey && !anonKey)) {
+    return jsonResponse({ error: 'Supabase configuration missing in Edge Function.' }, 503);
+  }
+
+  const supabaseAdmin = createClient(
+    supabaseUrl,
+    serviceRoleKey || anonKey,
+    serviceRoleKey || !bearerJwt
+      ? { auth: { persistSession: false } }
+      : {
+          global: { headers: { Authorization: `Bearer ${bearerJwt}` } },
+          auth: { persistSession: false },
+        }
+  );
+
+  // Idempotency & replay checks
+  const idempotencyKey = String(payload.idempotency_key || '').trim() || null;
+  if (idempotencyKey) {
+    const { data: existingByIdemp } = await supabaseAdmin
+      .from('orders')
+      .select('*, items:order_items(*)')
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
+    if (existingByIdemp) {
+      return jsonResponse({ success: true, order: existingByIdemp, deduplicated: true });
+    }
+  }
+
+  const { data: existingByPayment } = await supabaseAdmin
+    .from('orders')
+    .select('*, items:order_items(*)')
+    .eq('razorpay_payment_id', razorpayPaymentId)
+    .maybeSingle();
+  if (existingByPayment) {
+    if (existingByPayment.razorpay_order_id === razorpayOrderId) {
+      return jsonResponse({ success: true, order: existingByPayment, deduplicated: true });
+    }
+    return jsonResponse({ error: 'Duplicate Razorpay payment ID already recorded for another order.' }, 409);
+  }
+
+  const itemIds = items.map((i: any) => String(i.food_item_id || '').trim()).filter(Boolean);
+  const dbPriceMap = new Map<string, number>();
+  if (itemIds.length > 0) {
+    const [{ data: foodRows }, { data: menuRows }] = await Promise.all([
+      supabaseAdmin.from('food_items').select('id, price').in('id', itemIds),
+      supabaseAdmin.from('menu_items').select('id, price').in('id', itemIds),
+    ]);
+    for (const r of foodRows || []) dbPriceMap.set(String(r.id), Number(r.price));
+    for (const r of menuRows || []) {
+      if (!dbPriceMap.has(String(r.id))) dbPriceMap.set(String(r.id), Number(r.price));
+    }
+  }
+
+  let subtotal = 0;
+  const sanitizedItems = items.map((item: any) => {
+    const fid = String(item.food_item_id || '').trim();
+    const qty = Math.max(1, Math.min(100, Math.round(Number(item.quantity) || 1)));
+    const unitPrice = dbPriceMap.has(fid) ? dbPriceMap.get(fid)! : Math.max(0, Number(item.unit_price) || 0);
+    const totalPrice = Math.round(unitPrice * qty * 100) / 100;
+    subtotal += totalPrice;
+    return {
+      food_item_id: fid,
+      item_name: String(item.item_name || 'Dish').slice(0, 120),
+      category_name: String(item.category_name || 'Main Menu').slice(0, 80),
+      quantity: qty,
+      unit_price: unitPrice,
+      total_price: totalPrice,
+    };
+  });
+  subtotal = Math.round(subtotal * 100) / 100;
+
+  let origin = DEFAULT_ORIGIN;
+  let ratePerKm = 7;
+  let pricingMode = 'per_km_round';
+  let tiers: any[] | undefined;
+
+  const [{ data: restRow }, { data: pricingRow }] = await Promise.all([
+    supabaseAdmin.from('restaurants').select('*').eq('is_active', true).limit(1).maybeSingle(),
+    supabaseAdmin.from('delivery_pricing_config').select('*').eq('id', 'default').maybeSingle(),
+  ]);
+  if (restRow && typeof restRow.latitude === 'number' && typeof restRow.longitude === 'number') {
+    origin = restRow;
+    if (Number.isFinite(Number(restRow.rate_per_km))) ratePerKm = Number(restRow.rate_per_km);
+  }
+  if (pricingRow) {
+    if (pricingRow.pricing_mode) pricingMode = String(pricingRow.pricing_mode);
+    if (Array.isArray(pricingRow.tiers) && pricingRow.tiers.length > 0) tiers = pricingRow.tiers;
+    if (Number.isFinite(Number(pricingRow.rate_per_km))) ratePerKm = Number(pricingRow.rate_per_km);
+    else if (Number.isFinite(Number(pricingRow.above_10km_per_km_rate))) {
+      ratePerKm = Number(pricingRow.above_10km_per_km_rate);
+    }
+  }
+
+  const custLat = Number(payload.customer_latitude);
+  const custLng = Number(payload.customer_longitude);
+  let distanceKm = 0;
+  if (Number.isFinite(custLat) && Number.isFinite(custLng) && !(custLat === 0 && custLng === 0)) {
+    distanceKm = haversineKm(origin.latitude, origin.longitude, custLat, custLng);
+    const mapsKey = Deno.env.get('GOOGLE_MAPS_API_KEY')?.trim();
+    if (mapsKey) {
+      try {
+        const gRes = await fetch(
+          `https://maps.googleapis.com/maps/api/distancematrix/json?origins=${origin.latitude},${origin.longitude}&destinations=${custLat},${custLng}&mode=driving&key=${encodeURIComponent(mapsKey)}`
+        );
+        if (gRes.ok) {
+          const gData = await gRes.json().catch(() => null);
+          const meters = gData?.rows?.[0]?.elements?.[0]?.distance?.value;
+          if (typeof meters === 'number' && meters > 0) {
+            distanceKm = Math.round((meters / 1000) * 100) / 100;
+          }
+        }
+      } catch {
+        // Fallback to Haversine
+      }
+    }
+  }
+
+  const feeCalc = calculateDeliveryFee(distanceKm, ratePerKm, pricingMode, tiers);
+
+  let discountAmount = 0;
+  let validCouponId: string | null = null;
+  const couponCode = String(payload.coupon_code || '').trim().toUpperCase();
+  if (couponCode) {
+    const { data: coupon } = await supabaseAdmin
+      .from('birthday_coupons')
+      .select('*')
+      .eq('code', couponCode)
+      .maybeSingle();
+    if (coupon) {
+      const minOrder = Number(coupon.min_order_amount ?? coupon.min_order_value ?? 0);
+      if (
+        coupon.status === 'active' &&
+        (!coupon.valid_until || new Date(coupon.valid_until).getTime() >= Date.now()) &&
+        subtotal >= minOrder
+      ) {
+        const val = Number(coupon.discount_value || 0);
+        const maxCap = Number(coupon.max_discount_amount ?? coupon.max_discount_cap ?? 0);
+        if (coupon.offer_type === 'flat_discount' || coupon.offer_type === 'flat' || coupon.offer_type === 'fixed') {
+          discountAmount = Math.min(subtotal, Math.max(0, val));
+        } else if (coupon.offer_type === 'percentage_discount' || coupon.offer_type === 'percentage') {
+          discountAmount = Math.round((subtotal * Math.max(0, val)) / 100);
+          if (maxCap > 0) discountAmount = Math.min(discountAmount, maxCap);
+          discountAmount = Math.min(subtotal, discountAmount);
+        }
+        validCouponId = coupon.id;
+      }
+    }
+  }
+
+  const finalTotal = Math.max(0, subtotal - discountAmount) + feeCalc.fee;
+  const now = new Date().toISOString();
+  const orderId = crypto.randomUUID();
+  const orderNumber = `SSM-${Math.floor(1000 + Math.random() * 9000)}`;
+
+  const paymentNote = `Razorpay Payment ID: ${razorpayPaymentId}${couponCode ? ` | Coupon: ${couponCode}` : ''}`;
+  const combinedNotes = payload.notes ? `${String(payload.notes).trim()} | ${paymentNote}` : paymentNote;
+
+  const orderRow: Record<string, any> = {
+    id: orderId,
+    order_number: orderNumber,
+    customer_id: payload.customer_id || null,
+    customer_name: String(payload.customer_name).trim(),
+    customer_phone: cleanPhone,
+    customer_email: payload.customer_email ? String(payload.customer_email).trim() : null,
+    delivery_address: String(payload.delivery_address).trim(),
+    location_id: payload.location_id || null,
+    customer_latitude: Number.isFinite(custLat) ? custLat : null,
+    customer_longitude: Number.isFinite(custLng) ? custLng : null,
+    gps_accuracy: Number.isFinite(Number(payload.gps_accuracy)) ? Number(payload.gps_accuracy) : null,
+    google_maps_url:
+      Number.isFinite(custLat) && Number.isFinite(custLng)
+        ? `https://www.google.com/maps?q=${custLat},${custLng}`
+        : null,
+    distance_km: distanceKm,
+    delivery_tier_label: feeCalc.tierLabel,
+    location_share_consent: payload.location_share_consent !== false,
+    subtotal,
+    delivery_fee: feeCalc.fee,
+    discount_amount: discountAmount,
+    coupon_code: couponCode || null,
+    final_total: finalTotal,
+    payment_method: 'razorpay_online',
+    payment_status: 'paid',
+    order_status: 'order_placed',
+    razorpay_order_id: razorpayOrderId,
+    razorpay_payment_id: razorpayPaymentId,
+    razorpay_signature: razorpaySignature,
+    payment_verified_at: now,
+    idempotency_key: idempotencyKey,
+    notes: combinedNotes,
+    created_at: now,
+    updated_at: now,
+  };
+
+  const insertPayload = { ...orderRow };
+  let orderErr: any = null;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const res = await supabaseAdmin.from('orders').insert([insertPayload]);
+    orderErr = res.error;
+    if (!orderErr) break;
+    const msg = String(orderErr.message || '');
+    const colMatch = msg.match(/Could not find the '([^']+)' column/i) || msg.match(/column "([^"]+)"/i);
+    if (colMatch?.[1] && colMatch[1] in insertPayload) {
+      delete insertPayload[colMatch[1]];
+      continue;
+    }
+    if ((orderErr.code === '23514' || /order_status/i.test(msg)) && insertPayload.order_status !== 'new') {
+      insertPayload.order_status = 'new';
+      continue;
+    }
+    break;
+  }
+
+  if (orderErr) {
+    return jsonResponse({ error: orderErr.message || 'Failed to save verified order.' }, 500);
+  }
+
+  if (validCouponId) {
+    await supabaseAdmin
+      .from('birthday_coupons')
+      .update({ status: 'redeemed', redeemed_at: now })
+      .eq('id', validCouponId);
+  }
+
+  const itemRows = sanitizedItems.map((item: any) => ({
+    id: crypto.randomUUID(),
+    order_id: orderId,
+    ...item,
+    created_at: now,
+  }));
+  let itemsPayload = itemRows.map((r: any) => ({ ...r }));
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { error: itemsErr } = await supabaseAdmin.from('order_items').insert(itemsPayload);
+    if (!itemsErr) break;
+    const msg = String(itemsErr.message || '');
+    const colMatch = msg.match(/Could not find the '([^']+)' column/i) || msg.match(/column "([^"]+)"/i);
+    if (colMatch?.[1] && colMatch[1] in itemsPayload[0]) {
+      const col = colMatch[1];
+      itemsPayload = itemsPayload.map((r: any) => {
+        const copy = { ...r };
+        delete copy[col];
+        return copy;
+      });
+      continue;
+    }
+    break;
+  }
+
+  return jsonResponse({
+    success: true,
+    order: {
+      ...orderRow,
+      order_status: insertPayload.order_status,
+      items: itemRows,
+    },
+  });
+});
