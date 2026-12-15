@@ -1,6 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { normalizeSupabaseUrl } from './supabaseUrl';
 
-const envUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
+const envUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL);
 const envAnonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
 let cachedCustomerClient: SupabaseClient | null = null;
@@ -58,7 +59,12 @@ function createOwnerClient(url: string, key: string): SupabaseClient {
 }
 
 if (isSupabaseConfigured()) {
-  cachedCustomerClient = createCustomerClient(envUrl, envAnonKey);
+  try {
+    cachedCustomerClient = createCustomerClient(envUrl, envAnonKey);
+  } catch (err) {
+    console.warn('Supabase client could not be created; continuing without it.', err);
+    cachedCustomerClient = null;
+  }
 }
 
 /**

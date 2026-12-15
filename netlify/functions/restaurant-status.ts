@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { normalizeSupabaseUrl } from '../../src/lib/supabaseUrl';
 
 function getTodayIstDate(): string {
   const parts = new Intl.DateTimeFormat('en-IN', {
@@ -25,7 +26,7 @@ export const handler = async (event: any) => {
     return { statusCode: 204, headers, body: '' };
   }
 
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '');
   const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 

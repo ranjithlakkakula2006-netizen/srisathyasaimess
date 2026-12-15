@@ -1,5 +1,6 @@
 import Razorpay from 'razorpay';
 import { createClient } from '@supabase/supabase-js';
+import { normalizeSupabaseUrl } from '../../src/lib/supabaseUrl';
 
 interface NetlifyEvent {
   httpMethod?: string;
@@ -99,7 +100,7 @@ export const handler = async (event: NetlifyEvent) => {
     });
   }
 
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '');
   const supabaseKey =
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||
