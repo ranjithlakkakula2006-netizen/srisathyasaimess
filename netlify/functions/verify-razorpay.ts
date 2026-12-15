@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
+import { normalizeSupabaseUrl } from '../../src/lib/supabaseUrl';
 
 interface NetlifyEvent {
   httpMethod?: string;
@@ -180,7 +181,7 @@ export const handler = async (event: NetlifyEvent) => {
     return jsonResponse(400, { error: 'Invalid customer name, 10-digit phone, or delivery address.' });
   }
 
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '');
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
   const anonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
   const authHeader = event.headers?.authorization || event.headers?.Authorization || '';

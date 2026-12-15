@@ -59,6 +59,7 @@ import { useAuth } from '../context/AuthContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { supabase } from '../supabaseClient';
 import { getOwnerSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
+import { normalizeSupabaseUrl } from '../lib/supabaseUrl';
 import {
   updateOrderStatusDetailed,
   updateOrderPaymentStatusDetailed,
@@ -1239,7 +1240,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       setAdminCustomers(enriched);
 
-      const sbUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+      const sbUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL);
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
       setGoogleOAuthStatus({
         google_oauth_enabled: isSupabaseConfigured(),

@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { normalizeSupabaseUrl } from '../../src/lib/supabaseUrl';
 
 interface NetlifyEvent {
   httpMethod?: string;
@@ -177,7 +178,7 @@ export const handler = async (event: NetlifyEvent) => {
   }
 
   // 3. Calculate Delivery Distance & Fee
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '');
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
   const supabaseAdmin =
     supabaseUrl && serviceRoleKey
