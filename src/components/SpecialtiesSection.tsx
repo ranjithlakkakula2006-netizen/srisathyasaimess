@@ -1,10 +1,11 @@
-import React from 'react';
-import { ArrowRight, Flame, Sparkles } from 'lucide-react';
+import React, { useRef } from 'react';
+import { ArrowRight } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
 import { FoodItem } from '../types/restaurant';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
-import { handleImgError } from '../utils/imageUrl';
+import { handleImgError, resolveFoodImageUrl } from '../utils/imageUrl';
+import { triggerFlyToCartAnimation } from '../utils/flyToCart';
 
 interface SpecialtiesSectionProps {
   foodItems: FoodItem[];
@@ -19,6 +20,7 @@ export const SpecialtiesSection: React.FC<SpecialtiesSectionProps> = ({
   const { canOrder, isLocationEnabled, t, notifyOrderBlocked } = useLocation();
   const { isClosedToday } = useRestaurantStatus();
   const blockedTooltip = isLocationEnabled ? t.outsideRadiusShort : t.turnOnToOrder;
+  const imageRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   const specialties = [
     {
@@ -71,10 +73,15 @@ export const SpecialtiesSection: React.FC<SpecialtiesSectionProps> = ({
     );
   };
 
-  const handleQuickAdd = (spec: (typeof specialties)[0]) => {
+  const handleQuickAdd = (spec: (typeof specialties)[0], idx: number) => {
     const item = findMatchingFoodItem(spec);
     if (item) {
       if (item.is_available === false) return;
+      triggerFlyToCartAnimation({
+        sourceEl: imageRefs.current[idx] || null,
+        imageUrl: resolveFoodImageUrl(item.image_url, item.name, item.category_name) || spec.image,
+        itemName: item.name,
+      });
       addToCart(item);
     } else {
       onOrderNow();
@@ -116,7 +123,12 @@ export const SpecialtiesSection: React.FC<SpecialtiesSectionProps> = ({
                 }`}
               >
                 <div>
-                  <div className="relative aspect-[4/3] overflow-hidden bg-stone-100">
+                  <div
+                    ref={(el) => {
+                      imageRefs.current[idx] = el;
+                    }}
+                    className="relative aspect-[4/3] overflow-hidden bg-stone-100"
+                  >
                     <img
                       src={spec.image}
                       alt={spec.title}
@@ -161,7 +173,7 @@ export const SpecialtiesSection: React.FC<SpecialtiesSectionProps> = ({
                     <button
                       type="button"
                       disabled
-                      className="px-3 py-1.5 bg-stone-100 text-stone-400 font-semibold text-xs rounded-lg border border-stone-200 cursor-not-allowed opacity-80"
+                      className="min-h-[34px] sm:min-h-[38px] px-2.5 sm:px-3 py-1.5 bg-red-50 border border-red-200 text-red-700 font-bold text-[10px] sm:text-xs rounded-lg cursor-not-allowed whitespace-nowrap shrink-0"
                       title="Restaurant is closed today"
                     >
                       Closed Today
@@ -184,7 +196,7 @@ export const SpecialtiesSection: React.FC<SpecialtiesSectionProps> = ({
                       <button
                         type="button"
                         disabled={!canOrder}
-                        onClick={() => handleQuickAdd(spec)}
+                        onClick={() => handleQuickAdd(spec, idx)}
                         className={`min-h-[40px] px-4 py-2 font-bold text-xs rounded-xl transition-all shadow-xs ${
                           !canOrder
                             ? 'bg-stone-200 text-stone-500 border border-stone-300 cursor-not-allowed pointer-events-none opacity-75'

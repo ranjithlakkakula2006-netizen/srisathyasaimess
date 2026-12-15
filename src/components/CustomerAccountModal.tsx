@@ -1,12 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useCustomerAuth } from '../context/CustomerAuthContext';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { getCustomerSupabaseClient } from '../lib/supabaseClient';
-import { validateDateOfBirth, validateFirstName, validatePhone10Digits } from '../utils/validation';
-import { Order } from '../types/restaurant';
-import { normalizeOrderRecord } from '../services/supabaseService';
+import { isSyntheticPhoneEmail, validateDateOfBirth, validateFirstName, validatePhone10Digits } from '../utils/validation';
+import { Order, OrderReview } from '../types/restaurant';
+import {
+  applyServerOrderStatusOverrides,
+  createReview,
+  loadReviews,
+  normalizeOrderRecord,
+} from '../services/supabaseService';
 import { handleImgError } from '../utils/imageUrl';
 import {
   X,
@@ -28,9 +33,28 @@ import {
   Save,
   Edit2,
   ShieldCheck,
+  Star,
+  Utensils,
+  MessageSquare,
+  CheckCircle2,
+  Loader2,
 } from 'lucide-react';
 
-export const CustomerAccountModal: React.FC = () => {
+interface CustomerAccountModalProps {
+  recentPlacedOrder?: Order | null;
+  promptReviewForOrderNumber?: string | null;
+  onClearReviewPrompt?: () => void;
+  onReviewSubmitted?: (review: OrderReview) => void;
+  onViewAllReviews?: () => void;
+}
+
+export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
+  recentPlacedOrder = null,
+  promptReviewForOrderNumber = null,
+  onClearReviewPrompt,
+  onReviewSubmitted,
+  onViewAllReviews,
+}) => {
   const {
     customer,
     token,
@@ -54,6 +78,16 @@ export const CustomerAccountModal: React.FC = () => {
   const [copiedCoupon, setCopiedCoupon] = useState(false);
   const [reorderedId, setReorderedId] = useState<string | null>(null);
 
+  // Tracking-page food review prompt state
+  const [reviewedOrderNumbers, setReviewedOrderNumbers] = useState<Set<string>>(new Set());
+  const [activeReviewOrder, setActiveReviewOrder] = useState<Order | null>(null);
+  const [reviewRating, setReviewRating] = useState<number>(5);
+  const [reviewComment, setReviewComment] = useState<string>('');
+  const [submittingReview, setSubmittingReview] = useState<boolean>(false);
+  const [reviewSubmitError, setReviewSubmitError] = useState<string | null>(null);
+  const [reviewSuccessOrderNumber, setReviewSuccessOrderNumber] = useState<string | null>(null);
+  const [dismissedPromptOrderNum, setDismissedPromptOrderNum] = useState<string | null>(null);
+
   // Profile editing state
   const [isEditingPhone, setIsEditingPhone] = useState(false);
   const [editPhoneValue, setEditPhoneValue] = useState('');
@@ -72,25 +106,43 @@ export const CustomerAccountModal: React.FC = () => {
     setEditDobValue(customer?.date_of_birth || '');
   }, [customer?.phone, customer?.whatsapp_number, customer?.full_name, customer?.date_of_birth]);
 
-  useEffect(() => {
-    if (isAccountModalOpen && (token || customer)) {
-      fetchCustomerOrders();
-    }
-  }, [isAccountModalOpen, token, customer?.id]);
-
-  const fetchCustomerOrders = async () => {
+  const fetchCustomerOrders = async (silent = false) => {
     if (!customer) return;
-    setLoadingOrders(true);
-    setOrderError(null);
+    if (!silent) {
+      setLoadingOrders(true);
+      setOrderError(null);
+    }
     try {
       const supabase = await getCustomerSupabaseClient();
       if (!supabase) {
-        setOrders([]);
+        if (!silent) setOrders([]);
         return;
       }
 
       const phone = (customer.phone || customer.whatsapp_number || '').replace(/\D/g, '').slice(-10);
       const email = (customer.email || '').trim().toLowerCase();
+
+      const mergedById = new Map<string, Order>();
+      const mergeRows = (rows: any[]) => {
+        for (const raw of rows || []) {
+          const norm = normalizeOrderRecord(raw);
+          if (!norm?.id) continue;
+          const prev = mergedById.get(norm.id);
+          if (!prev) {
+            mergedById.set(norm.id, norm);
+          } else {
+            const prevTs = Date.parse(prev.updated_at || prev.created_at || '') || 0;
+            const nextTs = Date.parse(norm.updated_at || norm.created_at || '') || 0;
+            if (nextTs >= prevTs) {
+              mergedById.set(norm.id, {
+                ...prev,
+                ...norm,
+                items: norm.items && norm.items.length > 0 ? norm.items : prev.items,
+              });
+            }
+          }
+        }
+      };
 
       const { data: sessionData } = await supabase.auth.getSession();
       if (sessionData?.session?.user) {
@@ -110,46 +162,236 @@ export const CustomerAccountModal: React.FC = () => {
           .limit(50);
 
         if (!error) {
-          setOrders((data || []).map(normalizeOrderRecord));
+          mergeRows(data || []);
         } else {
           const fallbackFilters: string[] = [];
           if (email) fallbackFilters.push(`customer_email.ilike.${email}`);
           if (phone.length === 10) fallbackFilters.push(`customer_phone.ilike.%${phone}%`);
           if (fallbackFilters.length > 0) {
-            const { data: fbData, error: fbErr } = await supabase
+            const { data: fbData } = await supabase
               .from('orders')
               .select('*, items:order_items(*)')
               .or(fallbackFilters.join(','))
               .order('created_at', { ascending: false })
               .limit(50);
-            if (fbErr) throw fbErr;
-            setOrders((fbData || []).map(normalizeOrderRecord));
-          } else {
-            setOrders([]);
+            if (fbData) mergeRows(fbData);
           }
         }
-      } else if (phone.length === 10) {
+      }
+
+      if (phone.length === 10) {
         const { data: rpcData, error: rpcErr } = await supabase.rpc('lookup_orders_by_query', {
           p_query: phone,
         });
         if (!rpcErr && Array.isArray(rpcData)) {
-          setOrders(rpcData.map(normalizeOrderRecord));
-        } else {
-          const { data, error } = await supabase
+          mergeRows(rpcData);
+        } else if (!sessionData?.session?.user) {
+          const { data } = await supabase
             .from('orders')
             .select('*, items:order_items(*)')
             .ilike('customer_phone', `%${phone}%`)
             .order('created_at', { ascending: false })
             .limit(50);
-          if (!error) setOrders((data || []).map(normalizeOrderRecord));
+          if (data) mergeRows(data);
         }
-      } else {
-        setOrders([]);
       }
+
+      const sorted = Array.from(mergedById.values()).sort(
+        (a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0)
+      );
+      const mergedWithLive = await applyServerOrderStatusOverrides(sorted);
+      setOrders(mergedWithLive);
     } catch (e: any) {
-      setOrderError(e?.message || 'Unable to load past orders.');
+      if (!silent) {
+        setOrderError(e?.message || 'Unable to load past orders.');
+      }
     } finally {
-      setLoadingOrders(false);
+      if (!silent) setLoadingOrders(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isAccountModalOpen || (!token && !customer)) return;
+
+    let isMounted = true;
+    let realtimeChannel: any = null;
+
+    fetchCustomerOrders(false);
+
+    getCustomerSupabaseClient()
+      .then((client) => {
+        if (!client || !isMounted) return;
+        realtimeChannel = client
+          .channel(`customer-account-orders-${customer?.id || 'guest'}`)
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'orders' },
+            () => {
+              if (isMounted) fetchCustomerOrders(true);
+            }
+          )
+          .subscribe();
+      })
+      .catch(() => {});
+
+    const pollTimer = setInterval(() => {
+      if (isMounted) fetchCustomerOrders(true);
+    }, 4000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && isMounted) {
+        fetchCustomerOrders(true);
+      }
+    };
+    const handleStatusEvent = () => {
+      if (isMounted) fetchCustomerOrders(true);
+    };
+    window.addEventListener('focus', handleVisibility);
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('sai_mess_order_status_updated', handleStatusEvent);
+
+    return () => {
+      isMounted = false;
+      clearInterval(pollTimer);
+      window.removeEventListener('focus', handleVisibility);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('sai_mess_order_status_updated', handleStatusEvent);
+      if (realtimeChannel) {
+        getCustomerSupabaseClient()
+          .then((client) => {
+            if (client) client.removeChannel(realtimeChannel);
+          })
+          .catch(() => {});
+      }
+    };
+  }, [isAccountModalOpen, token, customer?.id]);
+
+  // Merge any freshly placed order at the top so tracking opens immediately after checkout
+  const displayedOrders = useMemo(() => {
+    const byKey = new Map<string, Order>();
+    const addOrder = (ord: Order | null | undefined) => {
+      if (!ord) return;
+      const key = ord.order_number || ord.id;
+      if (!key) return;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, ord);
+      } else {
+        const existingTs = Date.parse(existing.updated_at || existing.created_at || '') || 0;
+        const nextTs = Date.parse(ord.updated_at || ord.created_at || '') || 0;
+        if (nextTs >= existingTs) {
+          byKey.set(key, {
+            ...existing,
+            ...ord,
+            items: ord.items && ord.items.length > 0 ? ord.items : existing.items,
+          });
+        }
+      }
+    };
+    orders.forEach(addOrder);
+    if (recentPlacedOrder) addOrder(recentPlacedOrder);
+    return Array.from(byKey.values()).sort(
+      (a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0)
+    );
+  }, [orders, recentPlacedOrder]);
+
+  // Load existing customer reviews to recognize which orders are already reviewed
+  useEffect(() => {
+    if (!isAccountModalOpen || accountModalTab !== 'orders') return;
+    let mounted = true;
+    loadReviews(true)
+      .then((list) => {
+        if (!mounted) return;
+        const reviewedSet = new Set<string>();
+        for (const rev of list) {
+          if (rev.order_number) {
+            reviewedSet.add(rev.order_number.trim().replace(/^#/, '').toUpperCase());
+          }
+        }
+        setReviewedOrderNumbers(reviewedSet);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [isAccountModalOpen, accountModalTab]);
+
+  // Automatically open food review prompt when tracking page opens right after placing an order
+  useEffect(() => {
+    if (!isAccountModalOpen || accountModalTab !== 'orders') return;
+    if (!promptReviewForOrderNumber) return;
+
+    const cleanPromptNum = promptReviewForOrderNumber.trim().replace(/^#/, '').toUpperCase();
+    if (reviewedOrderNumbers.has(cleanPromptNum)) return;
+    if (dismissedPromptOrderNum === cleanPromptNum) return;
+
+    const target =
+      displayedOrders.find(
+        (o) => o.order_number?.trim().replace(/^#/, '').toUpperCase() === cleanPromptNum
+      ) ||
+      recentPlacedOrder ||
+      displayedOrders[0] ||
+      null;
+
+    if (target) {
+      setActiveReviewOrder(target);
+      setReviewRating(5);
+      setReviewComment('');
+      setReviewSubmitError(null);
+      setReviewSuccessOrderNumber(null);
+    }
+  }, [
+    isAccountModalOpen,
+    accountModalTab,
+    promptReviewForOrderNumber,
+    displayedOrders,
+    recentPlacedOrder,
+    reviewedOrderNumbers,
+    dismissedPromptOrderNum,
+  ]);
+
+  const handleSubmitOrderFoodReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeReviewOrder) return;
+    setReviewSubmitError(null);
+
+    if (!reviewComment.trim()) {
+      setReviewSubmitError('Please write a short review about the food you ordered.');
+      return;
+    }
+
+    const orderedItemLabels = (activeReviewOrder.items || []).map(
+      (i) => `${i.item_name}${Number(i.quantity) > 1 ? ` × ${i.quantity}` : ''}`
+    );
+
+    setSubmittingReview(true);
+    try {
+      const saved = await createReview({
+        order_id: activeReviewOrder.id,
+        order_number: activeReviewOrder.order_number,
+        ordered_items: orderedItemLabels,
+        customer_name: activeReviewOrder.customer_name || customer?.full_name || 'Customer',
+        rating: reviewRating,
+        food_taste_rating: reviewRating,
+        delivery_rating: 5,
+        comment: reviewComment.trim(),
+      });
+
+      const normNum = activeReviewOrder.order_number.trim().replace(/^#/, '').toUpperCase();
+      setReviewedOrderNumbers((prev) => {
+        const next = new Set(prev);
+        next.add(normNum);
+        return next;
+      });
+      setReviewSuccessOrderNumber(activeReviewOrder.order_number);
+      setActiveReviewOrder(null);
+      setReviewComment('');
+      onClearReviewPrompt?.();
+      onReviewSubmitted?.(saved);
+    } catch (err: any) {
+      setReviewSubmitError(err?.message || 'Unable to submit review. Please try again.');
+    } finally {
+      setSubmittingReview(false);
     }
   };
 
@@ -239,9 +481,16 @@ export const CustomerAccountModal: React.FC = () => {
   if (!isAccountModalOpen || !customer) return null;
 
   const bdayStatus = birthdayOffer?.birthday_status;
-  const totalSpent = orders
+  const totalSpent = displayedOrders
     .filter((o) => o.order_status !== 'cancelled' && (o.payment_status === 'paid' || o.payment_method === 'cash_on_delivery'))
     .reduce((sum, o) => sum + (o.final_total || 0), 0);
+  const activeOrders = displayedOrders.filter(
+    (o) =>
+      o.order_status === 'new' ||
+      o.order_status === 'confirmed' ||
+      o.order_status === 'preparing' ||
+      o.order_status === 'out_for_delivery'
+  );
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto flex justify-center items-start sm:items-center p-2.5 sm:p-4 py-4 sm:py-8 bg-stone-900/80 backdrop-blur-sm animate-fade-in overscroll-contain">
@@ -268,27 +517,17 @@ export const CustomerAccountModal: React.FC = () => {
                 <h3 className="font-serif text-lg sm:text-xl font-bold tracking-wide">
                   {customer.full_name}
                 </h3>
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-[11px] font-semibold text-emerald-200 shadow-xs">
-                  <svg className="w-3 h-3" viewBox="0 0 24 24">
-                    <path
-                      fill="#4285F4"
-                      d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                    />
-                  </svg>
-                  Google Verified
-                </span>
+                {!isSyntheticPhoneEmail(customer.email) && customer.auth_provider === 'google' ? (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-[11px] font-semibold text-emerald-200 shadow-xs">
+                    <ShieldCheck className="w-3 h-3 text-emerald-300" />
+                    Verified Account
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-[11px] font-semibold text-emerald-200 shadow-xs">
+                    <ShieldCheck className="w-3 h-3 text-emerald-300" />
+                    Verified Member
+                  </span>
+                )}
                 {bdayStatus?.isToday && (
                   <span className="px-2 py-0.5 rounded-full bg-[#C8792C]/40 border border-[#F4D9A0]/50 text-[11px] font-bold text-[#F4D9A0] animate-pulse flex items-center gap-1">
                     🎂 Birthday Today!
@@ -296,14 +535,16 @@ export const CustomerAccountModal: React.FC = () => {
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2.5 text-xs text-[#EFE8DF]/80 mt-1">
-                <span className="flex items-center gap-1 font-mono">
-                  <Mail className="w-3 h-3 text-[#F4D9A0]" /> {customer.email}
-                </span>
-                {customer.phone && (
+                {!isSyntheticPhoneEmail(customer.email) && customer.email && (
+                  <span className="flex items-center gap-1 font-mono">
+                    <Mail className="w-3 h-3 text-[#F4D9A0]" /> {customer.email}
+                  </span>
+                )}
+                {(customer.phone || customer.whatsapp_number) && (
                   <>
-                    <span>•</span>
+                    {!isSyntheticPhoneEmail(customer.email) && customer.email && <span>•</span>}
                     <span className="flex items-center gap-1 font-mono">
-                      <Phone className="w-3 h-3 text-[#F4D9A0]" /> +91 {customer.phone}
+                      <Phone className="w-3 h-3 text-[#F4D9A0]" /> +91 {customer.phone || customer.whatsapp_number}
                     </span>
                   </>
                 )}
@@ -402,9 +643,9 @@ export const CustomerAccountModal: React.FC = () => {
             }`}
           >
             <Package className="w-4 h-4 text-[#C8792C]" />
-            Previous Orders
+            Orders &amp; Tracking
             <span className="ml-1 px-1.5 py-0.2 bg-[#EFE8DF] text-[#5B4632] rounded-full text-xs font-mono">
-              {orders.length}
+              {displayedOrders.length}
             </span>
           </button>
 
@@ -454,14 +695,18 @@ export const CustomerAccountModal: React.FC = () => {
                         {customer.full_name}
                       </h4>
                       <p className="text-xs text-stone-500 font-mono">
-                        {customer.email}
+                        {!isSyntheticPhoneEmail(customer.email) && customer.email
+                          ? customer.email
+                          : customer.phone || customer.whatsapp_number
+                          ? `+91 ${customer.phone || customer.whatsapp_number}`
+                          : 'Verified Customer'}
                       </p>
                     </div>
                   </div>
 
                   <span className="px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-xs font-semibold flex items-center gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                    Verified Google Account
+                    Verified Account
                   </span>
                 </div>
 
@@ -488,6 +733,92 @@ export const CustomerAccountModal: React.FC = () => {
                     </span>
                   </div>
                 </div>
+
+                {/* Live Active Order Tracking inside My Profile */}
+                {activeOrders.length > 0 && (
+                  <div className="space-y-3 pt-1">
+                    {activeOrders.slice(0, 2).map((actOrder) => (
+                      <div
+                        key={actOrder.id}
+                        className="p-4 rounded-xl bg-stone-900 text-stone-100 border border-amber-500/40 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="relative flex h-2.5 w-2.5 shrink-0">
+                              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400" />
+                            </span>
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                              Live Order Tracking
+                            </span>
+                            <span className="font-mono text-xs font-bold text-white">
+                              #{actOrder.order_number}
+                            </span>
+                          </div>
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider ${
+                              actOrder.order_status === 'out_for_delivery'
+                                ? 'bg-blue-600 text-white'
+                                : 'bg-amber-500 text-stone-950'
+                            }`}
+                          >
+                            {actOrder.order_status.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-5 gap-1.5">
+                          {(['new', 'confirmed', 'preparing', 'out_for_delivery', 'delivered'] as const).map(
+                            (stepKey, idx) => {
+                              const stepNames = ['Placed', 'Confirmed', 'Preparing', 'Out for Delivery', 'Delivered'];
+                              const currentIdx = ['new', 'confirmed', 'preparing', 'out_for_delivery', 'delivered'].indexOf(
+                                actOrder.order_status
+                              );
+                              const done = currentIdx > idx;
+                              const active = currentIdx === idx;
+                              return (
+                                <div key={stepKey} className="flex flex-col items-center gap-1 min-w-0">
+                                  <div
+                                    className={`h-1.5 w-full rounded-full transition-all ${
+                                      done
+                                        ? 'bg-emerald-400'
+                                        : active
+                                        ? actOrder.order_status === 'out_for_delivery'
+                                          ? 'bg-blue-400 animate-pulse'
+                                          : 'bg-amber-400 animate-pulse'
+                                        : 'bg-stone-700'
+                                    }`}
+                                  />
+                                  <span
+                                    className={`text-[9px] text-center truncate w-full ${
+                                      active
+                                        ? 'font-bold text-amber-300'
+                                        : done
+                                        ? 'font-semibold text-emerald-300'
+                                        : 'text-stone-400'
+                                    }`}
+                                  >
+                                    {stepNames[idx]}
+                                  </span>
+                                </div>
+                              );
+                            }
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between text-[11px] text-stone-300 pt-0.5">
+                          <span>₹{actOrder.final_total} &bull; {actOrder.items?.length || 0} item(s)</span>
+                          <button
+                            type="button"
+                            onClick={() => openAccountModal('orders')}
+                            className="text-amber-400 hover:text-amber-300 font-bold cursor-pointer"
+                          >
+                            View Full Tracking →
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 {/* Details Fields */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs pt-1">
@@ -559,10 +890,12 @@ export const CustomerAccountModal: React.FC = () => {
                     )}
                   </div>
 
-                  <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200">
-                    <span className="text-stone-400 block mb-1 font-medium">Email Address</span>
-                    <span className="font-semibold text-stone-800 text-sm font-mono break-all">{customer.email}</span>
-                  </div>
+                  {!isSyntheticPhoneEmail(customer.email) && customer.email && (
+                    <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200">
+                      <span className="text-stone-400 block mb-1 font-medium">Email Address</span>
+                      <span className="font-semibold text-stone-800 text-sm font-mono break-all">{customer.email}</span>
+                    </div>
+                  )}
 
                   {/* Date of Birth Field */}
                   <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200">
@@ -759,18 +1092,22 @@ export const CustomerAccountModal: React.FC = () => {
             </div>
           )}
 
-          {/* TAB 2: PREVIOUS ORDERS */}
+          {/* TAB 2: PREVIOUS ORDERS & LIVE TRACKING */}
           {accountModalTab === 'orders' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h4 className="font-serif text-lg font-bold text-stone-800">Your Order History</h4>
+                  <h4 className="font-serif text-lg font-bold text-stone-800">
+                    Your Orders &amp; Live Tracking
+                  </h4>
                   <p className="text-xs text-stone-500">
-                    Orders saved directly in your Google account ({customer.email}).
+                    {!isSyntheticPhoneEmail(customer.email) && customer.email
+                      ? `Orders saved to your account (${customer.email}).`
+                      : `Orders saved to your mobile number (+91 ${customer.phone || customer.whatsapp_number || ''}).`}
                   </p>
                 </div>
                 <button
-                  onClick={fetchCustomerOrders}
+                  onClick={() => fetchCustomerOrders(false)}
                   disabled={loadingOrders}
                   className="text-xs text-amber-700 hover:text-amber-900 font-medium flex items-center gap-1 cursor-pointer"
                 >
@@ -779,17 +1116,227 @@ export const CustomerAccountModal: React.FC = () => {
                 </button>
               </div>
 
-              {loadingOrders && orders.length === 0 ? (
+              {/* Review Submitted Confirmation Banner */}
+              {reviewSuccessOrderNumber && (
+                <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-xs font-bold text-emerald-900">
+                        Thank you! Your review for Order #{reviewSuccessOrderNumber} is live.
+                      </p>
+                      <p className="text-[11px] text-emerald-700">
+                        All customers can now read your food review in the Reviews section.
+                      </p>
+                    </div>
+                  </div>
+                  {onViewAllReviews && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeAccountModal();
+                        onViewAllReviews();
+                      }}
+                      className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl transition cursor-pointer shrink-0"
+                    >
+                      See in Reviews
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Post-Order Food Review Composer (opens on tracking page or when clicking Write Review) */}
+              {activeReviewOrder && (
+                <form
+                  onSubmit={handleSubmitOrderFoodReview}
+                  className="bg-gradient-to-br from-amber-50 via-white to-orange-50/60 rounded-2xl border-2 border-[#C8792C]/60 p-5 shadow-sm space-y-4"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#C8792C] block">
+                        Ask for Review · Order #{activeReviewOrder.order_number}
+                      </span>
+                      <h5 className="font-serif text-base font-bold text-stone-900 mt-0.5">
+                        Write a Review Based on the Food You Ordered
+                      </h5>
+                      <p className="text-[11px] text-stone-600 mt-0.5">
+                        Tell other customers how your ordered dishes tasted! Your review will appear in the Reviews section.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDismissedPromptOrderNum(
+                          activeReviewOrder.order_number.trim().replace(/^#/, '').toUpperCase()
+                        );
+                        setActiveReviewOrder(null);
+                        onClearReviewPrompt?.();
+                      }}
+                      className="p-1 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-100 cursor-pointer shrink-0"
+                      aria-label="Close review prompt"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Dishes Ordered Pills */}
+                  {activeReviewOrder.items && activeReviewOrder.items.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeReviewOrder.items.map((it, idx) => (
+                        <span
+                          key={idx}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#E5D7C6] text-[11px] font-semibold text-[#5B4632]"
+                        >
+                          <Utensils className="w-3 h-3 text-[#C8792C]" />
+                          <span>
+                            {it.item_name}
+                            {Number(it.quantity) > 1 ? ` × ${it.quantity}` : ''}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {reviewSubmitError && (
+                    <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                      <span>{reviewSubmitError}</span>
+                    </div>
+                  )}
+
+                  {/* Star Rating */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-white px-3.5 py-2.5 rounded-xl border border-stone-200">
+                    <span className="text-xs font-semibold text-stone-800">
+                      Rate Your Ordered Food:
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {[1, 2, 3, 4, 5].map((star) => (
+                        <button
+                          key={star}
+                          type="button"
+                          onClick={() => setReviewRating(star)}
+                          className="p-1 hover:scale-110 transition-transform cursor-pointer"
+                          aria-label={`Rate ${star} stars`}
+                        >
+                          <Star
+                            className={`w-6 h-6 ${
+                              star <= reviewRating
+                                ? 'text-amber-500 fill-amber-500'
+                                : 'text-stone-300'
+                            }`}
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Food-based comment */}
+                  <div>
+                    <textarea
+                      required
+                      rows={3}
+                      value={reviewComment}
+                      onChange={(e) => setReviewComment(e.target.value)}
+                      placeholder={
+                        activeReviewOrder.items?.length
+                          ? `How was your ${activeReviewOrder.items
+                              .slice(0, 2)
+                              .map((i) => i.item_name)
+                              .join(' & ')}? Share taste, spice, and portion feedback...`
+                          : 'Share how your ordered food tasted...'
+                      }
+                      className="w-full px-3 py-2.5 bg-white border border-stone-300 rounded-xl text-xs text-stone-900 focus:outline-hidden focus:border-[#C8792C]"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDismissedPromptOrderNum(
+                          activeReviewOrder.order_number.trim().replace(/^#/, '').toUpperCase()
+                        );
+                        setActiveReviewOrder(null);
+                        onClearReviewPrompt?.();
+                      }}
+                      className="px-3.5 py-2 text-xs font-semibold text-stone-600 hover:text-stone-900 rounded-xl hover:bg-stone-100 cursor-pointer"
+                    >
+                      Later
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={submittingReview}
+                      className="px-4 py-2 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      {submittingReview ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Saving Review...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Star className="w-3.5 h-3.5 fill-white" />
+                          <span>Post Review</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Subtle Ask Banner when tracking opens and latest order isn't reviewed yet & composer isn't expanded */}
+              {!activeReviewOrder &&
+                displayedOrders.length > 0 &&
+                displayedOrders[0].order_status !== 'cancelled' &&
+                !reviewedOrderNumbers.has(
+                  displayedOrders[0].order_number.trim().replace(/^#/, '').toUpperCase()
+                ) && (
+                  <div className="p-4 bg-amber-50/90 border border-amber-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 block">
+                        Share Food Feedback · Order #{displayedOrders[0].order_number}
+                      </span>
+                      <p className="text-xs font-semibold text-stone-900">
+                        How was your{' '}
+                        {displayedOrders[0].items?.length
+                          ? displayedOrders[0].items
+                              .slice(0, 2)
+                              .map((i) => i.item_name)
+                              .join(', ')
+                          : 'ordered food'}
+                        ?
+                      </p>
+                      <p className="text-[11px] text-stone-600">
+                        Write a quick review so all customers can see your experience.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveReviewOrder(displayedOrders[0]);
+                        setReviewRating(5);
+                        setReviewComment('');
+                        setReviewSubmitError(null);
+                      }}
+                      className="px-4 py-2 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer shrink-0"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>Write a Review</span>
+                    </button>
+                  </div>
+                )}
+
+              {loadingOrders && displayedOrders.length === 0 ? (
                 <div className="py-12 text-center text-stone-400 text-sm">
                   <div className="w-8 h-8 border-2 border-amber-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
                   Loading your orders...
                 </div>
-              ) : orderError ? (
+              ) : orderError && displayedOrders.length === 0 ? (
                 <div className="p-4 bg-red-50 border border-red-200 text-red-700 rounded-xl text-xs flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 text-red-500" />
                   <span>{orderError}</span>
                 </div>
-              ) : orders.length === 0 ? (
+              ) : displayedOrders.length === 0 ? (
                 <div className="bg-white rounded-2xl p-8 text-center border border-stone-200 shadow-sm">
                   <ShoppingBag className="w-12 h-12 text-stone-300 mx-auto mb-3" />
                   <h5 className="font-serif font-bold text-stone-700 text-base">No Orders Placed Yet</h5>
@@ -800,15 +1347,23 @@ export const CustomerAccountModal: React.FC = () => {
                     onClick={closeAccountModal}
                     className="mt-4 px-5 py-2.5 bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold rounded-xl shadow-md transition"
                   >
-                    Browse Our Menu & Order
+                    Browse Our Menu &amp; Order
                   </button>
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {orders.map((order) => {
-                    const isNewOrPreparing = order.order_status === 'new' || order.order_status === 'preparing';
+                  {displayedOrders.map((order) => {
+                    const isActiveOrder =
+                      order.order_status === 'new' ||
+                      order.order_status === 'confirmed' ||
+                      order.order_status === 'preparing' ||
+                      order.order_status === 'out_for_delivery';
                     const isDelivered = order.order_status === 'delivered';
+                    const isCancelled = order.order_status === 'cancelled';
                     const isPaid = order.payment_status === 'paid';
+                    const isOrderReviewed = reviewedOrderNumbers.has(
+                      order.order_number.trim().replace(/^#/, '').toUpperCase()
+                    );
 
                     return (
                       <div
@@ -824,9 +1379,13 @@ export const CustomerAccountModal: React.FC = () => {
                             <span
                               className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase tracking-wider ${
                                 isDelivered
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : isNewOrPreparing
-                                  ? 'bg-amber-100 text-amber-800 animate-pulse'
+                                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                  : isCancelled
+                                  ? 'bg-red-100 text-red-700 border border-red-200'
+                                  : order.order_status === 'out_for_delivery'
+                                  ? 'bg-blue-600 text-white border border-blue-700'
+                                  : isActiveOrder
+                                  ? 'bg-amber-100 text-amber-900 border border-amber-300'
                                   : 'bg-stone-100 text-stone-700'
                               }`}
                             >
@@ -854,16 +1413,61 @@ export const CustomerAccountModal: React.FC = () => {
                           </div>
                         </div>
 
+                        {/* Live Delivery Step Bar for Active / Recently Completed Orders */}
+                        {!isCancelled && (
+                          <div className="grid grid-cols-5 gap-1 pt-2.5">
+                            {(['new', 'confirmed', 'preparing', 'out_for_delivery', 'delivered'] as const).map(
+                              (stepKey, idx) => {
+                                const stepNames = ['Placed', 'Confirmed', 'Preparing', 'Out for Delivery', 'Delivered'];
+                                const currentIdx = ['new', 'confirmed', 'preparing', 'out_for_delivery', 'delivered'].indexOf(
+                                  order.order_status
+                                );
+                                const done = currentIdx > idx || isDelivered;
+                                const active = currentIdx === idx && !isDelivered;
+                                return (
+                                  <div key={stepKey} className="flex flex-col items-center gap-1 min-w-0">
+                                    <div
+                                      className={`h-1.5 w-full rounded-full transition-all ${
+                                        done
+                                          ? 'bg-emerald-500'
+                                          : active
+                                          ? order.order_status === 'out_for_delivery'
+                                            ? 'bg-blue-600 animate-pulse'
+                                            : 'bg-amber-500 animate-pulse'
+                                          : 'bg-stone-200'
+                                      }`}
+                                    />
+                                    <span
+                                      className={`text-[9px] text-center truncate w-full ${
+                                        active
+                                          ? 'font-bold text-stone-900'
+                                          : done
+                                          ? 'font-semibold text-emerald-700'
+                                          : 'text-stone-400'
+                                      }`}
+                                    >
+                                      {stepNames[idx]}
+                                    </span>
+                                  </div>
+                                );
+                              }
+                            )}
+                          </div>
+                        )}
+
                         {/* Customer Identity Linked to Order */}
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-stone-600 pt-2.5">
                           <span className="inline-flex items-center gap-1 font-semibold text-stone-800">
                             <User className="w-3 h-3 text-amber-700" />
                             {order.customer_name || customer.full_name}
                           </span>
-                          {(order.customer_email || customer.email) && (
+                          {((order.customer_email && !isSyntheticPhoneEmail(order.customer_email)) ||
+                            (!isSyntheticPhoneEmail(customer.email) && customer.email)) && (
                             <span className="inline-flex items-center gap-1 font-mono text-stone-500">
                               <Mail className="w-3 h-3 text-amber-700" />
-                              {order.customer_email || customer.email}
+                              {order.customer_email && !isSyntheticPhoneEmail(order.customer_email)
+                                ? order.customer_email
+                                : customer.email}
                             </span>
                           )}
                         </div>
@@ -883,7 +1487,7 @@ export const CustomerAccountModal: React.FC = () => {
                           ))}
                         </div>
 
-                        {/* Order Address & Reorder */}
+                        {/* Order Address, Write Review & Reorder */}
                         <div className="border-t border-stone-100 pt-3 flex flex-wrap items-center justify-between gap-3">
                           <div className="text-xs text-stone-500 max-w-sm">
                             <span className="flex items-center gap-1 text-[11px] text-stone-400 mb-0.5">
@@ -892,17 +1496,49 @@ export const CustomerAccountModal: React.FC = () => {
                             <p className="truncate text-stone-700 font-medium">{order.delivery_address}</p>
                           </div>
 
-                          <div className="flex items-center gap-3">
-                            <div className="text-right">
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <div className="text-right mr-1">
                               <span className="text-[10px] text-stone-400 block uppercase">Total Paid</span>
                               <span className="font-serif font-bold text-base text-stone-900">
                                 ₹{order.final_total}
                               </span>
                             </div>
 
+                            {!isCancelled && (
+                              isOrderReviewed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (onViewAllReviews) {
+                                      closeAccountModal();
+                                      onViewAllReviews();
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer hover:bg-emerald-100 transition"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>Reviewed</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveReviewOrder(order);
+                                    setReviewRating(5);
+                                    setReviewComment('');
+                                    setReviewSubmitError(null);
+                                  }}
+                                  className="px-3.5 py-1.5 bg-stone-900 hover:bg-stone-800 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
+                                >
+                                  <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
+                                  <span>Write Review</span>
+                                </button>
+                              )
+                            )}
+
                             <button
                               onClick={() => handleReorder(order)}
-                              className="px-3.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm active:scale-95"
+                              className="px-3.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
                             >
                               <RotateCcw className="w-3.5 h-3.5 text-amber-700" />
                               Reorder

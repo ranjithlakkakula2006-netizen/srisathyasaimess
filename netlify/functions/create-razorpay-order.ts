@@ -49,39 +49,14 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
 
 export function calculateDeliveryFee(
   distanceKm: number,
-  ratePerKm = 7,
-  pricingMode = 'per_km_round',
-  tiers?: any[]
+  ratePerKm = 7
 ): { fee: number; tierLabel: string; ratePerKm: number } {
   const safeDist = Math.max(0, Number(distanceKm) || 0);
-  const safeRate = Math.max(0, Number(ratePerKm) || 7);
-
-  if (pricingMode === 'slabs' && Array.isArray(tiers) && tiers.length > 0) {
-    const sorted = [...tiers].sort((a, b) => Number(a.min_km) - Number(b.min_km));
-    for (const tier of sorted) {
-      const minKm = Number(tier.min_km ?? 0);
-      const maxKm = Number(tier.max_km ?? 0);
-      if (safeDist >= minKm && safeDist <= maxKm) {
-        return {
-          fee: tier.is_free ? 0 : Math.max(0, Number(tier.fee ?? tier.charge ?? 0)),
-          tierLabel: String(tier.label || `${minKm} - ${maxKm} KM`),
-          ratePerKm: safeRate,
-        };
-      }
-    }
-  }
-
-  if (pricingMode === 'per_km_ceil') {
-    const billableKm = safeDist > 0 ? Math.max(1, Math.ceil(safeDist)) : 0;
-    return {
-      fee: Math.max(0, Math.round(billableKm * safeRate)),
-      tierLabel: `${billableKm} km × ₹${safeRate}/km`,
-      ratePerKm: safeRate,
-    };
-  }
+  const safeRate = 7;
+  const fee = safeDist > 0 ? Math.max(1, Math.round(safeDist * safeRate)) : 0;
 
   return {
-    fee: Math.max(0, Math.round(safeDist * safeRate)),
+    fee,
     tierLabel: `${safeDist.toFixed(1)} km × ₹${safeRate}/km`,
     ratePerKm: safeRate,
   };
@@ -198,12 +173,53 @@ export const handler = async (event: NetlifyEvent) => {
     }
   }
 
-  const custLat = Number(body.customer_latitude);
-  const custLng = Number(body.customer_longitude);
+  let custLat = Number(body.customer_latitude);
+  let custLng = Number(body.customer_longitude);
+  const mapsKey = process.env.GOOGLE_MAPS_API_KEY;
+  const rawAddress = String(body.delivery_address || '').trim();
+
+  if ((!Number.isFinite(custLat) || !Number.isFinite(custLng) || (custLat === 0 && custLng === 0)) && rawAddress) {
+    if (mapsKey) {
+      try {
+        const geoRes = await fetch(
+          `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(rawAddress)}&components=country:IN&key=${encodeURIComponent(mapsKey)}`
+        );
+        if (geoRes.ok) {
+          const geoText = await geoRes.text();
+          const geoData = geoText ? JSON.parse(geoText) : {};
+          const loc = geoData?.results?.[0]?.geometry?.location;
+          if (loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lng)) {
+            custLat = Number(loc.lat);
+            custLng = Number(loc.lng);
+          }
+        }
+      } catch {
+        // Fallback to Nominatim
+      }
+    }
+    if (!Number.isFinite(custLat) || !Number.isFinite(custLng) || (custLat === 0 && custLng === 0)) {
+      try {
+        const nomRes = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=in&q=${encodeURIComponent(rawAddress)}`,
+          { headers: { 'User-Agent': 'SriSathyaSaiMess/1.0' } }
+        );
+        if (nomRes.ok) {
+          const nomText = await nomRes.text();
+          const rows = nomText ? JSON.parse(nomText) : [];
+          if (Array.isArray(rows) && rows[0]) {
+            custLat = Number(rows[0].lat);
+            custLng = Number(rows[0].lon);
+          }
+        }
+      } catch {
+        // Ignore geocode failure
+      }
+    }
+  }
+
   let distanceKm = 0;
   if (Number.isFinite(custLat) && Number.isFinite(custLng) && !(custLat === 0 && custLng === 0)) {
     let rawKm = haversineKm(origin.latitude, origin.longitude, custLat, custLng);
-    const mapsKey = process.env.GOOGLE_MAPS_API_KEY;
     if (mapsKey) {
       try {
         const gRes = await fetch(
@@ -220,13 +236,29 @@ export const handler = async (event: NetlifyEvent) => {
           }
         }
       } catch {
-        // Fallback to Haversine
+        // Fallback to OSRM / Haversine
+      }
+    } else {
+      try {
+        const osrmRes = await fetch(
+          `https://router.project-osrm.org/route/v1/driving/${origin.longitude},${origin.latitude};${custLng},${custLat}?overview=false`
+        );
+        if (osrmRes.ok) {
+          const osrmText = await osrmRes.text();
+          const osrmData = osrmText ? JSON.parse(osrmText) : {};
+          const meters = osrmData?.routes?.[0]?.distance;
+          if (typeof meters === 'number' && meters > 0) {
+            rawKm = Math.round((meters / 1000) * 100) / 100;
+          }
+        }
+      } catch {
+        // Keep Haversine
       }
     }
     distanceKm = rawKm;
   }
 
-  const feeCalc = calculateDeliveryFee(distanceKm, ratePerKm, pricingMode, tiers);
+  const feeCalc = calculateDeliveryFee(distanceKm, 7);
 
   // 3. Optional Birthday Coupon Discount Validation
   let discountAmount = 0;

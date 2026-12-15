@@ -53,6 +53,19 @@ export interface LocationCalculationSummary {
   error?: string | null;
 }
 
+export interface AppliedCouponInfo {
+  code: string;
+  coupon_kind: 'promo' | 'birthday';
+  offer_type: 'percentage' | 'fixed' | 'free_item' | string;
+  discount_value: number;
+  min_order_value: number;
+  max_discount_cap?: number;
+  discount_amount: number;
+  free_item_name?: string;
+  valid_until?: string;
+  description: string;
+}
+
 interface CartContextType {
   cart: CartItem[];
   addToCart: (item: FoodItem) => void;
@@ -100,7 +113,7 @@ interface CartContextType {
   updateUserLocation: (
     coords: UserCoords,
     addressOverride?: string | null,
-    options?: { confirmImmediately?: boolean }
+    options?: { confirmImmediately?: boolean; silentBackgroundSync?: boolean }
   ) => Promise<LocationCalculationSummary>;
   calculateDeliveryForAddress: (
     address: string,
@@ -110,6 +123,14 @@ interface CartContextType {
   clearDeliveryCalculation: (errorMessage?: string) => void;
   isLocationModalOpen: boolean;
   setIsLocationModalOpen: (open: boolean) => void;
+  appliedCoupon: AppliedCouponInfo | null;
+  couponError: string | null;
+  validatingCoupon: boolean;
+  discountAmount: number;
+  applyCouponCode: (rawCode: string, options?: { silent?: boolean }) => Promise<boolean>;
+  removeCoupon: () => void;
+  setAppliedCouponDirect: (coupon: AppliedCouponInfo | null) => void;
+  setCouponErrorDirect: (msg: string | null) => void;
   finalTotal: number;
   totalCount: number;
   isCartOpen: boolean;
@@ -210,6 +231,10 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   });
 
+  const [appliedCoupon, setAppliedCoupon] = useState<AppliedCouponInfo | null>(null);
+  const [couponError, setCouponError] = useState<string | null>(null);
+  const [validatingCoupon, setValidatingCoupon] = useState(false);
+
   const requestSeqRef = useRef<number>(0);
 
   const [userCoords, setUserCoords] = useState<UserCoords | null>(() => {
@@ -307,9 +332,10 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const updateUserLocation = useCallback(async (
     coords: UserCoords,
     addressOverride?: string | null,
-    options?: { confirmImmediately?: boolean }
+    options?: { confirmImmediately?: boolean; silentBackgroundSync?: boolean }
   ): Promise<LocationCalculationSummary> => {
     const confirmImmediately = options?.confirmImmediately !== false;
+    const silentBackgroundSync = Boolean(options?.silentBackgroundSync);
     const seq = ++requestSeqRef.current;
     const updatedIso = coords.updatedAt || new Date().toISOString();
     const stampedCoords: UserCoords = { ...coords, timestamp: Date.now(), updatedAt: updatedIso };
@@ -317,9 +343,11 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       const offlineMsg =
         'Internet connection is unavailable. Please turn ON Wi-Fi or mobile data and try again.';
-      setDeliveryStatus('error');
-      setDeliveryError(offlineMsg);
-      setGpsAutoCheckIssue('NETWORK_ERROR');
+      if (!silentBackgroundSync) {
+        setDeliveryStatus('error');
+        setDeliveryError(offlineMsg);
+        setGpsAutoCheckIssue('NETWORK_ERROR');
+      }
       setIsLocationChecking(false);
       return {
         ok: false,
@@ -332,7 +360,9 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUserCoords(stampedCoords);
     setLocationUpdatedAt(updatedIso);
     setLocationSource('gps');
-    setDeliveryStatus('calculating');
+    if (!silentBackgroundSync) {
+      setDeliveryStatus('calculating');
+    }
     setDeliveryError(null);
     setAvailabilityMessage(null);
     try {
@@ -432,8 +462,17 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : data.delivery_available !== false;
       const resolvedBillableKm =
         typeof data.billable_km === 'number' ? data.billable_km : data.distance_km;
-      const resolvedRate = typeof data.rate_per_km === 'number' ? data.rate_per_km : 7;
-      const fee = isAvail && typeof data.delivery_charge === 'number' ? data.delivery_charge : 0;
+      const resolvedRate =
+        typeof data.rate_per_km === 'number' && data.rate_per_km > 0 ? data.rate_per_km : 7;
+      const backendFee =
+        typeof data.delivery_charge === 'number'
+          ? data.delivery_charge
+          : typeof data.delivery_fee === 'number'
+          ? data.delivery_fee
+          : data.distance_km > 0
+          ? Math.max(1, Math.round(data.distance_km * resolvedRate))
+          : 0;
+      const fee = isAvail ? backendFee : 0;
       const polylineVal = typeof data.polyline === 'string' && data.polyline.trim() ? data.polyline : null;
 
       setDistanceKm(data.distance_km);
@@ -487,22 +526,27 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ? 'Internet connection is unavailable. Please turn ON Wi-Fi or mobile data and try again.'
       : data?.error ||
         'Could not calculate road delivery distance for your GPS location. Please try again.';
-    setDistanceKm(null);
-    setDistanceMiles(null);
-    setDistanceMeters(null);
-    setBillableKm(null);
-    setDeliveryFee(0);
-    setDeliveryAvailable(false);
-    setDeliveryTierLabel(null);
-    setAvailabilityMessage(null);
-    setDurationText(null);
-    setRoutePolyline(null);
-    setDeliveryStatus('error');
-    setDeliveryError(errMsg);
-    setIsLocationChecking(false);
-    if (isNetworkErr) {
-      setGpsAutoCheckIssue('NETWORK_ERROR');
+    if (!silentBackgroundSync) {
+      setDistanceKm(null);
+      setDistanceMiles(null);
+      setDistanceMeters(null);
+      setBillableKm(null);
+      setDeliveryFee(0);
+      setDeliveryAvailable(false);
+      setDeliveryTierLabel(null);
+      setAvailabilityMessage(null);
+      setDurationText(null);
+      setRoutePolyline(null);
+      setDeliveryStatus('error');
+      setDeliveryError(errMsg);
+      if (isNetworkErr) {
+        setGpsAutoCheckIssue('NETWORK_ERROR');
+      }
+    } else {
+      setDeliveryStatus('calculated');
+      setDeliveryError(null);
     }
+    setIsLocationChecking(false);
     return {
       ok: false,
       latitude: coords.latitude,
@@ -636,11 +680,16 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const isAvail = true;
         const resolvedBillableKm =
           typeof data.billable_km === 'number' ? data.billable_km : data.distance_km;
-        const resolvedRate = typeof data.rate_per_km === 'number' ? data.rate_per_km : 7;
+        const resolvedRate =
+          typeof data.rate_per_km === 'number' && data.rate_per_km > 0 ? data.rate_per_km : 7;
         const fee =
           typeof data.delivery_charge === 'number'
             ? data.delivery_charge
-            : Math.round(data.distance_km * resolvedRate);
+            : typeof data.delivery_fee === 'number'
+            ? data.delivery_fee
+            : data.distance_km > 0
+            ? Math.max(1, Math.round(data.distance_km * resolvedRate))
+            : 0;
         const polylineVal = typeof data.polyline === 'string' && data.polyline.trim() ? data.polyline : null;
 
         setDistanceKm(data.distance_km);
@@ -753,23 +802,28 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setConfirmedAddress((prev) => (prev === gateDetectedAddress ? prev : gateDetectedAddress));
     }
 
-    if (gateDistanceKm !== null && deliveryStatus === 'idle') {
-      setDistanceKm(gateDistanceKm);
-      setBillableKm(gateDistanceKm);
-      setRatePerKm(gateRatePerKm || DELIVERY_RATE_PER_KM);
+    const hasGateDistance = gateDistanceKm !== null;
+    if (hasGateDistance) {
+      setDistanceKm((prev) => (prev === null ? gateDistanceKm : prev));
+      setBillableKm((prev) => (prev === null ? gateDistanceKm : prev));
+      setRatePerKm((prev) => prev || gateRatePerKm || DELIVERY_RATE_PER_KM);
       setDeliveryAvailable(true);
-      setDeliveryFee(gateDeliveryCharge);
+      setDeliveryFee((prev) => (deliveryStatus === 'idle' ? gateDeliveryCharge : prev));
       setAvailabilityMessage(null);
+      if (deliveryStatus === 'idle') {
+        setDeliveryStatus('calculated');
+      }
     }
 
-    const coordKey = `${gateLat.toFixed(6)},${gateLng.toFixed(6)}`;
+    // Group nearby jitter within ~100m so minor GPS drift never triggers redundant distance reloads
+    const coordKey = `${gateLat.toFixed(3)},${gateLng.toFixed(3)}`;
     if (lastSyncedGateCoordsRef.current === coordKey) return;
     lastSyncedGateCoordsRef.current = coordKey;
 
     setUserCoords((prev) =>
       prev &&
-      prev.latitude.toFixed(6) === gateLat.toFixed(6) &&
-      prev.longitude.toFixed(6) === gateLng.toFixed(6)
+      prev.latitude.toFixed(4) === gateLat.toFixed(4) &&
+      prev.longitude.toFixed(4) === gateLng.toFixed(4)
         ? prev
         : {
             latitude: gateLat,
@@ -787,7 +841,7 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
         accuracy: gateAccuracy ?? undefined,
       },
       gateDetectedAddress || undefined,
-      { confirmImmediately: true }
+      { confirmImmediately: true, silentBackgroundSync: hasGateDistance }
     );
   }, [
     isGateLocationEnabled,
@@ -797,12 +851,8 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     gateDistanceKm,
     gateDeliveryCharge,
     gateDetectedAddress,
-    gateWithinRadius,
     gateRatePerKm,
-    gateMaxRadiusKm,
     locationSource,
-    locationT,
-    deliveryStatus,
     updateUserLocation,
   ]);
 
@@ -934,10 +984,172 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const clearCart = () => {
     setCart([]);
+    setAppliedCoupon(null);
+    setCouponError(null);
   };
 
   const hasSoldOutItems = cart.some((item) => item.food_item.is_available === false);
   const subtotal = cart.reduce((sum, item) => sum + item.food_item.price * item.quantity, 0);
+
+  const computeDiscountFromCoupon = useCallback((coupon: AppliedCouponInfo | null, currentSubtotal: number): number => {
+    if (!coupon || currentSubtotal <= 0) return 0;
+    const minOrder = Number(coupon.min_order_value || 0);
+    if (currentSubtotal < minOrder) return 0;
+    const val = Number(coupon.discount_value || 0);
+    const maxCap = Number(coupon.max_discount_cap || 0);
+    if (coupon.offer_type === 'fixed' || coupon.offer_type === 'flat' || coupon.offer_type === 'flat_discount') {
+      return Math.min(currentSubtotal, Math.max(0, Math.round(val)));
+    }
+    if (coupon.offer_type === 'percentage' || coupon.offer_type === 'percentage_discount') {
+      let computed = Math.round((currentSubtotal * Math.max(0, val)) / 100);
+      if (maxCap > 0) computed = Math.min(computed, maxCap);
+      return Math.min(currentSubtotal, computed);
+    }
+    return 0;
+  }, []);
+
+  const discountAmount = computeDiscountFromCoupon(appliedCoupon, subtotal);
+
+  // Automatically remove any applied coupon if removing/decrementing items drops subtotal below its minimum order value
+  useEffect(() => {
+    if (!appliedCoupon) return;
+    if (subtotal <= 0) {
+      setAppliedCoupon(null);
+      setCouponError(null);
+      return;
+    }
+    const minOrder = Number(appliedCoupon.min_order_value || 0);
+    if (minOrder > 0 && subtotal < minOrder) {
+      const removedCode = appliedCoupon.code;
+      const shortBy = Math.max(1, Math.ceil(minOrder - subtotal));
+      setAppliedCoupon(null);
+      setCouponError(
+        `Coupon "${removedCode}" removed: minimum food order of ₹${minOrder} required (add ₹${shortBy} more to apply).`
+      );
+    }
+  }, [subtotal, appliedCoupon]);
+
+  const applyCouponCode = useCallback(async (rawCode: string, options?: { silent?: boolean }): Promise<boolean> => {
+    const cleanCode = String(rawCode || '').trim().toUpperCase();
+    if (!cleanCode) {
+      if (!options?.silent) setCouponError('Please enter a coupon code.');
+      return false;
+    }
+    if (subtotal <= 0) {
+      if (!options?.silent) setCouponError('Please add food items to your bag before applying a coupon.');
+      return false;
+    }
+
+    setValidatingCoupon(true);
+    if (!options?.silent) setCouponError(null);
+
+    try {
+      const resp = await fetch('/api/coupons/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: cleanCode, subtotal }),
+      });
+
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = await resp.json();
+        if (resp.ok && data?.valid) {
+          const nextCoupon: AppliedCouponInfo = {
+            code: String(data.code || cleanCode).toUpperCase(),
+            coupon_kind: data.coupon_kind === 'birthday' ? 'birthday' : 'promo',
+            offer_type: data.offer_type || 'percentage',
+            discount_value: Number(data.discount_value || 0),
+            min_order_value: Number(data.min_order_value || 0),
+            max_discount_cap: Number(data.max_discount_cap || 0),
+            discount_amount: Number(data.discount_amount || 0),
+            free_item_name: data.free_item_name || undefined,
+            valid_until: data.valid_until || undefined,
+            description: data.description || 'Special Offer Applied',
+          };
+          setAppliedCoupon(nextCoupon);
+          setCouponError(null);
+          return true;
+        }
+        if (!options?.silent) {
+          setCouponError(data?.error || 'Invalid or expired coupon code.');
+        }
+        setAppliedCoupon(null);
+        return false;
+      }
+
+      // Static host fallback via Supabase directly
+      const { getCustomerSupabaseClient } = await import('../lib/supabaseClient');
+      const { supabase: fallbackSupabase } = await import('../supabaseClient');
+      const client = (await getCustomerSupabaseClient()) || fallbackSupabase;
+      if (client) {
+        const { data: promoRow } = await client
+          .from('promo_coupons')
+          .select('*')
+          .eq('code', cleanCode)
+          .maybeSingle();
+
+        const todayIST = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Kolkata',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(new Date());
+
+        if (promoRow) {
+          if (promoRow.status !== 'active') {
+            if (!options?.silent) setCouponError(`Coupon "${cleanCode}" is currently ${promoRow.status}.`);
+            setAppliedCoupon(null);
+            return false;
+          }
+          if (promoRow.valid_until && String(promoRow.valid_until).slice(0, 10) < todayIST) {
+            if (!options?.silent) setCouponError(`Coupon "${cleanCode}" expired on ${promoRow.valid_until}.`);
+            setAppliedCoupon(null);
+            return false;
+          }
+          const minOrder = Number(promoRow.min_order_value || 0);
+          if (subtotal < minOrder) {
+            if (!options?.silent) setCouponError(`Minimum food order of ₹${minOrder} required for "${cleanCode}".`);
+            setAppliedCoupon(null);
+            return false;
+          }
+          const info: AppliedCouponInfo = {
+            code: String(promoRow.code).toUpperCase(),
+            coupon_kind: 'promo',
+            offer_type: promoRow.offer_type === 'fixed' ? 'fixed' : 'percentage',
+            discount_value: Number(promoRow.discount_value || 0),
+            min_order_value: minOrder,
+            max_discount_cap: Number(promoRow.max_discount_cap || 0),
+            discount_amount: 0,
+            valid_until: String(promoRow.valid_until || ''),
+            description:
+              promoRow.description ||
+              (promoRow.offer_type === 'fixed'
+                ? `₹${promoRow.discount_value} Flat OFF`
+                : `${promoRow.discount_value}% OFF`),
+          };
+          info.discount_amount = computeDiscountFromCoupon(info, subtotal);
+          setAppliedCoupon(info);
+          setCouponError(null);
+          return true;
+        }
+      }
+
+      if (!options?.silent) setCouponError('Invalid or expired coupon code.');
+      setAppliedCoupon(null);
+      return false;
+    } catch (err: any) {
+      if (!options?.silent) setCouponError(err?.message || 'Unable to verify coupon right now.');
+      return false;
+    } finally {
+      setValidatingCoupon(false);
+    }
+  }, [subtotal, computeDiscountFromCoupon]);
+
+  const removeCoupon = useCallback(() => {
+    setAppliedCoupon(null);
+    setCouponError(null);
+  }, []);
+
   const useGateFallback =
     locationSource === 'gps' &&
     isGateLocationEnabled &&
@@ -958,11 +1170,19 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     subtotal === 0 || !effectiveDeliveryAvailable
       ? 0
       : deliveryStatus === 'calculated'
-      ? deliveryFee
+      ? deliveryFee > 0
+        ? deliveryFee
+        : effectiveDistanceKm !== null && effectiveDistanceKm > 0
+        ? Math.max(1, Math.round(effectiveDistanceKm * (ratePerKm > 0 ? ratePerKm : DELIVERY_RATE_PER_KM)))
+        : 0
       : useGateFallback && gateWithinRadius && gateDistanceKm !== null
-      ? gateDeliveryCharge
+      ? gateDeliveryCharge > 0
+        ? gateDeliveryCharge
+        : gateDistanceKm > 0
+        ? Math.max(1, Math.round(gateDistanceKm * DELIVERY_RATE_PER_KM))
+        : 0
       : 0;
-  const finalTotal = subtotal + calculatedDeliveryFee;
+  const finalTotal = Math.max(0, subtotal - discountAmount) + calculatedDeliveryFee;
   const totalCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   return (
@@ -1016,6 +1236,14 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
         clearDeliveryCalculation,
         isLocationModalOpen,
         setIsLocationModalOpen,
+        appliedCoupon,
+        couponError,
+        validatingCoupon,
+        discountAmount,
+        applyCouponCode,
+        removeCoupon,
+        setAppliedCouponDirect: setAppliedCoupon,
+        setCouponErrorDirect: setCouponError,
         finalTotal,
         totalCount,
         isCartOpen,

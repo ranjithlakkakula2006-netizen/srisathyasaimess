@@ -1,25 +1,19 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useCustomerAuth } from '../context/CustomerAuthContext';
 import {
-  getMaxDobForMinAge,
   normalizePhone10,
   validateDateOfBirth,
-  validateEmailAddress,
   validateFirstName,
   validatePhone10Digits,
 } from '../utils/validation';
 import {
   X,
-  ShieldCheck,
   AlertCircle,
   Loader2,
   User,
   Calendar,
   Phone,
-  Mail,
-  Lock,
   ArrowRight,
-  Info,
 } from 'lucide-react';
 
 function formatDobDDMMYYYY(isoDate?: string): string {
@@ -38,36 +32,28 @@ export const CustomerAuthModal: React.FC = () => {
     authModalTab,
     authModalStep,
     closeAuthModal,
-    startGoogleOAuthLogin,
     registerWithGoogle,
     quickSignInWithDetails,
-    logout,
   } = useCustomerAuth();
 
   const [loading, setLoading] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [returningLoginMode, setReturningLoginMode] = useState(false);
 
-  // 4 Required Registration Fields
+  // Registration & Sign-In Fields (No Email ID required)
   const [firstName, setFirstName] = useState('');
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
-  const [emailId, setEmailId] = useState('');
 
   const firstNameInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Sync prefilled details when customer returns from Google OAuth or opens incomplete profile
   useEffect(() => {
     if (!isAuthModalOpen) return;
 
     setError(null);
-    setInfoNotice(null);
-    setReturningLoginMode(authModalTab === 'login' && !customer?.email);
+    setReturningLoginMode(authModalTab === 'login' && authModalStep !== 'register_profile');
 
     if (customer) {
-      setEmailId(customer.email || '');
       setFirstName((prev) => prev || customer.full_name || '');
       const existingPhone = normalizePhone10(customer.whatsapp_number || customer.phone);
       setPhoneNumber((prev) => prev || existingPhone);
@@ -76,7 +62,6 @@ export const CustomerAuthModal: React.FC = () => {
       setFirstName('');
       setDateOfBirth('');
       setPhoneNumber('');
-      setEmailId('');
     }
   }, [isAuthModalOpen, authModalTab, authModalStep, customer]);
 
@@ -84,40 +69,27 @@ export const CustomerAuthModal: React.FC = () => {
   useEffect(() => {
     if (isAuthModalOpen && isAuthenticated && isProfileComplete) {
       setError(null);
-      setInfoNotice(null);
       setLoading(false);
-      setGoogleLoading(false);
       closeAuthModal();
     }
   }, [isAuthModalOpen, isAuthenticated, isProfileComplete, closeAuthModal]);
 
   if (!isAuthModalOpen) return null;
 
-  const isEmailLockedByGoogle = Boolean(customer?.email);
-  const displayEmail = customer?.email || emailId;
-
   const resetAndClose = () => {
     setError(null);
-    setInfoNotice(null);
     setReturningLoginMode(false);
     setLoading(false);
-    setGoogleLoading(false);
     closeAuthModal();
   };
 
   const handleContinueSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    setInfoNotice(null);
 
-    const emailCheck = validateEmailAddress(customer?.email || emailId);
     const phoneCheck = validatePhone10Digits(phoneNumber);
 
-    if (returningLoginMode && !isEmailLockedByGoogle) {
-      if (!emailCheck.valid) {
-        setError(emailCheck.error || 'Please enter your registered Email ID.');
-        return;
-      }
+    if (returningLoginMode) {
       if (!phoneCheck.valid) {
         setError(phoneCheck.error || 'Please enter your registered 10-digit phone number.');
         return;
@@ -126,7 +98,6 @@ export const CustomerAuthModal: React.FC = () => {
       setLoading(true);
       try {
         const res = await quickSignInWithDetails({
-          email: emailCheck.value,
           whatsapp_number: phoneCheck.value,
         });
         if (!res.success) {
@@ -142,7 +113,7 @@ export const CustomerAuthModal: React.FC = () => {
       return;
     }
 
-    // Validate all 4 required fields
+    // Validate First Name, Date of Birth, and 10-digit Phone Number
     const nameCheck = validateFirstName(firstName);
     if (!nameCheck.valid) {
       setError(nameCheck.error || 'First Name is required (minimum 2 characters).');
@@ -160,15 +131,9 @@ export const CustomerAuthModal: React.FC = () => {
       return;
     }
 
-    if (!emailCheck.valid) {
-      setError(emailCheck.error || 'Please enter a valid Email ID (e.g. name@gmail.com).');
-      return;
-    }
-
     setLoading(true);
     try {
       const res = await registerWithGoogle({
-        email: emailCheck.value,
         full_name: nameCheck.value,
         date_of_birth: dobCheck.value,
         whatsapp_number: phoneCheck.value,
@@ -185,51 +150,6 @@ export const CustomerAuthModal: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleGoogleSignInClick = async () => {
-    setError(null);
-    setInfoNotice(null);
-    setGoogleLoading(true);
-
-    try {
-      const res = await startGoogleOAuthLogin();
-
-      if (!res.success) {
-        setError(res.error || 'Unable to connect to Google Sign-In. Please complete the form above.');
-        setGoogleLoading(false);
-        return;
-      }
-
-      if (res.direct_registration_required) {
-        setReturningLoginMode(false);
-        setInfoNotice('Enter your First Name, Date of Birth, Phone Number, and Email ID above and click Continue.');
-        setGoogleLoading(false);
-        setTimeout(() => firstNameInputRef.current?.focus(), 60);
-        return;
-      }
-
-      if (res.opened_external_tab) {
-        setInfoNotice(
-          'Google account chooser opened in a new tab. Select your Gmail account to prefill your email and continue.'
-        );
-        setGoogleLoading(false);
-        return;
-      }
-    } catch (err: any) {
-      setError(err?.message || 'Google Sign-In encountered an error.');
-      setGoogleLoading(false);
-    }
-  };
-
-  const handleSwitchGoogleAccount = async () => {
-    setError(null);
-    setInfoNotice(null);
-    await logout();
-    setFirstName('');
-    setDateOfBirth('');
-    setPhoneNumber('');
-    setEmailId('');
   };
 
   return (
@@ -309,41 +229,37 @@ export const CustomerAuthModal: React.FC = () => {
           </div>
         </div>
 
-        {/* Mode Switcher Tabs for Unauthenticated Users (Sign In vs Create Account) */}
-        {!isEmailLockedByGoogle && (
-          <div className="grid grid-cols-2 gap-1.5 p-1 mt-4 bg-slate-100 rounded-xl border border-slate-200">
-            <button
-              type="button"
-              onClick={() => {
-                setError(null);
-                setInfoNotice(null);
-                setReturningLoginMode(true);
-              }}
-              className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                returningLoginMode
-                  ? 'bg-white text-[#0F2744] shadow-xs border border-slate-200'
-                  : 'text-slate-600 hover:text-[#0F2744]'
-              }`}
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setError(null);
-                setInfoNotice(null);
-                setReturningLoginMode(false);
-              }}
-              className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                !returningLoginMode
-                  ? 'bg-white text-[#0F2744] shadow-xs border border-slate-200'
-                  : 'text-slate-600 hover:text-[#0F2744]'
-              }`}
-            >
-              Create Account
-            </button>
-          </div>
-        )}
+        {/* Mode Switcher Tabs (Sign In vs Create Account) */}
+        <div className="grid grid-cols-2 gap-1.5 p-1 mt-4 bg-slate-100 rounded-xl border border-slate-200">
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setReturningLoginMode(true);
+            }}
+            className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+              returningLoginMode
+                ? 'bg-white text-[#0F2744] shadow-xs border border-slate-200'
+                : 'text-slate-600 hover:text-[#0F2744]'
+            }`}
+          >
+            Sign In
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setReturningLoginMode(false);
+            }}
+            className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+              !returningLoginMode
+                ? 'bg-white text-[#0F2744] shadow-xs border border-slate-200'
+                : 'text-slate-600 hover:text-[#0F2744]'
+            }`}
+          >
+            Create Account
+          </button>
+        </div>
 
         {/* Heading & Subtitle */}
         <div className="text-center mt-3.5 mb-4">
@@ -351,10 +267,8 @@ export const CustomerAuthModal: React.FC = () => {
             {returningLoginMode ? 'Welcome Back' : 'Create Your Account'}
           </h2>
           <p className="text-xs sm:text-sm text-slate-600 mt-1">
-            {isEmailLockedByGoogle
-              ? 'Google email retrieved! Complete the details below to continue.'
-              : returningLoginMode
-              ? 'Enter your registered Email ID and Mobile Number to restore your profile'
+            {returningLoginMode
+              ? 'Enter your registered 10-digit Mobile Number to sign in'
               : 'Enter your details once — you will stay signed in permanently'}
           </p>
         </div>
@@ -367,15 +281,7 @@ export const CustomerAuthModal: React.FC = () => {
           </div>
         )}
 
-        {/* Info Notice */}
-        {infoNotice && !error && (
-          <div className="mb-3.5 p-3 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-800 flex items-start gap-2">
-            <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
-            <span>{infoNotice}</span>
-          </div>
-        )}
-
-        {/* Registration Form */}
+        {/* Registration / Sign-In Form */}
         <form onSubmit={handleContinueSubmit} noValidate className="space-y-3">
           {/* 1. First Name */}
           {!returningLoginMode && (
@@ -464,50 +370,7 @@ export const CustomerAuthModal: React.FC = () => {
             </div>
           </div>
 
-          {/* 4. Email ID */}
-          <div className="flex items-center gap-3 px-3.5 py-2.5 bg-white border border-slate-300 focus-within:border-[#F97316] focus-within:ring-2 focus-within:ring-orange-100 rounded-xl transition-all">
-            <Mail className="w-5 h-5 text-slate-600 shrink-0" />
-            <div className="flex-1 min-w-0">
-              <label
-                htmlFor="reg-email"
-                className="flex items-center justify-between text-xs font-bold text-[#0F2744] leading-tight"
-              >
-                <span>
-                  Email ID <span className="text-red-500">*</span>
-                </span>
-                {isEmailLockedByGoogle && (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600">
-                    <ShieldCheck className="w-3 h-3" />
-                    <span>Google Verified</span>
-                  </span>
-                )}
-              </label>
-              <div className="relative pt-0.5">
-                <input
-                  id="reg-email"
-                  type="email"
-                  required
-                  readOnly={isEmailLockedByGoogle}
-                  autoComplete="email"
-                  placeholder="Enter your email address"
-                  value={displayEmail}
-                  onChange={(e) => {
-                    if (!isEmailLockedByGoogle) setEmailId(e.target.value);
-                  }}
-                  className={`w-full text-sm bg-transparent outline-hidden ${
-                    isEmailLockedByGoogle
-                      ? 'text-slate-600 pr-5 cursor-not-allowed'
-                      : 'text-slate-900 placeholder:text-slate-400'
-                  }`}
-                />
-                {isEmailLockedByGoogle && (
-                  <Lock className="w-3.5 h-3.5 text-slate-400 absolute right-0 top-1/2 -translate-y-1/2" />
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Orange Continue Button */}
+          {/* Orange Continue / Sign In Button */}
           <button
             type="submit"
             disabled={loading}
@@ -524,74 +387,20 @@ export const CustomerAuthModal: React.FC = () => {
           </button>
         </form>
 
-        {/* Divider + Sign in with Google / Switch Account */}
-        {!isEmailLockedByGoogle ? (
-          <>
-            <div className="relative flex items-center justify-center my-4">
-              <div className="border-t border-slate-200 w-full" />
-              <span className="px-2.5 py-0.5 bg-white border border-slate-200 rounded-full text-xs text-slate-500 font-medium absolute">
-                or
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleGoogleSignInClick}
-              disabled={googleLoading || loading}
-              className="w-full min-h-[46px] py-2.5 px-4 bg-white hover:bg-slate-50 text-[#0F2744] font-semibold text-sm rounded-xl border border-slate-300 hover:border-blue-500 shadow-xs transition-all flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60 active:scale-[0.99]"
-            >
-              {googleLoading ? (
-                <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
-              ) : (
-                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                  />
-                </svg>
-              )}
-              <span>Sign in with Google</span>
-            </button>
-
-            <div className="mt-3 text-center">
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setInfoNotice(null);
-                  setReturningLoginMode((prev) => !prev);
-                }}
-                className="text-xs font-semibold text-blue-700 hover:text-[#EA580C] hover:underline cursor-pointer transition-colors"
-              >
-                {returningLoginMode
-                  ? 'New customer? Create Your Account'
-                  : 'Already registered? Quick Sign In'}
-              </button>
-            </div>
-          </>
-        ) : (
-          <div className="mt-4 text-center">
-            <button
-              type="button"
-              onClick={handleSwitchGoogleAccount}
-              className="text-xs font-semibold text-blue-700 hover:text-[#EA580C] hover:underline cursor-pointer transition-colors"
-            >
-              Use a different Google account
-            </button>
-          </div>
-        )}
+        <div className="mt-4 text-center">
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setReturningLoginMode((prev) => !prev);
+            }}
+            className="text-xs font-semibold text-blue-700 hover:text-[#EA580C] hover:underline cursor-pointer transition-colors"
+          >
+            {returningLoginMode
+              ? 'New customer? Create Your Account'
+              : 'Already registered? Quick Sign In'}
+          </button>
+        </div>
       </div>
     </div>
   );

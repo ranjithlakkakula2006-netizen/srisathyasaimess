@@ -20,6 +20,33 @@ export function generateUuid(): string {
   });
 }
 
+export function generateUniqueOrderNumber(): string {
+  const tsPart = String(Date.now()).slice(-4);
+  let randNum = Math.floor(100 + Math.random() * 900);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    randNum = 100 + (buf[0] % 900);
+  }
+  return `SSM-${tsPart}${randNum}`;
+}
+
+let cachedFoodItemsResult: { data: FoodItem[]; expiresAt: number } | null = null;
+let inFlightFoodItemsPromise: Promise<FoodItem[]> | null = null;
+let cachedCategoriesResult: { data: FoodCategory[]; expiresAt: number } | null = null;
+let inFlightCategoriesPromise: Promise<FoodCategory[]> | null = null;
+const cachedReviewsByScope = new Map<string, { data: OrderReview[]; expiresAt: number }>();
+const inFlightReviewsByScope = new Map<string, Promise<OrderReview[]>>();
+
+export function invalidateClientMenuCache(): void {
+  cachedFoodItemsResult = null;
+  cachedCategoriesResult = null;
+}
+
+export function invalidateClientReviewsCache(): void {
+  cachedReviewsByScope.clear();
+}
+
 const FOOD_ITEM_NAME_MAP = new Map<string, string>(
   INITIAL_FOOD_ITEMS.map((item) => [item.id, item.name])
 );
@@ -112,83 +139,100 @@ async function getWriteSupabaseClient() {
 // 1. FOOD MENU ITEMS (CRUD)
 // -----------------------------------------------------------------------------
 
-export async function loadFoodItems(): Promise<FoodItem[]> {
+export async function loadFoodItems(options?: { forceRefresh?: boolean }): Promise<FoodItem[]> {
   if (!supabase) return [];
 
-  const itemMap = new Map<string, FoodItem>();
-  try {
-    const { data: foodData, error: foodErr } = await supabase
-      .from('food_items')
-      .select('*')
-      .order('display_order', { ascending: true });
-
-    if (!foodErr && Array.isArray(foodData)) {
-      for (const row of foodData as FoodItem[]) {
-        itemMap.set(row.id, {
-          ...row,
-          image_url: resolveFoodImageUrl(row.image_url, row.name, row.category_name),
-          price: Number(row.price),
-          is_available: row.is_available !== false,
-          is_veg: Boolean(row.is_veg),
-        });
-      }
-    }
-  } catch (err) {
-    console.warn('[Supabase] Could not load food_items:', err);
+  if (!options?.forceRefresh && cachedFoodItemsResult && cachedFoodItemsResult.expiresAt > Date.now()) {
+    return cachedFoodItemsResult.data;
+  }
+  if (inFlightFoodItemsPromise) {
+    return inFlightFoodItemsPromise;
   }
 
-  try {
-    const { data: menuData, error: menuErr } = await supabase
-      .from('menu_items')
-      .select('*')
-      .order('created_at', { ascending: true });
+  inFlightFoodItemsPromise = (async () => {
+    const itemMap = new Map<string, FoodItem>();
+    try {
+      const { data: foodData, error: foodErr } = await supabase
+        .from('food_items')
+        .select('*')
+        .order('display_order', { ascending: true });
 
-    if (!menuErr && Array.isArray(menuData)) {
-      for (const row of menuData as any[]) {
-        const existing = itemMap.get(row.id);
-        if (existing) {
-          const miUpdated = Date.parse(row.updated_at || '') || 0;
-          const fiUpdated = Date.parse(existing.updated_at || '') || 0;
-          if (miUpdated > fiUpdated) {
-            itemMap.set(row.id, {
-              ...existing,
-              name: row.name || existing.name,
-              description: row.description ?? existing.description,
-              price: parseFloat(row.price) || existing.price,
-              image_url: resolveFoodImageUrl(
-                row.image_url || existing.image_url,
-                row.name || existing.name,
-                row.category || existing.category_name
-              ),
-              category_name: row.category || existing.category_name,
-              is_available:
-                row.available !== undefined ? Boolean(row.available) : existing.is_available,
-              updated_at: row.updated_at,
-            });
-          }
-        } else {
+      if (!foodErr && Array.isArray(foodData)) {
+        for (const row of foodData as FoodItem[]) {
           itemMap.set(row.id, {
-            id: row.id,
-            name: row.name,
-            description: row.description || '',
-            price: parseFloat(row.price),
-            image_url: resolveFoodImageUrl(row.image_url, row.name, row.category),
-            category_name: row.category || 'Curry',
-            category_id: row.category || 'Curry',
-            is_available: row.available !== undefined ? Boolean(row.available) : true,
+            ...row,
+            image_url: resolveFoodImageUrl(row.image_url, row.name, row.category_name),
+            price: Number(row.price),
+            is_available: row.is_available !== false,
             is_veg: Boolean(row.is_veg),
-            display_order: itemMap.size + 1,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
           });
         }
       }
+    } catch (err) {
+      console.warn('[Supabase] Could not load food_items:', err);
     }
-  } catch {
-    // Ignore secondary table read failure
-  }
 
-  return Array.from(itemMap.values());
+    try {
+      const { data: menuData, error: menuErr } = await supabase
+        .from('menu_items')
+        .select('*')
+        .order('created_at', { ascending: true });
+
+      if (!menuErr && Array.isArray(menuData)) {
+        for (const row of menuData as any[]) {
+          const existing = itemMap.get(row.id);
+          if (existing) {
+            const miUpdated = Date.parse(row.updated_at || '') || 0;
+            const fiUpdated = Date.parse(existing.updated_at || '') || 0;
+            if (miUpdated > fiUpdated) {
+              itemMap.set(row.id, {
+                ...existing,
+                name: row.name || existing.name,
+                description: row.description ?? existing.description,
+                price: parseFloat(row.price) || existing.price,
+                image_url: resolveFoodImageUrl(
+                  row.image_url || existing.image_url,
+                  row.name || existing.name,
+                  row.category || existing.category_name
+                ),
+                category_name: row.category || existing.category_name,
+                is_available:
+                  row.available !== undefined ? Boolean(row.available) : existing.is_available,
+                updated_at: row.updated_at,
+              });
+            }
+          } else {
+            itemMap.set(row.id, {
+              id: row.id,
+              name: row.name,
+              description: row.description || '',
+              price: parseFloat(row.price),
+              image_url: resolveFoodImageUrl(row.image_url, row.name, row.category),
+              category_name: row.category || 'Curry',
+              category_id: row.category || 'Curry',
+              is_available: row.available !== undefined ? Boolean(row.available) : true,
+              is_veg: Boolean(row.is_veg),
+              display_order: itemMap.size + 1,
+              created_at: row.created_at,
+              updated_at: row.updated_at,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore secondary table read failure
+    }
+
+    const result = Array.from(itemMap.values());
+    if (result.length > 0) {
+      cachedFoodItemsResult = { data: result, expiresAt: Date.now() + 5000 };
+    }
+    return result;
+  })().finally(() => {
+    inFlightFoodItemsPromise = null;
+  });
+
+  return inFlightFoodItemsPromise;
 }
 
 export async function createFoodItem(
@@ -252,6 +296,7 @@ export async function createFoodItem(
   }
 
   const savedItem = (foodData as FoodItem) || (foodRow as FoodItem);
+  invalidateClientMenuCache();
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
@@ -346,6 +391,7 @@ export async function updateFoodItem(
   }
 
   const updatedItem = foodData as FoodItem;
+  invalidateClientMenuCache();
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
@@ -387,11 +433,11 @@ export async function deleteFoodItem(id: string, _adminToken?: string): Promise<
     client.storage.from('food-images').remove([oldStoragePath]).catch(() => {});
   }
 
+  invalidateClientMenuCache();
+
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
-      new CustomEvent('sai_mess_menu_updated', {
-        detail: { action: 'deleted', id },
-      })
+      new CustomEvent('sai_mess_menu_updated', { detail: { action: 'deleted', id } })
     );
   }
 
@@ -402,23 +448,40 @@ export async function deleteFoodItem(id: string, _adminToken?: string): Promise<
 // 2. FOOD CATEGORIES (CRUD)
 // -----------------------------------------------------------------------------
 
-export async function loadFoodCategories(): Promise<FoodCategory[]> {
+export async function loadFoodCategories(options?: { forceRefresh?: boolean }): Promise<FoodCategory[]> {
   if (!supabase) return [];
 
-  try {
-    const { data, error } = await supabase
-      .from('food_categories')
-      .select('*')
-      .order('display_order', { ascending: true });
-
-    if (!error && Array.isArray(data)) {
-      return data as FoodCategory[];
-    }
-  } catch (err) {
-    console.warn('[Supabase] Could not load food categories:', err);
+  if (!options?.forceRefresh && cachedCategoriesResult && cachedCategoriesResult.expiresAt > Date.now()) {
+    return cachedCategoriesResult.data;
+  }
+  if (inFlightCategoriesPromise) {
+    return inFlightCategoriesPromise;
   }
 
-  return [];
+  inFlightCategoriesPromise = (async () => {
+    try {
+      const { data, error } = await supabase
+        .from('food_categories')
+        .select('*')
+        .order('display_order', { ascending: true });
+
+      if (!error && Array.isArray(data)) {
+        const list = data as FoodCategory[];
+        if (list.length > 0) {
+          cachedCategoriesResult = { data: list, expiresAt: Date.now() + 5000 };
+        }
+        return list;
+      }
+    } catch (err) {
+      console.warn('[Supabase] Could not load food categories:', err);
+    }
+
+    return [];
+  })().finally(() => {
+    inFlightCategoriesPromise = null;
+  });
+
+  return inFlightCategoriesPromise;
 }
 
 export async function createFoodCategory(
@@ -448,6 +511,8 @@ export async function createFoodCategory(
     throw new Error(error?.message || 'Failed to create food category.');
   }
 
+  invalidateClientMenuCache();
+
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('sai_mess_menu_updated', { detail: { action: 'category_created' } }));
   }
@@ -458,6 +523,80 @@ export async function createFoodCategory(
 // -----------------------------------------------------------------------------
 // 3. ORDERS & ORDER ITEMS (CRUD)
 // -----------------------------------------------------------------------------
+
+export interface ServerOrderStatusOverride {
+  id: string;
+  order_number?: string;
+  order_status?: OrderStatus;
+  payment_status?: 'pending' | 'paid' | 'failed' | 'refunded';
+  payment_verified_at?: string;
+  updated_at: string;
+}
+
+function normalizeOrderNumKey(num?: string | null): string {
+  return String(num || '').trim().replace(/^#/, '').toUpperCase();
+}
+
+export async function fetchServerOrderStatusOverrides(
+  orders?: Array<Pick<Order, 'id' | 'order_number'>>
+): Promise<ServerOrderStatusOverride[]> {
+  if (typeof window === 'undefined') return [];
+  try {
+    const params = new URLSearchParams();
+    if (Array.isArray(orders) && orders.length > 0) {
+      const ids = Array.from(new Set(orders.map((o) => String(o.id || '').trim()).filter(Boolean)));
+      const nums = Array.from(
+        new Set(orders.map((o) => normalizeOrderNumKey(o.order_number)).filter(Boolean))
+      );
+      if (ids.length > 0) params.set('ids', ids.slice(0, 100).join(','));
+      if (nums.length > 0) params.set('orderNumbers', nums.slice(0, 100).join(','));
+    }
+    const qs = params.toString();
+    const url = `/api/orders/live-status${qs ? `?${qs}` : ''}`;
+    const resp = await fetch(url, { cache: 'no-store' });
+    const ct = resp.headers.get('content-type') || '';
+    if (!resp.ok || !ct.includes('application/json')) return [];
+    const json = await resp.json().catch(() => null);
+    return Array.isArray(json?.overrides) ? (json.overrides as ServerOrderStatusOverride[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function applyServerOrderStatusOverrides(orders: Order[]): Promise<Order[]> {
+  if (!Array.isArray(orders) || orders.length === 0) return orders;
+  const overrides = await fetchServerOrderStatusOverrides(orders);
+  if (overrides.length === 0) return orders;
+
+  const byId = new Map<string, ServerOrderStatusOverride>();
+  const byNumber = new Map<string, ServerOrderStatusOverride>();
+  for (const ov of overrides) {
+    if (ov.id) byId.set(String(ov.id).trim(), ov);
+    const numKey = normalizeOrderNumKey(ov.order_number);
+    if (numKey) byNumber.set(numKey, ov);
+  }
+
+  return orders.map((order) => {
+    const ov = byId.get(String(order.id || '').trim()) || byNumber.get(normalizeOrderNumKey(order.order_number));
+    if (!ov) return order;
+    const orderTs = Date.parse(order.updated_at || order.created_at || '') || 0;
+    const ovTs = Date.parse(ov.updated_at || '') || 0;
+    if (ovTs < orderTs) return order;
+    return {
+      ...order,
+      order_status: ov.order_status || order.order_status,
+      payment_status: ov.payment_status || order.payment_status,
+      ...(ov.payment_verified_at ? { payment_verified_at: ov.payment_verified_at } : {}),
+      updated_at: ov.updated_at || order.updated_at,
+    };
+  });
+}
+
+export async function applyServerOrderStatusOverride(order: Order | null): Promise<Order | null> {
+  if (!order) return null;
+  const [merged] = await applyServerOrderStatusOverrides([order]);
+  return merged || order;
+}
 
 export async function loadOrders(): Promise<Order[]> {
   const client = await getWriteSupabaseClient();
@@ -470,7 +609,8 @@ export async function loadOrders(): Promise<Order[]> {
       .order('created_at', { ascending: false });
 
     if (!error && Array.isArray(data)) {
-      return data.map(normalizeOrderRecord);
+      const normalized = data.map(normalizeOrderRecord);
+      return await applyServerOrderStatusOverrides(normalized);
     }
   } catch (err) {
     console.warn('[Supabase] Could not load orders:', err);
@@ -511,8 +651,7 @@ export async function createOrder(
   const authUserId = session?.user?.id || null;
   const orderId = generateUuid();
   const orderNumber =
-    (orderPayload as any).order_number ||
-    `SSM-${Math.floor(1000 + Math.random() * 9000)}`;
+    (orderPayload as any).order_number || generateUniqueOrderNumber();
   const now = new Date().toISOString();
 
   const distanceNote =
@@ -556,7 +695,7 @@ export async function createOrder(
     final_total: Number(orderPayload.final_total),
     payment_method: orderPayload.payment_method,
     payment_status: orderPayload.payment_status,
-    order_status: orderPayload.order_status || 'order_placed',
+    order_status: orderPayload.order_status || 'new',
     notes: combinedNotes,
     created_at: now,
     updated_at: now,
@@ -564,11 +703,44 @@ export async function createOrder(
 
   let payloadToInsert: Record<string, any> = { ...insertOrderRow };
   let orderErr: any = null;
+  let insertedOrderRow: Record<string, any> | null = null;
+  let transientRetries = 0;
 
-  for (let attempt = 0; attempt < 12; attempt++) {
-    const res = await client.from('orders').insert([payloadToInsert]);
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const res = authUserId
+      ? await client.from('orders').insert([payloadToInsert]).select('*').maybeSingle()
+      : await client.from('orders').insert([payloadToInsert]);
     orderErr = res.error;
-    if (!orderErr) break;
+    if (!orderErr) {
+      insertedOrderRow = (res.data as Record<string, any> | null) || null;
+      break;
+    }
+
+    if (authUserId && (orderErr.code === '42501' || /row-level security/i.test(String(orderErr.message || '')))) {
+      const plainRes = await client.from('orders').insert([payloadToInsert]);
+      orderErr = plainRes.error;
+      if (!orderErr) break;
+    }
+
+    const errMsg = String(orderErr.message || '');
+    // Handle unique constraint collisions (23505): return existing order on idempotency_key hit, or regenerate order_number
+    if (orderErr.code === '23505' || /duplicate key|unique constraint/i.test(errMsg)) {
+      const idempKeyVal = payloadToInsert.idempotency_key;
+      if (idempKeyVal && /idempotency/i.test(errMsg)) {
+        try {
+          const { data: existingDup } = await client
+            .from('orders')
+            .select('*, items:order_items(*)')
+            .eq('idempotency_key', idempKeyVal)
+            .maybeSingle();
+          if (existingDup) {
+            return normalizeOrderRecord(existingDup);
+          }
+        } catch {}
+      }
+      payloadToInsert.order_number = generateUniqueOrderNumber();
+      continue;
+    }
 
     const missingCol = extractMissingColumn(orderErr);
     if (missingCol) {
@@ -586,12 +758,14 @@ export async function createOrder(
       if (strippedAny) continue;
     }
 
-    const msg = String(orderErr.message || '');
-    if (
-      (orderErr.code === '23514' || /order_status/i.test(msg)) &&
-      payloadToInsert.order_status !== 'new'
-    ) {
-      payloadToInsert.order_status = 'new';
+    // Retry transient network/throttle/5xx spikes with jittered backoff
+    const isTransient =
+      transientRetries < 2 &&
+      /network|timeout|fetch|rate|429|502|503|504|temporar|connection/i.test(errMsg);
+    if (isTransient) {
+      transientRetries++;
+      const backoffMs = 250 * transientRetries + Math.floor(Math.random() * 250);
+      await new Promise((r) => setTimeout(r, backoffMs));
       continue;
     }
 
@@ -659,43 +833,415 @@ export async function createOrder(
 
   return normalizeOrderRecord({
     ...insertOrderRow,
-    order_status: payloadToInsert.order_status,
+    ...(insertedOrderRow || {}),
+    order_status: insertedOrderRow?.order_status || payloadToInsert.order_status || 'new',
     items: fullOrderItems,
   });
+}
+
+async function getOwnerAccessToken(): Promise<string | null> {
+  try {
+    const owner = await getOwnerSupabaseClient();
+    if (owner) {
+      const {
+        data: { session },
+      } = await owner.auth.getSession();
+      if (session?.access_token) return session.access_token;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('sai_mess_admin_token');
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function updateOrderStatusDetailed(
+  orderId: string,
+  status: OrderStatus,
+  orderNumber?: string
+): Promise<{ ok: boolean; error?: string; order_status?: OrderStatus }> {
+  const now = new Date().toISOString();
+  let supabaseOk = false;
+  let supabaseErrorMsg = '';
+
+  const client = await getWriteSupabaseClient();
+  if (client) {
+    try {
+      let { data, error } = await client
+        .from('orders')
+        .update({ order_status: status, updated_at: now })
+        .eq('id', orderId)
+        .select('id, order_status')
+        .maybeSingle();
+
+      if (error && /updated_at/i.test(String(error.message || ''))) {
+        const retry = await client
+          .from('orders')
+          .update({ order_status: status })
+          .eq('id', orderId)
+          .select('id, order_status')
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (error) {
+        supabaseErrorMsg = error.message || '';
+      } else if (data) {
+        supabaseOk = true;
+      }
+    } catch (err: any) {
+      supabaseErrorMsg = err?.message || '';
+    }
+  }
+
+  let backendOk = false;
+  let backendErrorMsg = '';
+  const ownerToken = await getOwnerAccessToken();
+
+  if (ownerToken) {
+    try {
+      const resp = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          order_status: status,
+          ...(orderNumber ? { order_number: orderNumber } : {}),
+        }),
+      });
+      const ct = resp.headers.get('content-type') || '';
+      if (resp.ok && ct.includes('application/json')) {
+        backendOk = true;
+      } else if (ct.includes('application/json')) {
+        const errJson = await resp.json().catch(() => null);
+        if (errJson?.error) backendErrorMsg = errJson.error;
+      }
+    } catch {
+      // ignore if Express backend unavailable
+    }
+
+    if (!supabaseOk && !backendOk) {
+      try {
+        const fnResp = await fetch('/.netlify/functions/order-status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify({
+            order_id: orderId,
+            order_status: status,
+            ...(orderNumber ? { order_number: orderNumber } : {}),
+          }),
+        });
+        const ct = fnResp.headers.get('content-type') || '';
+        if (fnResp.ok && ct.includes('application/json')) {
+          backendOk = true;
+        } else if (ct.includes('application/json')) {
+          const errJson = await fnResp.json().catch(() => null);
+          if (errJson?.error) backendErrorMsg = errJson.error;
+        }
+      } catch {
+        // ignore if Netlify function unavailable
+      }
+    }
+  }
+
+  if (!supabaseOk && !backendOk) {
+    return {
+      ok: false,
+      error:
+        backendErrorMsg ||
+        supabaseErrorMsg ||
+        'Order status update was blocked or order was not found. Please ensure you are signed in as the owner.',
+    };
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('sai_mess_order_status_updated', {
+        detail: {
+          id: orderId,
+          order_number: orderNumber,
+          order_status: status,
+          updated_at: now,
+        },
+      })
+    );
+  }
+
+  return { ok: true, order_status: status };
+}
+
+export async function updateOrderPaymentStatusDetailed(
+  orderId: string,
+  paymentStatus: 'pending' | 'paid' | 'failed' | 'refunded',
+  orderNumber?: string
+): Promise<{ ok: boolean; error?: string; payment_status?: string }> {
+  const now = new Date().toISOString();
+  const verifiedAt = paymentStatus === 'paid' ? now : undefined;
+  let supabaseOk = false;
+  let supabaseErrorMsg = '';
+
+  const client = await getWriteSupabaseClient();
+  if (client) {
+    try {
+      const updatePayload: Record<string, any> = {
+        payment_status: paymentStatus,
+        updated_at: now,
+        ...(verifiedAt ? { payment_verified_at: verifiedAt } : {}),
+      };
+
+      let { data, error } = await client
+        .from('orders')
+        .update(updatePayload)
+        .eq('id', orderId)
+        .select('id, payment_status')
+        .maybeSingle();
+
+      if (error && /updated_at|payment_verified_at/i.test(String(error.message || ''))) {
+        const retry = await client
+          .from('orders')
+          .update({ payment_status: paymentStatus })
+          .eq('id', orderId)
+          .select('id, payment_status')
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (error) supabaseErrorMsg = error.message || '';
+      else if (data) supabaseOk = true;
+    } catch (err: any) {
+      supabaseErrorMsg = err?.message || '';
+    }
+  }
+
+  let backendOk = false;
+  let backendErrorMsg = '';
+  const ownerToken = await getOwnerAccessToken();
+
+  if (ownerToken) {
+    try {
+      const resp = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          payment_status: paymentStatus,
+          ...(orderNumber ? { order_number: orderNumber } : {}),
+        }),
+      });
+      const ct = resp.headers.get('content-type') || '';
+      if (resp.ok && ct.includes('application/json')) {
+        backendOk = true;
+      } else if (ct.includes('application/json')) {
+        const errJson = await resp.json().catch(() => null);
+        if (errJson?.error) backendErrorMsg = errJson.error;
+      }
+    } catch {
+      // ignore
+    }
+
+    if (!supabaseOk && !backendOk) {
+      try {
+        const fnResp = await fetch('/.netlify/functions/order-status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify({
+            order_id: orderId,
+            payment_status: paymentStatus,
+            ...(orderNumber ? { order_number: orderNumber } : {}),
+          }),
+        });
+        if (fnResp.ok) backendOk = true;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (!supabaseOk && !backendOk) {
+    return {
+      ok: false,
+      error: backendErrorMsg || supabaseErrorMsg || 'Could not update payment status.',
+    };
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('sai_mess_order_status_updated', {
+        detail: {
+          id: orderId,
+          order_number: orderNumber,
+          payment_status: paymentStatus,
+          updated_at: now,
+        },
+      })
+    );
+  }
+
+  return { ok: true, payment_status: paymentStatus };
 }
 
 export async function updateOrderStatus(
   orderId: string,
   status: OrderStatus
 ): Promise<boolean> {
-  const client = await getWriteSupabaseClient();
-  if (!client) return false;
+  const res = await updateOrderStatusDetailed(orderId, status);
+  return res.ok;
+}
 
-  const now = new Date().toISOString();
-  const { error } = await client
-    .from('orders')
-    .update({ order_status: status, updated_at: now })
-    .eq('id', orderId);
+export async function fetchLiveOrderByNumberOrId(
+  orderNumber: string,
+  orderId?: string
+): Promise<Order | null> {
+  const client = await getCustomerSupabaseClient();
+  const cleanNum = String(orderNumber || '').trim().replace(/^#/, '');
 
-  if (!error) return true;
+  if (client) {
+    if (cleanNum) {
+      try {
+        const { data: rpcData, error: rpcErr } = await client.rpc('lookup_orders_by_query', {
+          p_query: cleanNum,
+        });
+        if (!rpcErr && Array.isArray(rpcData)) {
+          const matched = rpcData.find(
+            (o: any) =>
+              (orderId && o.id === orderId) ||
+              String(o.order_number || '').toUpperCase() === cleanNum.toUpperCase()
+          );
+          if (matched) {
+            return await applyServerOrderStatusOverride(normalizeOrderRecord(matched));
+          }
+        }
+      } catch {
+        // Fall back to direct select
+      }
+    }
 
-  if (error.code === '23514' || /order_status/i.test(error.message || '')) {
-    const legacyStatus: OrderStatus | null =
-      status === 'order_placed'
-        ? 'new'
-        : status === 'order_confirmed'
-          ? 'confirmed'
-          : null;
-    if (legacyStatus) {
-      const retry = await client
-        .from('orders')
-        .update({ order_status: legacyStatus, updated_at: now })
-        .eq('id', orderId);
-      return !retry.error;
+    try {
+      let query = client.from('orders').select('*, items:order_items(*)');
+      if (orderId) {
+        query = query.eq('id', orderId);
+      } else if (cleanNum) {
+        query = query.eq('order_number', cleanNum);
+      } else {
+        query = null as any;
+      }
+      if (query) {
+        const { data, error } = await query.maybeSingle();
+        if (!error && data) {
+          return await applyServerOrderStatusOverride(normalizeOrderRecord(data));
+        }
+      }
+    } catch {
+      // Non-fatal
     }
   }
 
-  return false;
+  try {
+    const lookupKey = orderId || cleanNum;
+    if (lookupKey) {
+      const resp = await fetch(`/api/orders/${encodeURIComponent(lookupKey)}`, { cache: 'no-store' });
+      const ct = resp.headers.get('content-type') || '';
+      if (resp.ok && ct.includes('application/json')) {
+        const data = await resp.json().catch(() => null);
+        if (data?.id) {
+          return await applyServerOrderStatusOverride(normalizeOrderRecord(data));
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return null;
+}
+
+export async function fetchLatestActiveOrderForCustomer(params: {
+  customerId?: string;
+  authUserId?: string;
+  phone?: string;
+  email?: string;
+}): Promise<Order | null> {
+  const client = await getCustomerSupabaseClient();
+  if (!client) return null;
+
+  const cleanPhone = String(params.phone || '').replace(/\D/g, '').slice(-10);
+  const activeStatuses: OrderStatus[] = ['new', 'confirmed', 'preparing', 'out_for_delivery'];
+  const cutoffMs = Date.now() - 12 * 60 * 60 * 1000;
+
+  const pickNewestActive = async (rows: any[]): Promise<Order | null> => {
+    const normalized = await applyServerOrderStatusOverrides((rows || []).map(normalizeOrderRecord));
+    const matches = normalized
+      .filter((o) => {
+        if (!activeStatuses.includes(o.order_status)) return false;
+        const ts = Date.parse(o.updated_at || o.created_at || '');
+        return !Number.isFinite(ts) || ts >= cutoffMs;
+      })
+      .sort(
+        (a, b) =>
+          (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0)
+      );
+    return matches[0] || null;
+  };
+
+  if (cleanPhone.length === 10) {
+    try {
+      const { data: rpcData, error: rpcErr } = await client.rpc('lookup_orders_by_query', {
+        p_query: cleanPhone,
+      });
+      if (!rpcErr && Array.isArray(rpcData)) {
+        const found = await pickNewestActive(rpcData);
+        if (found) return found;
+      }
+    } catch {
+      // Fall back to direct query
+    }
+  }
+
+  try {
+    const filters: string[] = [];
+    if (params.authUserId) {
+      filters.push(`user_id.eq.${params.authUserId}`);
+      filters.push(`auth_user_id.eq.${params.authUserId}`);
+    }
+    if (params.customerId) filters.push(`customer_id.eq.${params.customerId}`);
+    if (params.email?.trim()) filters.push(`customer_email.ilike.${params.email.trim().toLowerCase()}`);
+    if (cleanPhone.length === 10) filters.push(`customer_phone.ilike.%${cleanPhone}%`);
+
+    if (filters.length === 0) return null;
+
+    const { data, error } = await client
+      .from('orders')
+      .select('*, items:order_items(*)')
+      .or(filters.join(','))
+      .order('created_at', { ascending: false })
+      .limit(10);
+
+    if (!error && Array.isArray(data)) {
+      return await pickNewestActive(data);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return null;
 }
 
 export async function deleteOrder(orderId: string): Promise<boolean> {
@@ -710,57 +1256,198 @@ export async function deleteOrder(orderId: string): Promise<boolean> {
 // 4. CUSTOMER REVIEWS (CRUD)
 // -----------------------------------------------------------------------------
 
-export async function loadReviews(publishedOnly = false): Promise<OrderReview[]> {
-  const client = publishedOnly ? supabase : await getWriteSupabaseClient();
-  if (!client) return [];
+const LOCAL_REVIEWS_KEY = 'sai_mess_customer_reviews';
+const LEGACY_REVIEWS_RESET_KEY = 'sai_mess_reviews_cleared_v1';
+const LEGACY_DEMO_REVIEW_IDS = new Set(['rev-1', 'rev-2', 'rev-3']);
 
+function ensureLegacyReviewsCleared(): void {
   try {
-    let query = client.from('reviews').select('*').order('created_at', { ascending: false });
-    if (publishedOnly) {
-      query = query.eq('status', 'published');
+    if (typeof window === 'undefined') return;
+    if (window.localStorage.getItem(LEGACY_REVIEWS_RESET_KEY) !== '1') {
+      window.localStorage.removeItem(LOCAL_REVIEWS_KEY);
+      window.localStorage.setItem(LEGACY_REVIEWS_RESET_KEY, '1');
     }
-    const { data, error } = await query;
-    if (!error && Array.isArray(data)) {
-      return data as OrderReview[];
-    }
-  } catch (err) {
-    console.warn('[Supabase] Could not load reviews:', err);
+  } catch {
+    // ignore storage access issues
+  }
+}
+
+function readLocalReviews(): OrderReview[] {
+  try {
+    if (typeof window === 'undefined') return [];
+    ensureLegacyReviewsCleared();
+    const raw = window.localStorage.getItem(LOCAL_REVIEWS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as OrderReview[]).filter((r) => r && r.id && !LEGACY_DEMO_REVIEW_IDS.has(r.id));
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalReview(review: OrderReview): void {
+  try {
+    if (typeof window === 'undefined') return;
+    ensureLegacyReviewsCleared();
+    const existing = readLocalReviews().filter((r) => r.id !== review.id);
+    window.localStorage.setItem(LOCAL_REVIEWS_KEY, JSON.stringify([review, ...existing]));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function loadReviews(publishedOnly = false): Promise<OrderReview[]> {
+  ensureLegacyReviewsCleared();
+  const scopeKey = publishedOnly ? 'published' : 'all';
+  const cached = cachedReviewsByScope.get(scopeKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+  const existing = inFlightReviewsByScope.get(scopeKey);
+  if (existing) {
+    return existing;
   }
 
-  return [];
+  const promise = (async () => {
+    const client = publishedOnly ? supabase : await getWriteSupabaseClient();
+    const readSupabase = async (): Promise<OrderReview[]> => {
+      if (!client) return [];
+      try {
+        let query = client.from('reviews').select('*').order('created_at', { ascending: false });
+        if (publishedOnly) {
+          query = query.eq('status', 'published');
+        }
+        const { data, error } = await query;
+        if (!error && Array.isArray(data)) {
+          return (data as OrderReview[]).filter((r) => r && r.id && !LEGACY_DEMO_REVIEW_IDS.has(r.id));
+        }
+      } catch (err) {
+        console.warn('[Supabase] Could not load reviews:', err);
+      }
+      return [];
+    };
+
+    const readApi = async (): Promise<OrderReview[]> => {
+      try {
+        const resp = await fetch('/api/reviews');
+        const contentType = resp.headers.get('content-type') || '';
+        if (resp.ok && contentType.includes('application/json')) {
+          const json = await resp.json();
+          if (Array.isArray(json?.reviews)) {
+            return (json.reviews as OrderReview[]).filter(
+              (r) => r && r.id && !LEGACY_DEMO_REVIEW_IDS.has(r.id)
+            );
+          }
+        }
+      } catch {
+        // ignore if backend unavailable
+      }
+      return [];
+    };
+
+    const [supaReviews, apiReviews] = await Promise.all([readSupabase(), readApi()]);
+    const localReviews = readLocalReviews();
+    const merged = new Map<string, OrderReview>();
+    // Prefer server API reviews so status, replies, and ordered_items stay authoritative across all customers
+    for (const r of [...apiReviews, ...supaReviews, ...localReviews]) {
+      if (!r || !r.id || LEGACY_DEMO_REVIEW_IDS.has(r.id)) continue;
+      if (publishedOnly && r.status !== 'published') continue;
+      if (!merged.has(r.id)) merged.set(r.id, r);
+    }
+
+    const sorted = Array.from(merged.values()).sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+    cachedReviewsByScope.set(scopeKey, { data: sorted, expiresAt: Date.now() + 5000 });
+    return sorted;
+  })().finally(() => {
+    inFlightReviewsByScope.delete(scopeKey);
+  });
+
+  inFlightReviewsByScope.set(scopeKey, promise);
+  return promise;
 }
 
 export async function createReview(
   review: Omit<OrderReview, 'id' | 'created_at' | 'status'> & { status?: OrderReview['status'] }
 ): Promise<OrderReview> {
+  ensureLegacyReviewsCleared();
   const client = (await getCustomerSupabaseClient()) || supabase;
-  if (!client) {
-    throw new Error('Supabase is not configured. Cannot submit review.');
-  }
-
-  const userId = await getCurrentUserId();
+  const userId = await getCurrentUserId().catch(() => null);
   const id = `rev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const now = new Date().toISOString();
 
-  const newReview = {
+  const normalizedOrderedItems = Array.isArray(review.ordered_items)
+    ? review.ordered_items.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 25)
+    : undefined;
+
+  const newReviewPayload = {
     id,
     ...review,
+    order_number: review.order_number?.trim() || undefined,
+    order_id: review.order_id?.trim() || undefined,
+    ordered_items: normalizedOrderedItems && normalizedOrderedItems.length > 0 ? normalizedOrderedItems : undefined,
     status: review.status || 'published',
-    user_id: userId,
+    ...(userId ? { user_id: userId } : {}),
     created_at: now,
   };
 
-  const { data, error } = await client
-    .from('reviews')
-    .insert([newReview])
-    .select()
-    .single();
+  let savedReview: OrderReview | null = null;
 
-  if (error || !data) {
-    throw new Error(error?.message || 'Failed to save your review.');
+  // 1. Always persist to backend Express store so ALL customers see every review in the Reviews section
+  try {
+    const resp = await fetch('/api/reviews', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newReviewPayload),
+    });
+    const contentType = resp.headers.get('content-type') || '';
+    if (resp.ok && contentType.includes('application/json')) {
+      const json = await resp.json();
+      if (json?.review) {
+        savedReview = json.review as OrderReview;
+      }
+    }
+  } catch {
+    // Fall back gracefully
   }
 
-  return data as OrderReview;
+  // 2. Also sync to Supabase reviews table when available
+  if (client) {
+    try {
+      const supaPayload = { ...(savedReview || newReviewPayload) } as any;
+      const { data, error } = await client
+        .from('reviews')
+        .insert([supaPayload])
+        .select()
+        .single();
+
+      if (!error && data && !savedReview) {
+        savedReview = data as OrderReview;
+      }
+    } catch {
+      // Non-fatal if Supabase reviews table is absent
+    }
+  }
+
+  const finalReview: OrderReview = savedReview || {
+    id,
+    order_id: newReviewPayload.order_id,
+    order_number: newReviewPayload.order_number,
+    ordered_items: newReviewPayload.ordered_items,
+    customer_name: newReviewPayload.customer_name,
+    rating: newReviewPayload.rating,
+    comment: newReviewPayload.comment,
+    food_taste_rating: newReviewPayload.food_taste_rating,
+    delivery_rating: newReviewPayload.delivery_rating,
+    status: newReviewPayload.status,
+    created_at: now,
+  };
+
+  saveLocalReview(finalReview);
+  invalidateClientReviewsCache();
+  return finalReview;
 }
 
 export async function updateReview(
@@ -771,6 +1458,7 @@ export async function updateReview(
   if (!client) return false;
 
   const { error } = await client.from('reviews').update(updates).eq('id', id);
+  if (!error) invalidateClientReviewsCache();
   return !error;
 }
 
@@ -779,5 +1467,6 @@ export async function deleteReview(id: string): Promise<boolean> {
   if (!client) return false;
 
   const { error } = await client.from('reviews').delete().eq('id', id);
+  if (!error) invalidateClientReviewsCache();
   return !error;
 }

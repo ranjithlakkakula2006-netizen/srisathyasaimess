@@ -1,28 +1,28 @@
-import React from 'react';
-import { ShoppingBag, History, User, Gift } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ShoppingBag, User, Gift } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useAuth } from '../context/AuthContext';
 import { useCustomerAuth } from '../context/CustomerAuthContext';
 import { handleImgError } from '../utils/imageUrl';
+import { CART_TARGET_PULSE_EVENT } from '../utils/flyToCart';
 
 interface NavbarProps {
   onOpenCart: () => void;
   onOpenAdmin: () => void;
-  onOpenTrackOrder: () => void;
+  onOpenTrackOrder?: () => void;
+  onOpenReviews?: () => void;
+  reviewCount?: number;
   onOpenSearch: () => void;
   onSelectCategory: (categoryId: string) => void;
-  hasActiveTrackedOrder?: boolean;
-  activeTrackedOrderNumber?: string;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
   onOpenCart,
-  onOpenTrackOrder,
-  hasActiveTrackedOrder = false,
-  activeTrackedOrderNumber,
+  onOpenReviews,
+  reviewCount = 0,
 }) => {
   const { totalCount, finalTotal } = useCart();
-  const { isAuthenticated: isOwnerAuthenticated } = useAuth();
+  useAuth();
   const {
     customer,
     isAuthenticated: isCustomerAuthenticated,
@@ -34,13 +34,24 @@ export const Navbar: React.FC<NavbarProps> = ({
     openAccountModal,
   } = useCustomerAuth();
 
-  const handleOrderHistoryClick = () => {
-    if (isCustomerAuthenticated) {
-      openAccountModal('orders');
-    } else {
-      onOpenTrackOrder();
-    }
-  };
+  const [pulseKey, setPulseKey] = useState(0);
+
+  useEffect(() => {
+    let resetTimer: ReturnType<typeof setTimeout> | null = null;
+    const handlePulse = () => {
+      setPulseKey((prev) => prev + 1);
+      if (resetTimer) clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => {
+        setPulseKey(0);
+      }, 650);
+    };
+
+    window.addEventListener(CART_TARGET_PULSE_EVENT, handlePulse);
+    return () => {
+      window.removeEventListener(CART_TARGET_PULSE_EVENT, handlePulse);
+      if (resetTimer) clearTimeout(resetTimer);
+    };
+  }, []);
 
   const isBirthdayToday = birthdayOffer?.birthday_status?.isToday;
   const hasBirthdayOffer = birthdayOffer?.has_birthday_offer;
@@ -48,10 +59,10 @@ export const Navbar: React.FC<NavbarProps> = ({
   return (
     <header className="sticky top-0 z-40 bg-[#3F3021]/95 backdrop-blur-md border-b border-[#5B4632] text-[#FBF0D8] transition-colors shadow-md w-full">
       {/* ============================================================== */}
-      {/* DESKTOP NAVIGATION (MD & ABOVE - UNCHANGED SINGLE ROW LAYOUT) */}
+      {/* DESKTOP NAVIGATION (MD & ABOVE - SINGLE ROW)                   */}
       {/* ============================================================== */}
-      <div className="hidden md:flex max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 items-center justify-between gap-8">
-        {/* Zone 1: Brand Wordmark (Single text element) */}
+      <div className="hidden md:flex max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 items-center justify-between gap-6">
+        {/* Brand Wordmark */}
         <a
           href="/"
           className="text-xl lg:text-2xl font-serif font-bold tracking-tight text-[#F4D9A0] hover:text-white transition-colors whitespace-nowrap shrink-0 drop-shadow-sm"
@@ -59,62 +70,29 @@ export const Navbar: React.FC<NavbarProps> = ({
           Sri Sathya Sai Mess
         </a>
 
-        {/* Zone 2: Navigation Links (1-2 word labels, single-line) */}
-        <nav className="flex items-center gap-7 text-sm font-medium text-[#FBF0D8]/90">
-          <a
-            href="#menu"
-            className="hover:text-[#F4D9A0] transition-colors whitespace-nowrap shrink-0"
-          >
-            Menu
-          </a>
-          <a
-            href="#specialties"
-            className="hover:text-[#F4D9A0] transition-colors whitespace-nowrap shrink-0"
-          >
-            Specialties
-          </a>
-          <a
-            href="#reviews"
-            className="hover:text-[#F4D9A0] transition-colors whitespace-nowrap shrink-0"
-          >
-            Reviews
-          </a>
-          <a
-            href="#about"
-            className="hover:text-[#F4D9A0] transition-colors whitespace-nowrap shrink-0"
-          >
-            Our Story
-          </a>
-          <button
-            onClick={hasActiveTrackedOrder ? onOpenTrackOrder : handleOrderHistoryClick}
-            className={`whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5 transition-all ${
-              hasActiveTrackedOrder
-                ? 'px-2.5 py-1 rounded-lg bg-[#5B4632]/90 border border-[#F4D9A0]/60 text-[#F4D9A0] hover:bg-[#725941] animate-track-pulse'
-                : 'hover:text-[#F4D9A0]'
-            }`}
-            title={
-              hasActiveTrackedOrder
-                ? `Live delivery tracking active${activeTrackedOrderNumber ? ` (#${activeTrackedOrderNumber})` : ''} — Click to view status`
-                : isCustomerAuthenticated
-                  ? 'View your order history'
-                  : 'Track orders by phone or order ID'
-            }
-          >
-            {hasActiveTrackedOrder ? (
-              <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
-              </span>
-            ) : (
-              <History className="w-4 h-4 text-[#F4D9A0]" />
-            )}
-            <span>{hasActiveTrackedOrder ? 'Track Order' : 'Order History'}</span>
-          </button>
-        </nav>
-
-        {/* Zone 3: Primary Action & Badges */}
+        {/* Primary Action Cluster: Reviews -> Customer Profile -> Cart */}
         <div className="flex items-center gap-2.5 shrink-0">
-          {/* Customer Portal Button (Logged in vs Google Sign In) */}
+          <button
+            type="button"
+            onClick={() => {
+              if (onOpenReviews) {
+                onOpenReviews();
+              } else {
+                const el = document.getElementById('reviews');
+                if (el) el.scrollIntoView({ behavior: 'smooth' });
+              }
+            }}
+            className="px-3.5 py-2 rounded-lg bg-[#5B4632]/75 hover:bg-[#725941] text-[#FBF0D8] hover:text-[#F4D9A0] border border-[#725941]/70 text-xs font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
+          >
+            <span>Reviews</span>
+            {reviewCount > 0 && (
+              <span className="bg-[#C8792C] text-white text-[10px] px-1.5 py-0.2 rounded-full font-bold tabular-nums">
+                {reviewCount}
+              </span>
+            )}
+          </button>
+
+          {/* Customer Portal Button (Logged in vs Sign In) */}
           {isCustomerAuthenticated && customer ? (
             <button
               onClick={() => (isProfileComplete ? openAccountModal('profile') : openRegistrationModal())}
@@ -123,7 +101,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   ? 'bg-gradient-to-r from-[#C8792C] to-[#B46A21] text-white border border-[#F4D9A0] shadow-sm shadow-[#C8792C]/30'
                   : 'bg-[#5B4632] hover:bg-[#725941] text-[#F4D9A0] border border-[#725941]'
               }`}
-              title={isProfileComplete ? 'My Account & Order History' : 'Complete Customer Registration'}
+              title={isProfileComplete ? 'My Profile & Order History' : 'Complete Customer Registration'}
             >
               {customer.avatar_url ? (
                 <img
@@ -165,12 +143,22 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
 
           <button
+            key={`desktop-add-${pulseKey > 0 ? 'active' : 'idle'}-${pulseKey}`}
             onClick={onOpenCart}
-            aria-label="Shopping Cart"
-            className="relative flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-sm transition-all duration-150 shadow-md shadow-[#C8792C]/20 active:scale-95 whitespace-nowrap shrink-0 cursor-pointer"
+            data-add-cart-target="true"
+            aria-label="Open Cart"
+            className={`relative flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-sm transition-all duration-150 shadow-md shadow-[#C8792C]/20 active:scale-95 whitespace-nowrap shrink-0 cursor-pointer ${
+              pulseKey > 0 ? 'animate-add-button-pop' : ''
+            }`}
           >
+            {pulseKey > 0 && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute left-1/2 top-1/2 w-14 h-14 rounded-full border-2 border-[#F4D9A0] shadow-[0_0_18px_rgba(245,158,11,0.75)] animate-add-ring-burst"
+              />
+            )}
             <ShoppingBag className="w-4 h-4 text-[#F4D9A0]" />
-            <span>Bag</span>
+            <span>Cart</span>
             {totalCount > 0 && (
               <span className="flex items-center gap-1 pl-1 border-l border-white/30 tabular-nums">
                 <span className="bg-[#3F3021] text-[#F4D9A0] text-xs px-1.5 py-0.2 rounded-full font-bold">
@@ -186,24 +174,43 @@ export const Navbar: React.FC<NavbarProps> = ({
       </div>
 
       {/* ============================================================== */}
-      {/* MOBILE NAVIGATION HEADER (MD:HIDDEN - 3 STRUCTURED ROWS)        */}
+      {/* MOBILE NAVIGATION HEADER (MD:HIDDEN - CLEAN SINGLE ROW)        */}
       {/* Fits completely inside 320px–430px with ZERO side overflow     */}
       {/* ============================================================== */}
-      <div className="md:hidden px-2.5 py-2 space-y-1.5 w-full max-w-full">
-        {/* ROW 1: Website Logo, Search (Find Items), Sign In, Cart (Bag) */}
+      <div className="md:hidden px-2.5 py-2 w-full max-w-full">
         <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
           {/* Logo */}
           <a
             href="/"
-            className="text-sm xs:text-base font-serif font-bold tracking-tight text-[#F4D9A0] hover:text-white transition-colors truncate shrink min-w-0"
+            className="text-xs xs:text-sm font-serif font-bold tracking-tight text-[#F4D9A0] hover:text-white transition-colors truncate shrink min-w-0"
             title="Sri Sathya Sai Mess"
           >
             Sri Sathya Sai Mess
           </a>
 
-          {/* Quick Actions Cluster */}
+          {/* Quick Actions Cluster: Reviews (left of Profile) -> Profile -> Cart */}
           <div className="flex items-center gap-1 shrink-0">
-            {/* Sign In / Customer Account */}
+            <button
+              type="button"
+              onClick={() => {
+                if (onOpenReviews) {
+                  onOpenReviews();
+                } else {
+                  const el = document.getElementById('reviews');
+                  if (el) el.scrollIntoView({ behavior: 'smooth' });
+                }
+              }}
+              className="min-h-[34px] px-2 py-1.5 rounded-lg bg-[#5B4632]/75 hover:bg-[#725941] text-[#FBF0D8] hover:text-[#F4D9A0] border border-[#725941]/70 text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors shrink-0 cursor-pointer"
+            >
+              <span>Reviews</span>
+              {reviewCount > 0 && (
+                <span className="bg-[#C8792C] text-white text-[9px] px-1 py-0.2 rounded-full font-bold tabular-nums">
+                  {reviewCount}
+                </span>
+              )}
+            </button>
+
+            {/* Sign In / Customer Profile */}
             {isCustomerAuthenticated && customer ? (
               <button
                 onClick={() => (isProfileComplete ? openAccountModal('profile') : openRegistrationModal())}
@@ -212,7 +219,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     ? 'bg-gradient-to-r from-[#C8792C] to-[#B46A21] text-white border border-[#F4D9A0] shadow-2xs'
                     : 'bg-[#5B4632] hover:bg-[#725941] text-[#F4D9A0] border border-[#725941]'
                 }`}
-                title={isProfileComplete ? 'My Account' : 'Complete Registration'}
+                title={isProfileComplete ? 'My Profile & Order History' : 'Complete Registration'}
               >
                 {customer.avatar_url ? (
                   <img
@@ -226,13 +233,13 @@ export const Navbar: React.FC<NavbarProps> = ({
                 ) : (
                   <User className="w-3.5 h-3.5 text-[#F4D9A0] shrink-0" />
                 )}
-                <span className="max-w-[60px] truncate">
+                <span className="max-w-[52px] truncate">
                   {customer.full_name.split(' ')[0]}
                 </span>
               </button>
             ) : isCustomerAuthLoading ? (
               <div
-                className="min-h-[34px] flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#5B4632]/70 text-[#F4D9A0]/80 border border-[#725941]/60 text-[11px] font-medium shrink-0"
+                className="min-h-[34px] flex items-center gap-1 px-2 py-1.5 rounded-lg bg-[#5B4632]/70 text-[#F4D9A0]/80 border border-[#725941]/60 text-[11px] font-medium shrink-0"
                 aria-label="Restoring login session"
               >
                 <User className="w-3.5 h-3.5 text-[#F4D9A0]/70 shrink-0 animate-pulse" />
@@ -241,7 +248,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             ) : (
               <button
                 onClick={() => openAuthModal('otp')}
-                className="min-h-[34px] flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#5B4632] hover:bg-[#725941] text-white border border-[#725941] text-[11px] font-semibold transition-all cursor-pointer shrink-0 active:scale-95 shadow-2xs"
+                className="min-h-[34px] flex items-center gap-1 px-2 py-1.5 rounded-lg bg-[#5B4632] hover:bg-[#725941] text-white border border-[#725941] text-[11px] font-semibold transition-all cursor-pointer shrink-0 active:scale-95 shadow-2xs"
                 title="Login / Create Your Account"
               >
                 <User className="w-3.5 h-3.5 text-[#F4D9A0] shrink-0" />
@@ -249,14 +256,24 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
-            {/* Cart / Bag Button */}
+            {/* Cart Button */}
             <button
+              key={`mobile-add-${pulseKey > 0 ? 'active' : 'idle'}-${pulseKey}`}
               onClick={onOpenCart}
-              aria-label="Shopping Cart"
-              className="min-h-[34px] relative flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-[11px] transition-all shadow-xs active:scale-95 shrink-0 cursor-pointer"
+              data-add-cart-target="true"
+              aria-label="Open Cart"
+              className={`min-h-[34px] relative flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-[11px] transition-all shadow-xs active:scale-95 shrink-0 cursor-pointer ${
+                pulseKey > 0 ? 'animate-add-button-pop' : ''
+              }`}
             >
+              {pulseKey > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-1/2 top-1/2 w-12 h-12 rounded-full border-2 border-[#F4D9A0] shadow-[0_0_16px_rgba(245,158,11,0.75)] animate-add-ring-burst"
+                />
+              )}
               <ShoppingBag className="w-3.5 h-3.5 shrink-0 text-[#F4D9A0]" />
-              <span>Bag</span>
+              <span>Cart</span>
               {totalCount > 0 && (
                 <span className="bg-[#3F3021] text-[#F4D9A0] text-[10px] px-1 py-0.2 rounded-full font-bold ml-0.5 tabular-nums">
                   {totalCount}
@@ -264,16 +281,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               )}
             </button>
           </div>
-        </div>
-
-        {/* ROW 2: Reviews */}
-        <div className="grid grid-cols-1 gap-1 w-full">
-          <a
-            href="#reviews"
-            className="min-h-[32px] py-1.5 px-1 text-[11px] font-semibold text-[#FBF0D8] hover:text-[#F4D9A0] bg-[#5B4632]/80 hover:bg-[#725941] border border-[#725941]/50 rounded-lg text-center flex items-center justify-center transition-colors truncate"
-          >
-            Reviews
-          </a>
         </div>
       </div>
     </header>

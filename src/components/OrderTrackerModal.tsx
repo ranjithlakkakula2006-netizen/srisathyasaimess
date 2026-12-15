@@ -23,22 +23,26 @@ import {
 import { Order, OrderStatus } from '../types/restaurant';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
+import { useCustomerAuth } from '../context/CustomerAuthContext';
 import { getCustomerSupabaseClient } from '../lib/supabaseClient';
-import { normalizeOrderItems } from '../services/supabaseService';
+import {
+  applyServerOrderStatusOverrides,
+  fetchLiveOrderByNumberOrId,
+  normalizeOrderItems,
+} from '../services/supabaseService';
 
 interface OrderTrackerModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialOrderId?: string;
-  onOpenReview?: (orderNumber: string, customerName: string) => void;
+  onOpenReview?: (orderNumber: string, customerName: string, orderedItems?: string[]) => void;
   onTrackedOrderChange?: (order: Order | null) => void;
 }
 
-const STATUS_STEPS: { key: OrderStatus; altKey?: OrderStatus; label: string; desc: string }[] = [
-  { key: 'order_placed', altKey: 'new', label: 'Order Placed', desc: 'Received by Sri Sathya Sai Mess' },
-  { key: 'order_confirmed', altKey: 'confirmed', label: 'Order Confirmed', desc: 'Accepted by kitchen team' },
+const STATUS_STEPS: { key: OrderStatus; label: string; desc: string }[] = [
+  { key: 'new', label: 'Order Placed', desc: 'Received by Sri Sathya Sai Mess' },
+  { key: 'confirmed', label: 'Order Confirmed', desc: 'Accepted by kitchen team' },
   { key: 'preparing', label: 'Preparing Your Food', desc: 'Fresh meals & curries cooking on fire' },
-  { key: 'ready_for_delivery', label: 'Ready for Delivery', desc: 'Packed hot in insulated packaging' },
   { key: 'out_for_delivery', label: 'Out for Delivery', desc: 'Dispatched with hot thermal pack' },
   { key: 'delivered', label: 'Delivered', desc: 'Delivered hot to your doorstep' },
 ];
@@ -52,6 +56,7 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
 }) => {
   const { addToCart, setIsCartOpen } = useCart();
   const { canOrder, notifyOrderBlocked } = useLocation();
+  const { customer } = useCustomerAuth();
 
   const [searchQuery, setSearchQuery] = useState(initialOrderId || '');
   const [orderList, setOrderList] = useState<Order[]>([]);
@@ -124,9 +129,10 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
         results = normalizeOrderRows(directData || []);
       }
 
-      setOrderList(results);
-      if (results.length === 1) {
-        setSelectedOrder(results[0]);
+      const mergedResults = await applyServerOrderStatusOverrides(results);
+      setOrderList(mergedResults);
+      if (mergedResults.length === 1) {
+        setSelectedOrder(mergedResults[0]);
       } else {
         setSelectedOrder(null);
       }
@@ -151,44 +157,121 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
       handleSearch(initialOrderId);
     } else {
       const savedSearch = localStorage.getItem('sai_mess_last_order_search');
-      if (savedSearch && !hasSearched) {
-        setSearchQuery(savedSearch);
+      const fallbackPhone = (customer?.phone || customer?.whatsapp_number || '').replace(/\D/g, '').slice(-10);
+      const autoTerm = savedSearch || fallbackPhone;
+      if (autoTerm && !hasSearched) {
+        setSearchQuery(autoTerm);
+        handleSearch(autoTerm);
       }
     }
   }, [initialOrderId, isOpen]);
 
-  // Real-time live order tracking polling via Supabase (every 5 seconds)
+  // Real-time Supabase listener + 4s automatic polling + focus refresh for live order tracking
   useEffect(() => {
-    if (!selectedOrder?.order_number || !isOpen) return;
+    if (!isOpen) return;
+    if (!selectedOrder?.order_number && (!searchQuery.trim() || orderList.length === 0)) return;
 
-    const interval = setInterval(async () => {
+    let isMounted = true;
+    let realtimeChannel: any = null;
+
+    const refreshLiveTracker = async () => {
       try {
-        const supabase = await getCustomerSupabaseClient();
-        if (!supabase) return;
-
-        const { data: rpcData } = await supabase.rpc('lookup_orders_by_query', {
-          p_query: selectedOrder.order_number,
-        });
-        const freshOrder = Array.isArray(rpcData)
-          ? normalizeOrderRows(rpcData).find((o) => o.id === selectedOrder.id || o.order_number === selectedOrder.order_number)
-          : null;
-
-        if (freshOrder) {
-          setSelectedOrder((prev) => {
-            if (!prev) return freshOrder;
-            if (prev.order_status !== freshOrder.order_status || prev.payment_status !== freshOrder.payment_status) {
-              return freshOrder;
-            }
-            return prev;
+        if (selectedOrder?.order_number) {
+          const freshOrder = await fetchLiveOrderByNumberOrId(
+            selectedOrder.order_number,
+            selectedOrder.id
+          );
+          if (isMounted && freshOrder) {
+            setSelectedOrder((prev) => {
+              if (!prev) return freshOrder;
+              if (
+                prev.order_status !== freshOrder.order_status ||
+                prev.payment_status !== freshOrder.payment_status ||
+                prev.updated_at !== freshOrder.updated_at
+              ) {
+                return freshOrder;
+              }
+              return prev;
+            });
+            setOrderList((prev) =>
+              prev.map((o) =>
+                o.id === freshOrder.id || o.order_number === freshOrder.order_number
+                  ? freshOrder
+                  : o
+              )
+            );
+          }
+        } else if (searchQuery.trim()) {
+          const supabase = await getCustomerSupabaseClient();
+          if (!supabase || !isMounted) return;
+          const cleanTerm = searchQuery.trim().replace(/^#/, '');
+          const { data: rpcData, error: rpcErr } = await supabase.rpc('lookup_orders_by_query', {
+            p_query: cleanTerm,
           });
+          if (!rpcErr && Array.isArray(rpcData) && isMounted) {
+            const mergedList = await applyServerOrderStatusOverrides(normalizeOrderRows(rpcData));
+            if (isMounted) setOrderList(mergedList);
+          }
         }
       } catch {
         // Non-fatal
       }
-    }, 5000);
+    };
 
-    return () => clearInterval(interval);
-  }, [selectedOrder?.id, selectedOrder?.order_number, isOpen]);
+    refreshLiveTracker();
+
+    getCustomerSupabaseClient()
+      .then((client) => {
+        if (!client || !isMounted) return;
+        realtimeChannel = client
+          .channel(`order-tracker-live-${selectedOrder?.id || 'list'}`)
+          .on(
+            'postgres_changes',
+            { event: 'UPDATE', schema: 'public', table: 'orders' },
+            (payload: any) => {
+              if (!isMounted || !payload?.new) return;
+              if (
+                selectedOrder &&
+                (payload.new.id === selectedOrder.id ||
+                  payload.new.order_number === selectedOrder.order_number)
+              ) {
+                refreshLiveTracker();
+              } else if (
+                orderList.some(
+                  (o) => o.id === payload.new.id || o.order_number === payload.new.order_number
+                )
+              ) {
+                refreshLiveTracker();
+              }
+            }
+          )
+          .subscribe();
+      })
+      .catch(() => {});
+
+    const interval = setInterval(refreshLiveTracker, 4000);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') refreshLiveTracker();
+    };
+    window.addEventListener('focus', refreshLiveTracker);
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('sai_mess_order_status_updated', refreshLiveTracker);
+
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+      window.removeEventListener('focus', refreshLiveTracker);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('sai_mess_order_status_updated', refreshLiveTracker);
+      if (realtimeChannel) {
+        getCustomerSupabaseClient()
+          .then((client) => {
+            if (client) client.removeChannel(realtimeChannel);
+          })
+          .catch(() => {});
+      }
+    };
+  }, [selectedOrder?.id, selectedOrder?.order_number, isOpen, searchQuery, orderList.length]);
 
   // Sync active order status up to App/Navbar for pulsing live indicator
   useEffect(() => {
@@ -199,18 +282,9 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
 
   if (!isOpen) return null;
 
-  const normalizeStatus = (status: OrderStatus): string => {
-    if (status === 'new') return 'order_placed';
-    if (status === 'confirmed') return 'order_confirmed';
-    return status;
-  };
-
   const getStepStatus = (stepKey: OrderStatus, currentStatus: OrderStatus) => {
     if (currentStatus === 'cancelled') return 'cancelled';
-    const normalizedCurrent = normalizeStatus(currentStatus);
-    const orderIndex = STATUS_STEPS.findIndex(
-      (s) => s.key === normalizedCurrent || s.altKey === currentStatus
-    );
+    const orderIndex = STATUS_STEPS.findIndex((s) => s.key === currentStatus);
     const stepIndex = STATUS_STEPS.findIndex((s) => s.key === stepKey);
 
     if (orderIndex === -1) return stepIndex === 0 ? 'current' : 'upcoming';
@@ -551,6 +625,46 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
                 </div>
               </div>
 
+              {/* Write a Review Based on Ordered Food Prompt */}
+              {onOpenReview && selectedOrder.order_status !== 'cancelled' && (
+                <div className="p-4 rounded-xl bg-gradient-to-br from-amber-50 to-orange-50/70 border border-amber-200 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 block">
+                        Food Review Request
+                      </span>
+                      <h4 className="text-sm font-serif font-bold text-stone-900">
+                        How was the food you ordered?
+                      </h4>
+                      <p className="text-[11px] text-stone-600 mt-0.5">
+                        Write a review for{' '}
+                        <strong className="text-stone-900">
+                          {selectedOrder.items
+                            .map((i) => `${i.item_name}${i.quantity > 1 ? ` × ${i.quantity}` : ''}`)
+                            .join(', ')}
+                        </strong>{' '}
+                        so all customers can see it in Reviews.
+                      </p>
+                    </div>
+                    <Star className="w-5 h-5 text-amber-500 fill-amber-400 shrink-0" />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const items = selectedOrder.items.map(
+                        (i) => `${i.item_name}${i.quantity > 1 ? ` × ${i.quantity}` : ''}`
+                      );
+                      onClose();
+                      onOpenReview(selectedOrder.order_number, selectedOrder.customer_name, items);
+                    }}
+                    className="w-full py-2.5 px-4 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Star className="w-4 h-4 fill-white text-white" />
+                    <span>Write a Review Based on Ordered Food</span>
+                  </button>
+                </div>
+              )}
+
               {/* Actions: Reorder & Rate Review */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                 <button
@@ -566,13 +680,16 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      const items = selectedOrder.items.map(
+                        (i) => `${i.item_name}${i.quantity > 1 ? ` × ${i.quantity}` : ''}`
+                      );
                       onClose();
-                      onOpenReview(selectedOrder.order_number, selectedOrder.customer_name);
+                      onOpenReview(selectedOrder.order_number, selectedOrder.customer_name, items);
                     }}
                     className="py-2.5 px-4 bg-stone-900 hover:bg-stone-800 text-white font-bold text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <Star className="w-4 h-4 fill-amber-400 text-amber-400" />
-                    <span>Rate & Review Food</span>
+                    <span>Rate &amp; Review Food</span>
                   </button>
                 )}
               </div>

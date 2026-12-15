@@ -1,5 +1,5 @@
-import React from 'react';
-import { X, Trash2, Plus, Minus, ArrowRight, ShoppingBag, ShieldCheck, AlertCircle, MapPin, UserCheck, Lock, Cake } from 'lucide-react';
+import React, { useState } from 'react';
+import { X, Trash2, Plus, Minus, ArrowRight, ShoppingBag, AlertCircle, MapPin, Lock, Cake, Tag, CheckCircle2, Loader2 } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
 import { useCustomerAuth } from '../context/CustomerAuthContext';
@@ -50,12 +50,19 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     userCoords,
     updateUserLocation,
     setIsLocationModalOpen,
+    appliedCoupon,
+    couponError,
+    validatingCoupon,
+    discountAmount,
+    applyCouponCode,
+    removeCoupon,
     finalTotal,
     hasSoldOutItems,
     removeSoldOutItems,
   } = useCart();
   const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal } = useCustomerAuth();
   const { isClosedToday } = useRestaurantStatus();
+  const [couponInput, setCouponInput] = useState('');
 
   if (!isOpen) return null;
 
@@ -63,7 +70,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     <div className="fixed inset-0 z-50 overflow-hidden">
       {/* Backdrop */}
       <div
-        className="absolute inset-0 bg-stone-950/60 backdrop-blur-xs transition-opacity"
+        className="absolute inset-0 bg-stone-950/30 transition-opacity"
         onClick={onClose}
       />
 
@@ -355,6 +362,80 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
           {/* Footer Billing Details */}
           {cart.length > 0 && (
             <div className="p-5 bg-[#FAF7F2] border-t border-[#EFE8DF] space-y-3">
+              {/* Coupon Code Blank */}
+              {(() => {
+                const isCouponEligible = Boolean(
+                  appliedCoupon && subtotal >= Number(appliedCoupon.min_order_value || 0)
+                );
+                return (
+                  <div className="p-2.5 bg-white rounded-xl border border-[#DFCFC0] space-y-2">
+                    {isCouponEligible && appliedCoupon ? (
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <div className="min-w-0">
+                            <span className="font-bold text-emerald-800 block truncate">
+                              {appliedCoupon.code} Applied
+                            </span>
+                            <span className="text-[10px] text-emerald-700 block truncate">
+                              {appliedCoupon.description}
+                              {Number(appliedCoupon.min_order_value || 0) > 0
+                                ? ` • Min ₹${appliedCoupon.min_order_value}`
+                                : ''}
+                              {discountAmount > 0 ? ` • Saved ₹${discountAmount}` : ''}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            removeCoupon();
+                            setCouponInput('');
+                          }}
+                          className="px-2 py-1 text-[11px] font-bold text-red-600 hover:bg-red-50 rounded-md cursor-pointer shrink-0"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <label className="text-[11px] font-bold text-[#5B4632] flex items-center gap-1.5">
+                          <Tag className="w-3.5 h-3.5 text-[#C8792C]" />
+                          <span>Have a Coupon Code?</span>
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={couponInput}
+                            onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                applyCouponCode(couponInput);
+                              }
+                            }}
+                            placeholder="Enter coupon code"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono uppercase bg-[#FAF7F2] border border-[#DFCFC0] rounded-lg text-[#3D2D1F] placeholder-stone-400 focus:outline-hidden focus:border-[#C8792C]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => applyCouponCode(couponInput)}
+                            disabled={validatingCoupon || !couponInput.trim()}
+                            className="px-3 py-1.5 bg-[#5B4632] hover:bg-[#3F3021] text-[#F4D9A0] text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1 shrink-0"
+                          >
+                            {validatingCoupon ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                            <span>Apply</span>
+                          </button>
+                        </div>
+                        {couponError && (
+                          <p className="text-[11px] text-red-600 font-medium leading-snug">{couponError}</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="space-y-1.5 text-xs text-[#4B3929]">
                 <div className="flex justify-between">
                   <span>Food Subtotal</span>
@@ -362,6 +443,17 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     ₹{subtotal}
                   </span>
                 </div>
+                {appliedCoupon &&
+                  subtotal >= Number(appliedCoupon.min_order_value || 0) &&
+                  discountAmount > 0 && (
+                    <div className="flex justify-between text-emerald-700 font-semibold">
+                      <span className="flex items-center gap-1">
+                        <Tag className="w-3 h-3" />
+                        <span>Coupon Discount ({appliedCoupon.code})</span>
+                      </span>
+                      <span className="tabular-nums">-₹{discountAmount}</span>
+                    </div>
+                  )}
                 <div className="flex justify-between gap-2">
                   <span>
                     {(distanceKm ?? gateDistanceKm) !== null
@@ -466,7 +558,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   }}
                   className="w-full py-3.5 bg-[#C8792C] hover:bg-[#B46A21] active:scale-[0.98] text-white font-bold rounded-xl transition-all shadow-sm flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <span>Proceed to Checkout</span>
+                  <span>Place Order</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               )}

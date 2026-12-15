@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { Search, AlertCircle } from 'lucide-react';
 import { FoodCategory, FoodItem } from '../types/restaurant';
 import { FoodCard } from './FoodCard';
+import { ScrollReveal } from './ScrollReveal';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 
 interface MenuSectionProps {
@@ -67,47 +68,12 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
       }
 
       return true;
+    }).sort((a, b) => {
+      const priceDiff = (Number(b.price) || 0) - (Number(a.price) || 0);
+      if (priceDiff !== 0) return priceDiff;
+      return (a.display_order || 0) - (b.display_order || 0);
     });
   }, [foodItems, selectedCategory, vegFilter, searchQuery, categories]);
-
-  // Group filtered items into ordered category containers for deliberate browsing
-  const categoryGroups = useMemo(() => {
-    const groups: { id: string; name: string; items: FoodItem[] }[] = [];
-    const matchedIds = new Set<string>();
-
-    for (const cat of categories) {
-      const catNameLower = cat.name.trim().toLowerCase();
-      const items = filteredItems.filter((item) => {
-        if (matchedIds.has(item.id)) return false;
-        return (
-          item.category_id === cat.id ||
-          item.category_name.trim().toLowerCase() === catNameLower
-        );
-      });
-
-      if (items.length > 0) {
-        items.forEach((i) => matchedIds.add(i.id));
-        groups.push({ id: cat.id, name: cat.name, items });
-      }
-    }
-
-    // Fallback for any item whose category wasn't in the categories list
-    const remaining = filteredItems.filter((item) => !matchedIds.has(item.id));
-    if (remaining.length > 0) {
-      const fallbackMap = new Map<string, FoodItem[]>();
-      for (const item of remaining) {
-        const key = item.category_name?.trim() || 'Specialties';
-        const arr = fallbackMap.get(key) || [];
-        arr.push(item);
-        fallbackMap.set(key, arr);
-      }
-      fallbackMap.forEach((items, name) => {
-        groups.push({ id: `other-${name.toLowerCase().replace(/\s+/g, '-')}`, name, items });
-      });
-    }
-
-    return groups;
-  }, [categories, filteredItems]);
 
   return (
     <section id="menu" className="py-10 sm:py-16 bg-transparent text-stone-900 scroll-mt-20">
@@ -135,8 +101,9 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
           </div>
         )}
 
-        {/* Interactive Category Segmented Tabs - Horizontal Scroll-Snap Container */}
-        <div className="overflow-x-auto pb-1 scrollbar-none -mx-3 px-3 sm:mx-0 sm:px-0 snap-x snap-mandatory scroll-smooth scroll-px-3 sm:scroll-px-0">
+        {/* Interactive Category Segmented Tabs - Smooth Horizontal Scroll Container */}
+        <ScrollReveal variant="fade-up" delayStep={0}>
+          <div className="overflow-x-auto pb-1 scrollbar-none -mx-3 px-3 sm:mx-0 sm:px-0 snap-x snap-mandatory scroll-smooth scroll-px-3 sm:scroll-px-0">
           <div className="flex items-center gap-2 min-w-max py-1">
             <button
               onClick={(e) => {
@@ -191,7 +158,8 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
               );
             })}
           </div>
-        </div>
+          </div>
+        </ScrollReveal>
 
         {/* Loading State */}
         {isLoading && (
@@ -201,33 +169,18 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
           </div>
         )}
 
-        {/* Menu Category Containers with Scroll-Snap */}
-        {!isLoading && categoryGroups.length > 0 && (
-          <div className="space-y-8 sm:space-y-10">
-            {categoryGroups.map((group) => (
-              <div
-                key={group.id}
-                id={`menu-category-${group.id}`}
-                className="snap-start scroll-mt-24 space-y-3 sm:space-y-4"
+        {/* Unified Menu Items Grid */}
+        {!isLoading && filteredItems.length > 0 && (
+          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-5 lg:gap-6 items-stretch sr-menu-grid">
+            {filteredItems.map((item) => (
+              <ScrollReveal
+                key={item.id}
+                variant="card"
+                delayStep={0}
+                className="scroll-mt-24 h-full min-w-0"
               >
-                <div className="flex items-center justify-between border-b border-[#EFE8DF] pb-2">
-                  <h3 className="text-base sm:text-xl font-serif font-bold text-[#5B4632] tracking-tight">
-                    {group.name}
-                  </h3>
-                  <span className="text-[11px] sm:text-xs font-semibold text-[#7A5F45] bg-[#EFE8DF]/70 px-2.5 py-0.5 rounded-md tabular-nums">
-                    {group.items.length} {group.items.length === 1 ? 'item' : 'items'}
-                  </span>
-                </div>
-
-                {/* Items Grid - Two items in one frame / row on mobile */}
-                <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-5 lg:gap-6 items-stretch">
-                  {group.items.map((item) => (
-                    <div key={item.id} className="snap-start scroll-mt-24 h-full min-w-0">
-                      <FoodCard item={item} />
-                    </div>
-                  ))}
-                </div>
-              </div>
+                <FoodCard item={item} />
+              </ScrollReveal>
             ))}
           </div>
         )}

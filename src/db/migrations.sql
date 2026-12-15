@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS orders (
   final_total NUMERIC(10, 2) NOT NULL,
   payment_method TEXT NOT NULL,
   payment_status TEXT NOT NULL DEFAULT 'pending',
-  order_status TEXT NOT NULL DEFAULT 'new',
+  order_status TEXT NOT NULL DEFAULT 'new' CHECK (order_status IN ('new', 'confirmed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled')),
   whatsapp_status TEXT DEFAULT 'pending',
   whatsapp_error TEXT,
   whatsapp_sent_at TIMESTAMPTZ,
@@ -246,6 +246,28 @@ CREATE TABLE IF NOT EXISTS birthday_coupons (
 
 CREATE INDEX IF NOT EXISTS idx_birthday_coupons_code ON birthday_coupons (code);
 CREATE INDEX IF NOT EXISTS idx_birthday_coupons_customer ON birthday_coupons (customer_id, status);
+
+-- Owner Promo Coupons Table (General coupons created by owner with custom validity days & offers)
+CREATE TABLE IF NOT EXISTS promo_coupons (
+  id TEXT PRIMARY KEY,
+  code TEXT UNIQUE NOT NULL,
+  offer_type TEXT NOT NULL DEFAULT 'percentage', -- 'percentage' | 'fixed'
+  discount_value NUMERIC(10, 2) NOT NULL,
+  min_order_value NUMERIC(10, 2) NOT NULL DEFAULT 0,
+  max_discount_cap NUMERIC(10, 2) DEFAULT 0,
+  valid_days INTEGER NOT NULL DEFAULT 7,
+  valid_from DATE NOT NULL,
+  valid_until DATE NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'inactive' | 'expired'
+  usage_count INTEGER NOT NULL DEFAULT 0,
+  max_uses INTEGER,
+  description TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_promo_coupons_code ON promo_coupons (code);
+CREATE INDEX IF NOT EXISTS idx_promo_coupons_status ON promo_coupons (status, valid_until);
 
 -- Admin Notifications Table
 CREATE TABLE IF NOT EXISTS admin_notifications (

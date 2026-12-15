@@ -60,15 +60,23 @@
 
 @layer base {
   html {
-    scroll-behavior: smooth;
-    scroll-snap-type: y proximity;
     scroll-padding-top: 5.25rem;
+    overflow-x: clip;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
   }
 
   body {
     font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     background-color: #FAF7F2;
     color: #3D2D1F;
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
   
   h1, h2, h3, .font-serif-heading {
@@ -100,6 +108,12 @@
     linear-gradient(to bottom, #FAF7F2 0%, #F5EFE6 100%);
   background-size: 100% 100%, 100% 100%, 22px 22px, 100% 100%;
   background-attachment: fixed;
+}
+
+@media (max-width: 1023px) {
+  .bg-artisanal-kitchen {
+    background-attachment: scroll;
+  }
 }
 
 @keyframes slideUp {
@@ -160,9 +174,146 @@
   animation: androidSheetUp 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.35s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes heroCardEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-hero-card-in {
+  animation: heroCardEnter 0.58s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* IntersectionObserver-driven GPU-composited scroll reveal classes */
+.sr-base {
+  opacity: 0;
+  transition-property: opacity, transform;
+  transition-duration: 640ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity, transform;
+}
+
+.sr-fade-up {
+  transform: translate3d(0, 16px, 0);
+}
+
+.sr-card {
+  transform: translate3d(0, 20px, 0) scale(0.985);
+}
+
+.sr-fade {
+  transform: translate3d(0, 0, 0);
+}
+
+.sr-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.sr-settled {
+  will-change: auto;
+}
+
+.sr-delay-0 { transition-delay: 0ms; }
+.sr-delay-1 { transition-delay: 45ms; }
+.sr-delay-2 { transition-delay: 90ms; }
+.sr-delay-3 { transition-delay: 135ms; }
+.sr-delay-4 { transition-delay: 180ms; }
+
+/* Responsive per-row card stagger: 2-col mobile, 3-col lg, 4-col xl */
+.sr-menu-grid > .sr-visible:nth-child(2n + 1) { transition-delay: 0ms; }
+.sr-menu-grid > .sr-visible:nth-child(2n + 2) { transition-delay: 50ms; }
+
+@media (min-width: 1024px) {
+  .sr-menu-grid > .sr-visible:nth-child(3n + 1) { transition-delay: 0ms; }
+  .sr-menu-grid > .sr-visible:nth-child(3n + 2) { transition-delay: 45ms; }
+  .sr-menu-grid > .sr-visible:nth-child(3n + 3) { transition-delay: 90ms; }
+}
+
+@media (min-width: 1280px) {
+  .sr-menu-grid > .sr-visible:nth-child(4n + 1) { transition-delay: 0ms; }
+  .sr-menu-grid > .sr-visible:nth-child(4n + 2) { transition-delay: 45ms; }
+  .sr-menu-grid > .sr-visible:nth-child(4n + 3) { transition-delay: 90ms; }
+  .sr-menu-grid > .sr-visible:nth-child(4n + 4) { transition-delay: 135ms; }
+}
+
+@keyframes addButtonPop {
+  0% {
+    transform: scale(1);
+  }
+  38% {
+    transform: scale(1.13);
+    box-shadow: 0 0 0 3px rgba(244, 217, 160, 0.7), 0 0 22px rgba(245, 158, 11, 0.55);
+  }
+  72% {
+    transform: scale(0.97);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-add-button-pop {
+  animation: addButtonPop 0.48s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes addRingBurst {
+  0% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) scale(0.68);
+  }
+  65% {
+    opacity: 0.72;
+    transform: translate(-50%, -50%) scale(1.22);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.42);
+  }
+}
+
+.animate-add-ring-burst {
+  animation: addRingBurst 0.58s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .animate-fade-in,
+  .animate-hero-card-in,
+  .animate-slide-up,
+  .animate-track-pulse,
   .animate-location-modal-in,
-  .animate-android-sheet-up {
+  .animate-android-sheet-up,
+  .animate-menu-card-in,
+  .animate-add-button-pop,
+  .animate-add-ring-burst {
     animation: none;
+  }
+
+  .sr-base,
+  .sr-fade-up,
+  .sr-card,
+  .sr-fade {
+    opacity: 1;
+    transform: none;
+    transition: none;
+    will-change: auto;
   }
 }

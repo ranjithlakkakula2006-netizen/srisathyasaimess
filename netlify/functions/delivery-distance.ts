@@ -305,7 +305,8 @@ export const handler = async (event: NetlifyEvent) => {
   }
 
   const eligible = true;
-  const deliveryFee = distanceKm > 0 ? Math.max(0, Math.round(distanceKm * ratePerKm)) : 0;
+  ratePerKm = 7;
+  const deliveryFee = distanceKm > 0 ? Math.max(1, Math.round(distanceKm * ratePerKm)) : 0;
   const tierLabel = `${distanceKm.toFixed(1)} km × ₹${ratePerKm}/km`;
 
   return jsonResponse(200, {
@@ -320,9 +321,11 @@ export const handler = async (event: NetlifyEvent) => {
     distance_miles: Math.round(distanceKm * 0.621371 * 100) / 100,
     billable_km: distanceKm,
     duration_text: durationText,
+    delivery_charge: deliveryFee,
     delivery_fee: deliveryFee,
     rate_per_km: ratePerKm,
     delivery_tier_label: tierLabel,
+    pricing_tier_label: tierLabel,
     availability_message: `Deliverable (${distanceKm.toFixed(1)} KM away • Unlimited Distance)`,
     route_polyline: routePolyline,
     customer_latitude: destLat,

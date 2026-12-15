@@ -15,6 +15,7 @@ import {
   Sparkles,
   Search,
   RefreshCw,
+  Tag,
 } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
@@ -23,10 +24,11 @@ import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { CustomerLocation, Order, PaymentMethod } from '../types/restaurant';
 import { requestCentralLocation, getOrCreateLocationDeviceId, LocationError, LocationErrorCode, GeolocationDiagnostics } from '../utils/locationService';
 import { openOwnerWhatsAppForOrder } from '../utils/whatsappOrder';
+import { isSyntheticPhoneEmail } from '../utils/validation';
 import { LocationErrorGuide, LocationErrorGuideMode } from './LocationErrorGuide';
-import { GoogleDeliveryMap } from './GoogleDeliveryMap';
 import { safeFetchJson } from '../utils/safeFetch';
-import { createOrder } from '../services/supabaseService';
+import { createOrder, generateUniqueOrderNumber } from '../services/supabaseService';
+import { invokeDeliveryDistanceCalculation } from '../services/deliveryDistanceService';
 import { getCustomerSupabaseClient } from '../lib/supabaseClient';
 import { supabase } from '../supabaseClient';
 
@@ -82,6 +84,8 @@ async function ensureRazorpaySdkLoaded(): Promise<any> {
   return (window as any).Razorpay;
 }
 
+let netlifyPaymentsSupported: boolean | null = null;
+
 async function postPaymentWithFallback(
   netlifyPath: string,
   apiPath: string,
@@ -93,14 +97,18 @@ async function postPaymentWithFallback(
   const isUnmountedHostResponse = (res: { status: number; rawText: string }) =>
     res.status === 404 || res.status === 405 || res.rawText.trim().startsWith('<');
 
-  // 1. Primary: Netlify Function (also aliased on Express server.ts)
-  const primary = await safeFetchJson<any>(netlifyPath, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  if (!isUnmountedHostResponse(primary)) {
-    return primary;
+  // 1. Primary: Netlify Function (skipped on subsequent calls once 404/HTML host is detected)
+  if (netlifyPaymentsSupported !== false) {
+    const primary = await safeFetchJson<any>(netlifyPath, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!isUnmountedHostResponse(primary)) {
+      netlifyPaymentsSupported = true;
+      return primary;
+    }
+    netlifyPaymentsSupported = false;
   }
 
   // 2. Secondary: Express backend /api/payments/*
@@ -193,11 +201,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     subtotal,
     deliveryFee,
     distanceKm,
-    distanceMiles,
     billableKm,
     ratePerKm,
     durationText,
-    routePolyline,
     deliveryStatus,
     deliveryError,
     deliveryAvailable,
@@ -217,6 +223,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     calculateDeliveryForAddress,
     clearDeliveryCalculation,
     setIsLocationModalOpen,
+    appliedCoupon,
+    couponError,
+    validatingCoupon,
+    discountAmount,
+    applyCouponCode,
+    removeCoupon,
+    setAppliedCouponDirect,
+    setCouponErrorDirect,
     finalTotal,
     clearCart,
     hasSoldOutItems,
@@ -226,7 +240,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     canOrder,
     t,
     notifyOrderBlocked,
-    recheckLocationBeforePayment,
   } = useLocation();
   const blockedTooltip = t.turnOnToOrder;
   const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
@@ -276,20 +289,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     return '';
   };
 
-  const getStoredEmail = () => {
-    if (customer?.email?.trim()) return customer.email.trim();
-    try {
-      const saved = localStorage.getItem('sai_mess_customer_email');
-      if (saved && saved.trim()) return saved.trim();
-      const raw = localStorage.getItem('sai_mess_customer_profile');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed.email?.trim()) return parsed.email.trim();
-      }
-    } catch {}
-    return '';
-  };
-
   const getStoredAddress = () => {
     try {
       return (
@@ -303,7 +302,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const [customerName, setCustomerName] = useState<string>(getStoredName);
   const [customerPhone, setCustomerPhone] = useState<string>(getStoredPhone);
-  const [customerEmail, setCustomerEmail] = useState<string>(getStoredEmail);
   const [deliveryAddress, setDeliveryAddress] = useState<string>(getStoredAddress);
   const [notes, setNotes] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash_on_delivery');
@@ -320,9 +318,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       const cleanPhone = String(customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
       if (cleanPhone.length === 10) {
         setCustomerPhone((prev) => (switchedAccount || !prev ? cleanPhone : prev));
-      }
-      if (customer.email?.trim()) {
-        setCustomerEmail(customer.email.trim());
       }
     } else {
       lastAutoFilledCustomerIdRef.current = null;
@@ -352,17 +347,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const recalcTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const addressInputRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Coupon state
-  const [couponCode, setCouponCode] = useState('');
-  const [appliedCoupon, setAppliedCoupon] = useState<{
-    code: string;
-    offer_type: string;
-    discount_amount: number;
-    free_item_name?: string;
-    description: string;
-  } | null>(null);
-  const [validatingCoupon, setValidatingCoupon] = useState(false);
-  const [couponError, setCouponError] = useState<string | null>(null);
+  // Coupon state (synced with CartContext)
+  const [couponCode, setCouponCode] = useState(() => appliedCoupon?.code || '');
+  const manualCouponInteractedRef = useRef<boolean>(false);
 
   // Input change handlers with instant local persistence so inputs are never lost
   const handleNameChange = (val: string) => {
@@ -377,13 +364,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setCustomerPhone(clean);
     try {
       localStorage.setItem('sai_mess_customer_phone', clean);
-    } catch {}
-  };
-
-  const handleEmailChange = (val: string) => {
-    setCustomerEmail(val);
-    try {
-      localStorage.setItem('sai_mess_customer_email', val);
     } catch {}
   };
 
@@ -526,12 +506,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       addressDirtyRef.current = false;
       const name = getStoredName();
       const phone = getStoredPhone();
-      const email = getStoredEmail();
       const addr = confirmedAddress || getStoredAddress();
 
       if (name) setCustomerName(name);
       if (phone) setCustomerPhone(phone);
-      if (email) setCustomerEmail(email);
       if (addr) setDeliveryAddress(addr);
 
       try {
@@ -560,26 +538,56 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   }, [customer, isOpen, confirmedAddress]);
 
-  // Auto-apply exclusive 1-person birthday coupon if customer is eligible
+  // Sync couponCode input if applied in CartDrawer
   useEffect(() => {
-    if (isOpen && birthdayOffer?.coupon && birthdayOffer.coupon.status === 'active' && !isClosedToday) {
-      handleApplyCoupon(birthdayOffer.coupon.code);
+    if (isOpen && appliedCoupon?.code && couponCode !== appliedCoupon.code) {
+      setCouponCode(appliedCoupon.code);
     }
-  }, [isOpen, birthdayOffer?.coupon?.code, subtotal, isClosedToday]);
+  }, [isOpen, appliedCoupon?.code]);
 
-  const handleApplyCoupon = async (codeToUse?: string) => {
+  // Auto-apply exclusive 1-person birthday coupon if customer is eligible & no manual coupon was applied/removed
+  useEffect(() => {
+    const bdayMinOrder = Number(birthdayOffer?.coupon?.min_order_amount ?? 0);
+    if (
+      isOpen &&
+      !appliedCoupon &&
+      !manualCouponInteractedRef.current &&
+      birthdayOffer?.coupon &&
+      birthdayOffer.coupon.status === 'active' &&
+      !isClosedToday &&
+      subtotal > 0 &&
+      subtotal >= bdayMinOrder
+    ) {
+      handleApplyCoupon(birthdayOffer.coupon.code, { silent: true });
+    }
+  }, [isOpen, birthdayOffer?.coupon?.code, birthdayOffer?.coupon?.min_order_amount, subtotal, isClosedToday, appliedCoupon]);
+
+  const handleApplyCoupon = async (codeToUse?: string, options?: { silent?: boolean }) => {
     if (isClosedToday) {
-      setCouponError('Restaurant is closed today. Coupons cannot be redeemed today.');
+      setCouponErrorDirect('Restaurant is closed today. Coupons cannot be redeemed today.');
       return;
     }
     const code = (codeToUse || couponCode).trim().toUpperCase();
-    if (!code) return;
-    setCouponError(null);
-    setValidatingCoupon(true);
+    if (!code) {
+      if (!options?.silent) setCouponErrorDirect('Please enter a coupon code.');
+      return;
+    }
+
+    if (!options?.silent) {
+      manualCouponInteractedRef.current = true;
+    }
+
+    // Check if it matches the logged-in customer's birthday offer directly in memory first if server/supabase doesn't have it
+    const ok = await applyCouponCode(code, { silent: true });
+    if (ok) {
+      setCouponCode(code);
+      return;
+    }
+
+    // Birthday client fallback if not found in promo_coupons/backend
     try {
       const client = (await getCustomerSupabaseClient()) || supabase;
       let matchedCoupon: any = null;
-
       if (client) {
         const { data: dbCoupon } = await client
           .from('birthday_coupons')
@@ -593,67 +601,68 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         matchedCoupon = birthdayOffer.coupon;
       }
 
-      if (!matchedCoupon) {
-        setCouponError('Invalid or expired coupon code');
-        setAppliedCoupon(null);
+      if (matchedCoupon) {
+        if (matchedCoupon.status !== 'active') {
+          if (!options?.silent) setCouponErrorDirect(`Coupon is ${matchedCoupon.status || 'unavailable'}`);
+          setAppliedCouponDirect(null);
+          return;
+        }
+        if (matchedCoupon.valid_until && new Date(matchedCoupon.valid_until).getTime() < Date.now()) {
+          if (!options?.silent) setCouponErrorDirect('This birthday coupon has expired.');
+          setAppliedCouponDirect(null);
+          return;
+        }
+        const minOrder = Number(matchedCoupon.min_order_amount ?? matchedCoupon.min_order_value ?? 0);
+        if (subtotal < minOrder) {
+          if (!options?.silent) setCouponErrorDirect(`Minimum order amount of ₹${minOrder} required for this coupon.`);
+          setAppliedCouponDirect(null);
+          return;
+        }
+        let computedDiscount = 0;
+        const rawDiscountVal = Number(matchedCoupon.discount_value ?? matchedCoupon.discount_percentage ?? matchedCoupon.fixed_discount_amount ?? 0);
+        const maxCap = Number(matchedCoupon.max_discount_amount ?? matchedCoupon.max_discount_cap ?? 0);
+        if (matchedCoupon.offer_type === 'flat_discount' || matchedCoupon.offer_type === 'flat' || matchedCoupon.offer_type === 'fixed') {
+          computedDiscount = Math.min(subtotal, Math.max(0, rawDiscountVal));
+        } else if (matchedCoupon.offer_type === 'percentage_discount' || matchedCoupon.offer_type === 'percentage') {
+          computedDiscount = Math.round((subtotal * Math.max(0, rawDiscountVal)) / 100);
+          if (maxCap > 0) computedDiscount = Math.min(computedDiscount, maxCap);
+          computedDiscount = Math.min(subtotal, computedDiscount);
+        }
+        setAppliedCouponDirect({
+          code: matchedCoupon.code,
+          coupon_kind: 'birthday',
+          offer_type: matchedCoupon.offer_type,
+          discount_value: rawDiscountVal,
+          min_order_value: minOrder,
+          max_discount_cap: maxCap,
+          discount_amount: computedDiscount,
+          free_item_name: matchedCoupon.free_item_name || undefined,
+          valid_until: matchedCoupon.valid_until,
+          description:
+            matchedCoupon.description ||
+            birthdayOffer?.greeting_message ||
+            'Birthday Special Reward',
+        });
+        setCouponErrorDirect(null);
+        setCouponCode(matchedCoupon.code);
         return;
       }
 
-      if (matchedCoupon.status !== 'active') {
-        setCouponError(`Coupon is ${matchedCoupon.status || 'unavailable'}`);
-        setAppliedCoupon(null);
-        return;
+      if (!options?.silent) {
+        // Trigger normal validation to surface exact server error message (expired / min order / invalid)
+        await applyCouponCode(code, { silent: false });
       }
-
-      if (matchedCoupon.valid_until && new Date(matchedCoupon.valid_until).getTime() < Date.now()) {
-        setCouponError('This birthday coupon has expired.');
-        setAppliedCoupon(null);
-        return;
-      }
-
-      const minOrder = Number(matchedCoupon.min_order_amount ?? matchedCoupon.min_order_value ?? 0);
-      if (subtotal < minOrder) {
-        setCouponError(`Minimum order amount of ₹${minOrder} required for this coupon.`);
-        setAppliedCoupon(null);
-        return;
-      }
-
-      let computedDiscount = 0;
-      const rawDiscountVal = Number(matchedCoupon.discount_value ?? matchedCoupon.discount_percentage ?? matchedCoupon.fixed_discount_amount ?? 0);
-      const maxCap = Number(matchedCoupon.max_discount_amount ?? matchedCoupon.max_discount_cap ?? 0);
-      if (matchedCoupon.offer_type === 'flat_discount' || matchedCoupon.offer_type === 'flat' || matchedCoupon.offer_type === 'fixed') {
-        computedDiscount = Math.min(subtotal, Math.max(0, rawDiscountVal));
-      } else if (matchedCoupon.offer_type === 'percentage_discount' || matchedCoupon.offer_type === 'percentage') {
-        computedDiscount = Math.round((subtotal * Math.max(0, rawDiscountVal)) / 100);
-        if (maxCap > 0) computedDiscount = Math.min(computedDiscount, maxCap);
-        computedDiscount = Math.min(subtotal, computedDiscount);
-      }
-
-      setAppliedCoupon({
-        code: matchedCoupon.code,
-        offer_type: matchedCoupon.offer_type,
-        discount_amount: computedDiscount,
-        free_item_name: matchedCoupon.free_item_name || undefined,
-        description:
-          matchedCoupon.description ||
-          birthdayOffer?.greeting_message ||
-          'Birthday Special Reward',
-      });
-      setCouponCode(matchedCoupon.code);
     } catch (err: any) {
-      setCouponError(err.message || 'Error validating coupon');
-    } finally {
-      setValidatingCoupon(false);
+      if (!options?.silent) setCouponErrorDirect(err.message || 'Error validating coupon');
     }
   };
 
   const handleRemoveCoupon = () => {
-    setAppliedCoupon(null);
+    manualCouponInteractedRef.current = true;
+    removeCoupon();
     setCouponCode('');
-    setCouponError(null);
   };
 
-  const discountAmount = appliedCoupon ? appliedCoupon.discount_amount : 0;
   const payableTotal = Math.max(0, subtotal - discountAmount) + deliveryFee;
 
   // Location state
@@ -674,7 +683,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   });
 
   // Processing state
-  const [locationShareConsent, setLocationShareConsent] = useState<boolean>(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
@@ -903,18 +911,28 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       updateCustomerProfile({ phone: cleanPhone }).catch(() => {});
     }
 
+    const isCouponEligibleForOrder = Boolean(
+      appliedCoupon &&
+        subtotal > 0 &&
+        subtotal >= Number(appliedCoupon.min_order_value || 0) &&
+        (discountAmount > 0 || Boolean(appliedCoupon.free_item_name))
+    );
+    const effectiveOrderDiscount = isCouponEligibleForOrder ? discountAmount : 0;
+    const effectiveOrderCouponCode = isCouponEligibleForOrder ? appliedCoupon?.code : undefined;
+
     // 1. Prepare Order Payload (Backend independently verifies driving distance & slab delivery fee)
     const orderPayload = {
       customer_name: customerName.trim(),
       customer_phone: customerPhone.trim(),
-      customer_email: (customer?.email || customerEmail).trim() || undefined,
+      customer_email:
+        customer?.email && !isSyntheticPhoneEmail(customer.email) ? customer.email.trim() : undefined,
       delivery_address: trimmedAddress,
       customer_latitude: activeCoords.latitude,
       customer_longitude: activeCoords.longitude,
       gps_accuracy: activeCoords.accuracy ?? undefined,
       location_id: savedLocationRecord?.id || undefined,
       device_id: getOrCreateLocationDeviceId(),
-      location_share_consent: locationShareConsent,
+      location_share_consent: true,
       location_source: activeLocationSource,
       destination_place_id: selectedPlaceIdRef.current || undefined,
       items: cart.map((i) => ({
@@ -926,7 +944,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       })),
       notes: notes.trim() || undefined,
       customer_id: customer?.id || undefined,
-      coupon_code: appliedCoupon?.code || undefined,
+      coupon_code: effectiveOrderCouponCode,
       idempotency_key: clientGeneratedIdempotencyKey,
     };
 
@@ -938,22 +956,62 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         if (!canOrder) {
           throw new Error(blockedTooltip);
         }
-        if (activeLocationSource === 'gps') {
-          const preCodLocation = await recheckLocationBeforePayment();
-          if (!preCodLocation.ok) {
-            throw new Error(preCodLocation.reason || t.paymentRecheckFailed);
-          }
-          if (
-            typeof preCodLocation.latitude === 'number' &&
-            typeof preCodLocation.longitude === 'number'
-          ) {
-            orderPayload.customer_latitude = preCodLocation.latitude;
-            orderPayload.customer_longitude = preCodLocation.longitude;
+
+        // Backend-verified delivery distance & ₹7/km delivery charge
+        let verifiedDistanceKm =
+          typeof distanceKm === 'number' && Number.isFinite(distanceKm) && distanceKm > 0
+            ? distanceKm
+            : null;
+        let verifiedDeliveryFee =
+          typeof deliveryFee === 'number' && Number.isFinite(deliveryFee) && deliveryFee > 0
+            ? deliveryFee
+            : 0;
+        let verifiedTierLabel = deliveryTierLabel || undefined;
+
+        if (verifiedDistanceKm === null || verifiedDeliveryFee <= 0) {
+          try {
+            const backendCalc = await invokeDeliveryDistanceCalculation({
+              customerLatitude: orderPayload.customer_latitude,
+              customerLongitude: orderPayload.customer_longitude,
+              deliveryAddress: orderPayload.delivery_address,
+              destinationPlaceId: orderPayload.destination_place_id,
+              locationSource: orderPayload.location_source === 'address' ? 'address' : 'gps',
+            });
+            if (backendCalc.ok && typeof backendCalc.data?.distance_km === 'number') {
+              verifiedDistanceKm = Number(backendCalc.data.distance_km);
+              const rawBackendFee =
+                typeof backendCalc.data.delivery_charge === 'number'
+                  ? backendCalc.data.delivery_charge
+                  : typeof backendCalc.data.delivery_fee === 'number'
+                  ? backendCalc.data.delivery_fee
+                  : verifiedDistanceKm > 0
+                  ? Math.max(1, Math.round(verifiedDistanceKm * 7))
+                  : 0;
+              verifiedDeliveryFee =
+                verifiedDistanceKm > 0
+                  ? Math.max(1, Math.round(rawBackendFee > 0 ? rawBackendFee : verifiedDistanceKm * 7))
+                  : 0;
+              verifiedTierLabel =
+                backendCalc.data.pricing_tier_label ||
+                backendCalc.data.delivery_tier_label ||
+                `${verifiedDistanceKm.toFixed(1)} km × ₹7/km`;
+            }
+          } catch {
+            // PostgreSQL BEFORE INSERT trigger also computes distance × ₹7 on the backend
           }
         }
+
+        if (verifiedDistanceKm !== null && verifiedDistanceKm > 0 && verifiedDeliveryFee <= 0) {
+          verifiedDeliveryFee = Math.max(1, Math.round(verifiedDistanceKm * 7));
+        }
+        if (!verifiedTierLabel && verifiedDistanceKm !== null) {
+          verifiedTierLabel = `${verifiedDistanceKm.toFixed(1)} km × ₹7/km`;
+        }
+        const verifiedPayableTotal = Math.max(0, subtotal - effectiveOrderDiscount) + verifiedDeliveryFee;
+
         const createdOrder = await createOrder(
           {
-            order_number: `SSM-${Math.floor(1000 + Math.random() * 9000)}`,
+            order_number: generateUniqueOrderNumber(),
             customer_id: customer?.id,
             customer_name: orderPayload.customer_name,
             customer_phone: cleanPhone.slice(-10),
@@ -964,21 +1022,23 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             customer_longitude: orderPayload.customer_longitude,
             gps_accuracy: orderPayload.gps_accuracy,
             google_maps_url: `https://www.google.com/maps?q=${orderPayload.customer_latitude},${orderPayload.customer_longitude}`,
-            distance_km: distanceKm ?? undefined,
-            delivery_tier_label: deliveryTierLabel || undefined,
+            distance_km: verifiedDistanceKm ?? undefined,
+            delivery_tier_label: verifiedTierLabel,
             location_share_consent: orderPayload.location_share_consent,
             subtotal,
-            delivery_fee: deliveryFee,
-            discount_amount: discountAmount,
-            coupon_code: appliedCoupon?.code || undefined,
+            delivery_fee: verifiedDeliveryFee,
+            discount_amount: effectiveOrderDiscount,
+            coupon_code: effectiveOrderCouponCode,
             idempotency_key: clientGeneratedIdempotencyKey,
-            final_total: payableTotal,
+            final_total: verifiedPayableTotal,
             payment_method: 'cash_on_delivery',
             payment_status: 'pending',
-            order_status: 'order_placed',
+            order_status: 'new',
             notes: [
               orderPayload.notes,
-              appliedCoupon ? `Coupon Applied: ${appliedCoupon.code} (-₹${discountAmount})` : '',
+              isCouponEligibleForOrder && appliedCoupon
+                ? `Coupon Applied: ${appliedCoupon.code} (-₹${effectiveOrderDiscount})`
+                : '',
             ]
               .filter(Boolean)
               .join(' | ') || undefined,
@@ -993,17 +1053,30 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           }))
         );
 
-        // Mark birthday coupon redeemed in Supabase if applied
-        if (appliedCoupon?.code) {
-          try {
-            const client = (await getCustomerSupabaseClient()) || supabase;
-            if (client) {
-              await client
-                .from('birthday_coupons')
-                .update({ status: 'redeemed', redeemed_at: new Date().toISOString() })
-                .eq('code', appliedCoupon.code);
-            }
-          } catch {}
+        // Mark coupon redeemed/used in Supabase & backend if applied
+        if (isCouponEligibleForOrder && appliedCoupon?.code) {
+          if (appliedCoupon.coupon_kind === 'promo') {
+            fetch('/api/coupons/record-use', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                code: appliedCoupon.code,
+                order_number: createdOrder.order_number,
+                customer_name: orderPayload.customer_name,
+                discount_amount: effectiveOrderDiscount,
+              }),
+            }).catch(() => {});
+          } else {
+            try {
+              const client = (await getCustomerSupabaseClient()) || supabase;
+              if (client) {
+                await client
+                  .from('birthday_coupons')
+                  .update({ status: 'redeemed', redeemed_at: new Date().toISOString() })
+                  .eq('code', appliedCoupon.code);
+              }
+            } catch {}
+          }
         }
 
         if (!completedSubmissionKeysRef.current.has(clientGeneratedIdempotencyKey)) {
@@ -1020,19 +1093,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       // -------------------------------------------------------------
       // 3. PAY ONLINE WITH RAZORPAY FLOW
       // -------------------------------------------------------------
-      // Re-check GPS location right before Razorpay payment step only when using live GPS
-      if (activeLocationSource === 'gps') {
-        const prePaymentLocation = await recheckLocationBeforePayment();
-        if (!prePaymentLocation.ok) {
-          throw new Error(prePaymentLocation.reason || t.paymentRecheckFailed);
-        }
-        if (
-          typeof prePaymentLocation.latitude === 'number' &&
-          typeof prePaymentLocation.longitude === 'number'
-        ) {
-          orderPayload.customer_latitude = prePaymentLocation.latitude;
-          orderPayload.customer_longitude = prePaymentLocation.longitude;
-        }
+      if (!canOrder) {
+        throw new Error(blockedTooltip);
       }
 
       const custSupabase = await getCustomerSupabaseClient().catch(() => null);
@@ -1046,7 +1108,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         {
           items: orderPayload.items,
           receipt: `rcpt_${Date.now()}`,
-          coupon_code: appliedCoupon?.code || undefined,
+          coupon_code: effectiveOrderCouponCode,
           customer_id: orderPayload.customer_id,
           customer_name: orderPayload.customer_name,
           customer_phone: orderPayload.customer_phone,
@@ -1100,7 +1162,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         prefill: {
           name: customerName,
           contact: cleanPhone.slice(-10),
-          email: customer?.email || customerEmail || undefined,
+          email:
+            customer?.email && !isSyntheticPhoneEmail(customer.email) ? customer.email.trim() : undefined,
         },
         theme: {
           color: '#5B4632',
@@ -1353,19 +1416,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <p className="text-[10px] text-stone-500 mt-1">Receipt & delivery notifications will be sent to this number</p>
                 </div>
               </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#5B4632] mb-1">
-                  Email Address <span className="text-stone-400 font-normal">(Optional, for digital receipt)</span>
-                </label>
-                <input
-                  type="email"
-                  placeholder="e.g. yourname@example.com"
-                  value={customerEmail}
-                  onChange={(e) => handleEmailChange(e.target.value)}
-                  className="w-full px-3.5 py-2 text-xs sm:text-sm bg-white border border-[#DFCFC0] rounded-lg text-stone-900 placeholder:text-stone-400 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-[#C8792C]/30 focus:border-[#C8792C] transition-all"
-                />
-              </div>
             </div>
 
             {/* Location & Address */}
@@ -1398,24 +1448,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   </button>
                 </div>
               </div>
-
-              {coords && (
-                <GoogleDeliveryMap
-                  mode="route-preview"
-                  restaurantLocation={restaurantOrigin}
-                  customerLocation={{
-                    latitude: coords.latitude,
-                    longitude: coords.longitude,
-                    address: deliveryAddress || confirmedAddress,
-                  }}
-                  encodedPolyline={routePolyline}
-                  distanceKm={distanceKm}
-                  distanceMiles={distanceMiles}
-                  durationText={durationText}
-                  height="195px"
-                  interactive={true}
-                />
-              )}
 
               {coords && deliveryStatus === 'calculated' && distanceKm !== null && (
                 <div
@@ -1643,19 +1675,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   className="w-full px-3 py-2 text-xs bg-stone-50 border border-stone-300 rounded-lg text-stone-900 focus:bg-white focus:outline-hidden focus:border-amber-600"
                 />
               </div>
-
-              {/* Privacy & WhatsApp GPS Location Sharing Consent */}
-              <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-[#FAF7F2] border border-[#DFCFC0] text-[11px] text-[#4B3929] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={locationShareConsent}
-                  onChange={(e) => setLocationShareConsent(e.target.checked)}
-                  className="mt-0.5 rounded border-stone-300 text-[#C8792C] focus:ring-[#C8792C] cursor-pointer"
-                />
-                <span className="leading-snug">
-                  <strong className="text-[#3D2D1F]">Delivery Location Sharing Consent:</strong> I consent to share my GPS coordinates and Google Maps pin with the Sri Sathya Sai Mess owner via WhatsApp strictly for delivering this order.
-                </span>
-              </label>
             </div>
 
             {/* Payment Method Selection */}
@@ -1750,25 +1769,82 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
             </div>
 
-            {/* Automatic Exclusive Birthday Offer Banner (No manual code input needed) */}
-            {appliedCoupon && (
-              <div className="p-3.5 bg-emerald-50/95 rounded-xl border border-emerald-300 flex items-center justify-between text-xs shadow-xs">
-                <div className="flex items-center gap-2.5">
-                  <span className="text-2xl">🎂</span>
-                  <div>
-                    <span className="font-bold text-emerald-950 block text-xs">
-                      Exclusive 1-Person Birthday Gift Auto-Applied:
+            {/* Coupon Code Blank & Applied Offer Card */}
+            <div className="space-y-2.5 pt-2 border-t border-[#EFE8DF]">
+              <h3 className="text-xs font-bold text-[#5B4632] uppercase tracking-wider flex items-center gap-1.5">
+                <Tag className="w-3.5 h-3.5 text-[#C8792C]" />
+                <span>4. Apply Coupon Code</span>
+              </h3>
+
+              {appliedCoupon && subtotal >= Number(appliedCoupon.min_order_value || 0) ? (
+                <div className="p-3.5 bg-emerald-50/95 rounded-xl border border-emerald-300 flex items-center justify-between gap-2 text-xs shadow-xs">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="text-xl shrink-0">
+                      {appliedCoupon.coupon_kind === 'birthday' ? '🎂' : '🎟️'}
                     </span>
-                    <span className="text-emerald-800 text-[11px] font-medium block">
-                      {appliedCoupon.description} &bull; Code: <strong className="font-mono">{appliedCoupon.code}</strong>
+                    <div className="min-w-0">
+                      <span className="font-bold text-emerald-950 block text-xs">
+                        {appliedCoupon.coupon_kind === 'birthday'
+                          ? 'Birthday Offer Applied:'
+                          : 'Coupon Offer Applied:'}
+                      </span>
+                      <span className="text-emerald-800 text-[11px] font-medium block truncate">
+                        {appliedCoupon.description}
+                        {Number(appliedCoupon.min_order_value || 0) > 0
+                          ? ` • Min ₹${appliedCoupon.min_order_value}`
+                          : ''}
+                        {' '}
+                        &bull; Code:{' '}
+                        <strong className="font-mono">{appliedCoupon.code}</strong>
+                        {discountAmount > 0 ? ` (Saved ₹${discountAmount})` : ''}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded-full border border-emerald-300">
+                      Applied ✓
                     </span>
+                    <button
+                      type="button"
+                      onClick={handleRemoveCoupon}
+                      className="text-[11px] font-bold text-red-600 hover:underline cursor-pointer"
+                    >
+                      Remove
+                    </button>
                   </div>
                 </div>
-                <span className="px-2.5 py-1 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded-full border border-emerald-300 shrink-0">
-                  Applied ✓
-                </span>
-              </div>
-            )}
+              ) : (
+                <div className="p-3 bg-[#FAF7F2] rounded-xl border border-[#DFCFC0] space-y-2">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={couponCode}
+                      onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleApplyCoupon();
+                        }
+                      }}
+                      placeholder="Enter coupon code (e.g. SAIMESS20)"
+                      className="flex-1 min-w-0 px-3 py-2 text-xs font-mono uppercase bg-white border border-[#DFCFC0] rounded-lg text-[#3D2D1F] placeholder-stone-400 focus:outline-hidden focus:border-[#C8792C]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleApplyCoupon()}
+                      disabled={validatingCoupon || !couponCode.trim()}
+                      className="px-4 py-2 bg-[#5B4632] hover:bg-[#3F3021] text-[#F4D9A0] text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5 shrink-0"
+                    >
+                      {validatingCoupon ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                      <span>Apply</span>
+                    </button>
+                  </div>
+                  {couponError && (
+                    <p className="text-[11px] text-red-600 font-medium leading-snug">{couponError}</p>
+                  )}
+                </div>
+              )}
+            </div>
 
             {/* Billing Summary Box */}
             <div className="p-4 bg-[#FAF7F2] rounded-xl border border-[#DFCFC0] space-y-2.5 text-xs">
@@ -1806,8 +1882,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               {appliedCoupon && discountAmount > 0 && (
                 <div className="flex justify-between text-emerald-700 font-semibold">
                   <span className="flex items-center gap-1">
-                    <Gift className="w-3 h-3" />
-                    Birthday Discount ({appliedCoupon.code})
+                    {appliedCoupon.coupon_kind === 'birthday' ? (
+                      <Gift className="w-3 h-3" />
+                    ) : (
+                      <Tag className="w-3 h-3" />
+                    )}
+                    {appliedCoupon.coupon_kind === 'birthday' ? 'Birthday Discount' : 'Coupon Discount'} ({appliedCoupon.code})
                   </span>
                   <span className="tabular-nums">-₹{discountAmount}</span>
                 </div>

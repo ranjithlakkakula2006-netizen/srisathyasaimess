@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, Star, Utensils, Bike, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 import { OrderReview } from '../types/restaurant';
 import { createReview } from '../services/supabaseService';
@@ -8,6 +8,7 @@ interface CustomerReviewModalProps {
   onClose: () => void;
   initialOrderNumber?: string;
   initialCustomerName?: string;
+  initialOrderedItems?: string[];
   onReviewSubmitted?: (review: OrderReview) => void;
 }
 
@@ -18,9 +19,9 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
   onClose,
   initialOrderNumber = '',
   initialCustomerName = '',
+  initialOrderedItems = [],
   onReviewSubmitted,
 }) => {
-  const [orderNumber, setOrderNumber] = useState(initialOrderNumber);
   const [customerName, setCustomerName] = useState(initialCustomerName);
   const [rating, setRating] = useState(5);
   const [hoverRating, setHoverRating] = useState(0);
@@ -32,30 +33,50 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
   const [isSuccess, setIsSuccess] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
+  useEffect(() => {
+    if (isOpen) {
+      setCustomerName(initialCustomerName || '');
+      setRating(5);
+      setFoodTasteRating(5);
+      setDeliveryRating(5);
+      setComment('');
+      setIsSuccess(false);
+      setErrorMessage('');
+    }
+  }, [isOpen, initialCustomerName, initialOrderNumber]);
+
   if (!isOpen) return null;
+
+  const cleanOrderedItems = (initialOrderedItems || [])
+    .map((item) => String(item || '').trim())
+    .filter(Boolean);
+
+  const dishFocusText =
+    cleanOrderedItems.length > 0
+      ? cleanOrderedItems.slice(0, 2).join(', ') + (cleanOrderedItems.length > 2 ? ` +${cleanOrderedItems.length - 2} more` : '')
+      : '';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
 
-    if (!orderNumber.trim()) {
-      setErrorMessage('Please enter your Order ID (e.g. SSM-1001)');
-      return;
-    }
     if (!customerName.trim()) {
       setErrorMessage('Please enter your name');
       return;
     }
     if (!comment.trim()) {
-      setErrorMessage('Please share a few words about your meal experience');
+      setErrorMessage('Please share a few words about your ordered food');
       return;
     }
 
     setIsSubmitting(true);
     try {
+      const cleanOrderNumber = initialOrderNumber.trim().replace(/^#/, '');
       const savedReview = await createReview({
-        order_id: orderNumber.trim(),
-        order_number: orderNumber.trim(),
+        ...(cleanOrderNumber
+          ? { order_id: cleanOrderNumber, order_number: cleanOrderNumber }
+          : {}),
+        ...(cleanOrderedItems.length > 0 ? { ordered_items: cleanOrderedItems } : {}),
         customer_name: customerName.trim(),
         rating,
         comment: comment.trim(),
@@ -63,6 +84,8 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
         delivery_rating: deliveryRating,
       });
 
+      setComment('');
+      setRating(5);
       setIsSuccess(true);
       if (onReviewSubmitted && savedReview) {
         onReviewSubmitted(savedReview);
@@ -71,7 +94,7 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
       setTimeout(() => {
         setIsSuccess(false);
         onClose();
-      }, 2000);
+      }, 1800);
     } catch (err: any) {
       setErrorMessage(err.message || 'Error submitting feedback');
     } finally {
@@ -89,7 +112,7 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
               Sri Sathya Sai Mess
             </span>
             <h2 className="text-lg font-serif font-bold text-stone-50">
-              Customer Feedback & Rating
+              {cleanOrderedItems.length > 0 ? 'Review Your Ordered Food' : 'Write a Food Review'}
             </h2>
           </div>
           <button
@@ -107,11 +130,11 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
             </div>
             <h3 className="text-lg font-bold text-stone-900">Thank You for Your Review!</h3>
             <p className="text-xs text-stone-600 leading-relaxed max-w-xs mx-auto">
-              Your feedback has been received. It helps our kitchen maintain authentic military & homestyle standards every day.
+              Your review is now published in the Reviews section for all customers to see.
             </p>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="p-6 space-y-5 text-xs text-stone-700">
+          <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs text-stone-700">
             {errorMessage && (
               <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
                 <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
@@ -119,35 +142,51 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
               </div>
             )}
 
-            {/* Order & Customer Details */}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-stone-800 mb-1">
-                  Order ID <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. SSM-1002"
-                  value={orderNumber}
-                  onChange={(e) => setOrderNumber(e.target.value)}
-                  className="w-full px-3 py-2 bg-stone-50 border border-stone-300 rounded-lg text-stone-900 font-mono text-xs focus:bg-white focus:outline-hidden focus:border-amber-600"
-                />
+            {/* Ordered Food Summary Banner */}
+            {(initialOrderNumber || cleanOrderedItems.length > 0) && (
+              <div className="p-3 bg-[#FAF7F2] border border-[#E5D7C6] rounded-xl space-y-2">
+                {initialOrderNumber && (
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-[#5B4632] uppercase tracking-wider">
+                      Order #{initialOrderNumber.replace(/^#/, '')}
+                    </span>
+                    <span className="text-emerald-700 font-semibold">Verified Order</span>
+                  </div>
+                )}
+                {cleanOrderedItems.length > 0 && (
+                  <div className="space-y-1">
+                    <span className="text-[11px] text-stone-600 font-medium block">
+                      Reviewing dishes you ordered:
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {cleanOrderedItems.map((dish, idx) => (
+                        <span
+                          key={idx}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-[#DFCFC0] text-[10px] font-semibold text-[#5B4632]"
+                        >
+                          <Utensils className="w-2.5 h-2.5 text-[#C8792C]" />
+                          <span>{dish}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
+            )}
 
-              <div>
-                <label className="block text-xs font-semibold text-stone-800 mb-1">
-                  Your Name <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Ramesh Reddy"
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  className="w-full px-3 py-2 bg-stone-50 border border-stone-300 rounded-lg text-stone-900 text-xs focus:bg-white focus:outline-hidden focus:border-amber-600"
-                />
-              </div>
+            {/* Customer Name */}
+            <div>
+              <label className="block text-xs font-semibold text-stone-800 mb-1">
+                Your Name <span className="text-red-500">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. Ramesh Reddy"
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                className="w-full px-3 py-2 bg-stone-50 border border-stone-300 rounded-lg text-stone-900 text-xs focus:bg-white focus:outline-hidden focus:border-amber-600"
+              />
             </div>
 
             {/* Overall Star Rating */}
@@ -190,14 +229,14 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
               <div className="p-3 bg-stone-50 rounded-lg border border-stone-200 space-y-1">
                 <span className="text-[11px] font-semibold text-stone-700 flex items-center gap-1">
                   <Utensils className="w-3.5 h-3.5 text-amber-600" />
-                  Food & Spices
+                  Food &amp; Spices
                 </span>
                 <select
                   value={foodTasteRating}
                   onChange={(e) => setFoodTasteRating(parseInt(e.target.value, 10))}
                   className="w-full px-2 py-1.5 bg-white border border-stone-300 rounded text-xs text-stone-800"
                 >
-                  <option value={5}>5 ★ - Authentic & Tasty</option>
+                  <option value={5}>5 ★ - Authentic &amp; Tasty</option>
                   <option value={4}>4 ★ - Very Good</option>
                   <option value={3}>3 ★ - Average</option>
                   <option value={2}>2 ★ - Needs Spices</option>
@@ -208,14 +247,14 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
               <div className="p-3 bg-stone-50 rounded-lg border border-stone-200 space-y-1">
                 <span className="text-[11px] font-semibold text-stone-700 flex items-center gap-1">
                   <Bike className="w-3.5 h-3.5 text-amber-600" />
-                  Delivery & Packaging
+                  Delivery &amp; Packing
                 </span>
                 <select
                   value={deliveryRating}
                   onChange={(e) => setDeliveryRating(parseInt(e.target.value, 10))}
                   className="w-full px-2 py-1.5 bg-white border border-stone-300 rounded text-xs text-stone-800"
                 >
-                  <option value={5}>5 ★ - Hot & Fast</option>
+                  <option value={5}>5 ★ - Hot &amp; Fast</option>
                   <option value={4}>4 ★ - Good Time</option>
                   <option value={3}>3 ★ - Average</option>
                   <option value={2}>2 ★ - Slight Delay</option>
@@ -227,12 +266,19 @@ export const CustomerReviewModal: React.FC<CustomerReviewModalProps> = ({
             {/* Comment */}
             <div>
               <label className="block text-xs font-semibold text-stone-800 mb-1">
-                Your Review & Dish Comments <span className="text-red-500">*</span>
+                {dishFocusText
+                  ? `How was your ${dishFocusText}?`
+                  : 'Your Review & Dish Comments'}{' '}
+                <span className="text-red-500">*</span>
               </label>
               <textarea
                 required
                 rows={3}
-                placeholder="How was the mutton tenderness, biryani aroma, leaf meal sides, or boti fry? What did you love?"
+                placeholder={
+                  dishFocusText
+                    ? `Share how ${dishFocusText} tasted, portion size, spice level, and freshness...`
+                    : 'How was the mutton tenderness, biryani aroma, leaf meal sides, or boti fry? What did you love?'
+                }
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
                 className="w-full px-3 py-2 bg-stone-50 border border-stone-300 rounded-lg text-stone-900 text-xs focus:bg-white focus:outline-hidden focus:border-amber-600"

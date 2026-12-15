@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Sparkles,
+  Award,
   ArrowRight,
   Plus,
   Check,
@@ -10,7 +11,8 @@ import { FoodItem } from '../types/restaurant';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
-import { handleImgError } from '../utils/imageUrl';
+import { handleImgError, resolveFoodImageUrl } from '../utils/imageUrl';
+import { triggerFlyToCartAnimation } from '../utils/flyToCart';
 
 interface DailySpecialsBannerProps {
   foodItems: FoodItem[];
@@ -26,6 +28,7 @@ export const DailySpecialsBanner: React.FC<DailySpecialsBannerProps> = ({
   const { isClosedToday } = useRestaurantStatus();
   const blockedTooltip = isLocationEnabled ? t.outsideRadiusShort : t.turnOnToOrder;
   const [addedDealId, setAddedDealId] = useState<string | null>(null);
+  const dealImageRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Curated Featured Daily Specials & Limited Combos
   const DAILY_SPECIALS = [
@@ -118,6 +121,13 @@ export const DailySpecialsBanner: React.FC<DailySpecialsBannerProps> = ({
     }
     const itemToAdd: FoodItem = existing || deal.fallbackItem;
 
+    triggerFlyToCartAnimation({
+      sourceEl: dealImageRefs.current[deal.id] || null,
+      imageUrl:
+        resolveFoodImageUrl(itemToAdd.image_url, itemToAdd.name, itemToAdd.category_name) ||
+        deal.image,
+      itemName: itemToAdd.name,
+    });
     addToCart(itemToAdd);
     setAddedDealId(deal.id);
 
@@ -128,67 +138,96 @@ export const DailySpecialsBanner: React.FC<DailySpecialsBannerProps> = ({
 
   return (
     <section className="relative z-20 -mt-6 sm:-mt-8 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-      {/* Container with warm Mocha Brown backdrop */}
-      <div className="bg-[#3F3021] text-stone-100 rounded-2xl border border-[#C8792C]/40 shadow-2xl overflow-hidden backdrop-blur-md">
-        
-        {/* Top Announcement Bar */}
-        <div className="px-3 sm:px-5 py-2.5 sm:py-3 bg-gradient-to-r from-[#C8792C] via-[#E09247] to-[#C8792C] text-[#2A1F15] flex flex-wrap items-center justify-between gap-2.5 text-xs font-bold border-b border-[#F4D9A0]/40">
-          <div className="flex items-center gap-2">
-            <span className="flex h-2 w-2 relative">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#2A1F15] opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-[#2A1F15]"></span>
-            </span>
-            <span className="uppercase tracking-wider text-[11px] sm:text-xs">🔥 Today's Special Offers & Daily Deals</span>
-            <span className="hidden sm:inline font-normal opacity-90">&bull; Valid during Lunch Hours (11:00 AM – 7:00 PM)</span>
-          </div>
+      {/* Celebratory Glowing Amber Halo + Mocha Brown Banner Container */}
+      <div className="relative rounded-2xl p-[1.5px] bg-gradient-to-r from-amber-500/80 via-[#F4D9A0] to-amber-500/80 shadow-[0_0_38px_rgba(245,158,11,0.34),0_22px_50px_rgba(20,12,6,0.55)]">
+        <div className="relative bg-[#3F3021] text-stone-100 rounded-[15px] overflow-hidden backdrop-blur-md">
+          {/* Subtle Top Ambient Amber Rim Light */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-amber-200/90 to-transparent"
+          />
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 bg-[#2A1F15]/20 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md text-[10px] sm:text-[11px] font-mono font-bold text-[#2A1F15]">
-              <Truck className="w-3.5 h-3.5" />
-              <span>FREE Delivery over ₹500</span>
+          {/* Top Announcement Bar */}
+          <div className="px-3 sm:px-5 py-2.5 sm:py-3 bg-gradient-to-r from-[#C8792C] via-[#E09247] to-[#C8792C] text-[#2A1F15] flex flex-wrap items-center justify-between gap-2.5 text-xs font-bold border-b border-[#F4D9A0]/50">
+            <div className="flex items-center gap-2">
+              <span className="flex h-2 w-2 relative">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#2A1F15] opacity-75"></span>
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-[#2A1F15]"></span>
+              </span>
+              <span className="uppercase tracking-wider text-[11px] sm:text-xs">🔥 Today's Special Offers & Daily Deals</span>
+              <span className="hidden sm:inline font-normal opacity-90">&bull; Valid during Lunch Hours (11:00 AM – 7:00 PM)</span>
             </div>
-            <button
-              onClick={onExploreMenu}
-              className="text-[#2A1F15] hover:underline flex items-center gap-1 text-[11px] font-bold cursor-pointer"
-            >
-              <span>Explore All</span>
-              <ArrowRight className="w-3 h-3" />
-            </button>
-          </div>
-        </div>
 
-        {/* Content Body: Daily Specials Cards */}
-        <div className="p-3.5 sm:p-6 lg:p-7 space-y-5 sm:space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#5B4632]/80 pb-3">
-            <div>
-              <div className="flex items-center gap-2 text-[11px] font-semibold text-[#F4D9A0] tracking-wider uppercase">
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Chef Curated Specials & Combos</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5 bg-[#2A1F15]/20 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md text-[10px] sm:text-[11px] font-mono font-bold text-[#2A1F15]">
+                <Truck className="w-3.5 h-3.5" />
+                <span>FREE Delivery over ₹500</span>
               </div>
-              <h3 className="text-xl sm:text-2xl font-serif font-bold text-white tracking-tight mt-0.5">
-                Featured Daily Deals
-              </h3>
+              <button
+                onClick={onExploreMenu}
+                className="text-[#2A1F15] hover:underline flex items-center gap-1 text-[11px] font-bold cursor-pointer"
+              >
+                <span>Explore All</span>
+                <ArrowRight className="w-3 h-3" />
+              </button>
             </div>
-            <p className="text-xs text-[#EFE8DF]/80 max-w-sm">
-              Hand-pounded masalas, slow dum cooking & piping hot delivery straight to your doorstep.
-            </p>
           </div>
 
-          {/* Cards Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6">
-            {DAILY_SPECIALS.map((deal) => {
-              const isAdded = addedDealId === deal.id;
-              const matchedItem = findMatchingFoodItem(deal);
-              const isSoldOut = matchedItem ? matchedItem.is_available === false : false;
-              return (
-                <div
-                  key={deal.id}
-                  className={`group relative bg-[#2A1F15]/90 rounded-xl border p-4 flex flex-col justify-between transition-all duration-200 ${
-                    isSoldOut
-                      ? 'border-red-900/60 opacity-85'
-                      : 'border-[#5B4632] hover:border-[#C8792C] hover:shadow-xl hover:-translate-y-0.5'
-                  }`}
-                >
+          {/* Content Body: Daily Specials Cards */}
+          <div className="p-3.5 sm:p-6 lg:p-7 space-y-5 sm:space-y-6">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5 border-b border-amber-500/25 pb-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#F4D9A0] tracking-wider uppercase">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                    <span>Chef Curated Specials & Combos</span>
+                  </div>
+                </div>
+                <h3 className="text-xl sm:text-2xl font-serif font-bold text-white tracking-tight">
+                  Featured Daily Deals
+                </h3>
+              </div>
+
+              {/* Celebratory Weekend Festival Meals Badge */}
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                <div className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#2A1F15] via-[#4D361E] to-[#2A1F15] border border-amber-400/75 shadow-[0_0_20px_rgba(245,158,11,0.28)] shrink-0">
+                  <span
+                    aria-hidden="true"
+                    className="w-7 h-7 rounded-lg bg-gradient-to-br from-amber-300 via-amber-500 to-[#C8792C] text-[#2A1F15] flex items-center justify-center shadow-inner shrink-0"
+                  >
+                    <Award className="w-4 h-4" />
+                  </span>
+                  <div className="leading-tight">
+                    <span className="block text-[11px] sm:text-xs font-extrabold uppercase tracking-wider text-amber-200 whitespace-nowrap">
+                      Weekend Festival Meals
+                    </span>
+                    <span className="block text-[10px] font-medium text-[#F4D9A0]/85 whitespace-nowrap">
+                      Sat &amp; Sun · Celebratory Banana-Leaf Feast
+                    </span>
+                  </div>
+                </div>
+
+                <p className="text-xs text-[#EFE8DF]/80 max-w-xs leading-relaxed">
+                  Hand-pounded masalas, slow dum cooking &amp; piping hot delivery straight to your doorstep.
+                </p>
+              </div>
+            </div>
+
+            {/* Cards Grid */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6">
+              {DAILY_SPECIALS.map((deal) => {
+                const isAdded = addedDealId === deal.id;
+                const matchedItem = findMatchingFoodItem(deal);
+                const isSoldOut = matchedItem ? matchedItem.is_available === false : false;
+                return (
+                  <div
+                    key={deal.id}
+                    className={`group relative bg-[#2A1F15]/90 rounded-xl border p-4 flex flex-col justify-between transition-all duration-200 ${
+                      isSoldOut
+                        ? 'border-red-900/60 opacity-85'
+                        : 'border-amber-500/35 hover:border-amber-400/85 hover:shadow-[0_12px_30px_rgba(245,158,11,0.18)] hover:-translate-y-0.5'
+                    }`}
+                  >
                   {/* Badge */}
                   <div className="absolute top-3 right-3 z-10">
                     <span
@@ -204,7 +243,12 @@ export const DailySpecialsBanner: React.FC<DailySpecialsBannerProps> = ({
 
                   <div className="space-y-3">
                     {/* Image & Kicker */}
-                    <div className="relative aspect-[16/10] rounded-lg overflow-hidden bg-stone-900 border border-[#5B4632]/60">
+                    <div
+                      ref={(el) => {
+                        dealImageRefs.current[deal.id] = el;
+                      }}
+                      className="relative aspect-[16/10] rounded-lg overflow-hidden bg-stone-900 border border-[#5B4632]/60"
+                    >
                       <img
                         src={deal.image}
                         alt={deal.title}
@@ -262,7 +306,7 @@ export const DailySpecialsBanner: React.FC<DailySpecialsBannerProps> = ({
                       <button
                         type="button"
                         disabled
-                        className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-stone-800 border border-stone-700 text-stone-500 cursor-not-allowed opacity-80"
+                        className="px-3.5 py-2 rounded-lg text-xs font-bold bg-red-950/75 border border-red-500/50 text-red-200 cursor-not-allowed whitespace-nowrap"
                         title="Restaurant is closed today"
                       >
                         Closed Today
@@ -315,6 +359,7 @@ export const DailySpecialsBanner: React.FC<DailySpecialsBannerProps> = ({
             })}
           </div>
 
+          </div>
         </div>
       </div>
     </section>

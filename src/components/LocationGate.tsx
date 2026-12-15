@@ -361,8 +361,6 @@ export const DeliveryRadiusBanner: React.FC = () => {
     haversineDistanceKm,
     detectedAddress,
     t,
-    openPermissionModal,
-    isRequesting,
   } = useLocation();
   const { confirmedAddress } = useCart();
 
@@ -400,16 +398,6 @@ export const DeliveryRadiusBanner: React.FC = () => {
             )}
           </div>
         </div>
-
-        <button
-          type="button"
-          onClick={openPermissionModal}
-          disabled={isRequesting}
-          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-semibold transition-all cursor-pointer shrink-0 inline-flex items-center gap-1.5 disabled:opacity-60"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${isRequesting ? 'animate-spin' : ''}`} />
-          <span>{t.updateLocationBtn}</span>
-        </button>
       </div>
     </div>
   );

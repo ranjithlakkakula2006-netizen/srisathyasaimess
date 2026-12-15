@@ -64,39 +64,79 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
 
 function calculateDeliveryFee(
   distanceKm: number,
-  ratePerKm = 7,
-  pricingMode = 'per_km_round',
-  tiers?: any[]
+  _ratePerKm = 7
 ): { fee: number; tierLabel: string } {
   const safeDist = Math.max(0, Number(distanceKm) || 0);
-  const safeRate = Math.max(0, Number(ratePerKm) || 7);
-
-  if (pricingMode === 'slabs' && Array.isArray(tiers) && tiers.length > 0) {
-    const sorted = [...tiers].sort((a, b) => Number(a.min_km) - Number(b.min_km));
-    for (const tier of sorted) {
-      const minKm = Number(tier.min_km ?? 0);
-      const maxKm = Number(tier.max_km ?? 0);
-      if (safeDist >= minKm && safeDist <= maxKm) {
-        return {
-          fee: tier.is_free ? 0 : Math.max(0, Number(tier.fee ?? tier.charge ?? 0)),
-          tierLabel: String(tier.label || `${minKm} - ${maxKm} KM`),
-        };
-      }
-    }
-  }
-
-  if (pricingMode === 'per_km_ceil') {
-    const billableKm = safeDist > 0 ? Math.max(1, Math.ceil(safeDist)) : 0;
-    return {
-      fee: Math.max(0, Math.round(billableKm * safeRate)),
-      tierLabel: `${billableKm} km × ₹${safeRate}/km`,
-    };
-  }
+  const safeRate = 7;
+  const fee = safeDist > 0 ? Math.max(1, Math.round(safeDist * safeRate)) : 0;
 
   return {
-    fee: Math.max(0, Math.round(safeDist * safeRate)),
+    fee,
     tierLabel: `${safeDist.toFixed(1)} km × ₹${safeRate}/km`,
   };
+}
+
+function getOwnerWhatsAppDigits(): string {
+  const raw = Deno.env.get('RESTAURANT_OWNER_WHATSAPP') || '919390876804';
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.length === 10) return `91${digits}`;
+  return digits || '919390876804';
+}
+
+function buildOwnerWhatsAppMessage(order: Record<string, any>, items: any[]): string {
+  const itemSummary = items
+    .map((i) => `• ${i.item_name} × ${i.quantity} @ ₹${i.unit_price} = ₹${i.total_price}`)
+    .join('\n');
+
+  const mapsLinkLine =
+    order.location_share_consent === false
+      ? 'Customer opted out of GPS coordinate sharing'
+      : order.google_maps_url || 'Not captured';
+
+  const orderTimeFormatted = new Date(order.created_at || Date.now()).toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+
+  const distKmNum =
+    order.distance_km !== undefined &&
+    order.distance_km !== null &&
+    Number.isFinite(Number(order.distance_km))
+      ? Number(order.distance_km)
+      : null;
+
+  const cleanNotes = String(order.notes || '')
+    .replace(/\s*\|\s*Distance:\s*[\d.]+\s*KM(?:\s*\([^)]*\))?/gi, '')
+    .replace(/^Distance:\s*[\d.]+\s*KM(?:\s*\([^)]*\))?\s*\|?\s*/i, '')
+    .trim();
+
+  const noteParts: string[] = [];
+  if (distKmNum !== null && distKmNum > 0) {
+    noteParts.push(`Distance: ${distKmNum.toFixed(2)} KM`);
+  }
+  if (cleanNotes) {
+    noteParts.push(cleanNotes);
+  }
+  const notesLine = noteParts.length > 0 ? `*Order Notes:* ${noteParts.join(' | ')}\n` : '';
+
+  return `🍽️ *Sri Sathya Sai Mess – New Order*
+----------------------------------------
+*Order ID:* #${order.order_number}
+*Customer Name:* ${order.customer_name}
+*Customer Mobile:* ${order.customer_phone}
+*Delivery Address:* ${order.delivery_address}
+*Google Maps Location Link:* ${mapsLinkLine}
+----------------------------------------
+*Ordered Items & Quantities:*
+${itemSummary}
+----------------------------------------
+*Food Subtotal:* ₹${order.subtotal}
+*Delivery Charges:* ₹${Number(order.delivery_fee || 0)} (₹7/km)
+${order.discount_amount ? `*Discount:* -₹${order.discount_amount}\n` : ''}*Final Order Total:* ₹${order.final_total}
+*Payment Method:* ONLINE PAYMENT (RAZORPAY / UPI)
+${order.razorpay_payment_id ? `*Payment ID:* ${order.razorpay_payment_id}\n` : ''}*Order Date & Time:* ${orderTimeFormatted}
+${notesLine}----------------------------------------`;
 }
 
 Deno.serve(async (req: Request) => {
@@ -256,12 +296,51 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  const custLat = Number(payload.customer_latitude);
-  const custLng = Number(payload.customer_longitude);
+  let custLat = Number(payload.customer_latitude);
+  let custLng = Number(payload.customer_longitude);
+  const mapsKey = Deno.env.get('GOOGLE_MAPS_API_KEY')?.trim();
+  const rawAddress = String(payload.delivery_address || '').trim();
+
+  if ((!Number.isFinite(custLat) || !Number.isFinite(custLng) || (custLat === 0 && custLng === 0)) && rawAddress) {
+    if (mapsKey) {
+      try {
+        const geoRes = await fetch(
+          `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(rawAddress)}&components=country:IN&key=${encodeURIComponent(mapsKey)}`
+        );
+        if (geoRes.ok) {
+          const geoData = await geoRes.json().catch(() => null);
+          const loc = geoData?.results?.[0]?.geometry?.location;
+          if (loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lng)) {
+            custLat = Number(loc.lat);
+            custLng = Number(loc.lng);
+          }
+        }
+      } catch {
+        // Fallback to Nominatim
+      }
+    }
+    if (!Number.isFinite(custLat) || !Number.isFinite(custLng) || (custLat === 0 && custLng === 0)) {
+      try {
+        const nomRes = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=in&q=${encodeURIComponent(rawAddress)}`,
+          { headers: { 'User-Agent': 'SriSathyaSaiMess/1.0' } }
+        );
+        if (nomRes.ok) {
+          const rows = await nomRes.json().catch(() => null);
+          if (Array.isArray(rows) && rows[0]) {
+            custLat = Number(rows[0].lat);
+            custLng = Number(rows[0].lon);
+          }
+        }
+      } catch {
+        // Ignore geocode failure
+      }
+    }
+  }
+
   let distanceKm = 0;
   if (Number.isFinite(custLat) && Number.isFinite(custLng) && !(custLat === 0 && custLng === 0)) {
     distanceKm = haversineKm(origin.latitude, origin.longitude, custLat, custLng);
-    const mapsKey = Deno.env.get('GOOGLE_MAPS_API_KEY')?.trim();
     if (mapsKey) {
       try {
         const gRes = await fetch(
@@ -277,10 +356,25 @@ Deno.serve(async (req: Request) => {
       } catch {
         // Fallback to Haversine
       }
+    } else {
+      try {
+        const osrmRes = await fetch(
+          `https://router.project-osrm.org/route/v1/driving/${origin.longitude},${origin.latitude};${custLng},${custLat}?overview=false`
+        );
+        if (osrmRes.ok) {
+          const osrmData = await osrmRes.json().catch(() => null);
+          const meters = osrmData?.routes?.[0]?.distance;
+          if (typeof meters === 'number' && meters > 0) {
+            distanceKm = Math.round((meters / 1000) * 100) / 100;
+          }
+        }
+      } catch {
+        // Keep Haversine
+      }
     }
   }
 
-  const feeCalc = calculateDeliveryFee(distanceKm, ratePerKm, pricingMode, tiers);
+  const feeCalc = calculateDeliveryFee(distanceKm, 7);
 
   let discountAmount = 0;
   let validCouponId: string | null = null;
@@ -346,7 +440,7 @@ Deno.serve(async (req: Request) => {
     final_total: finalTotal,
     payment_method: 'razorpay_online',
     payment_status: 'paid',
-    order_status: 'order_placed',
+    order_status: 'new',
     razorpay_order_id: razorpayOrderId,
     razorpay_payment_id: razorpayPaymentId,
     razorpay_signature: razorpaySignature,
@@ -367,10 +461,6 @@ Deno.serve(async (req: Request) => {
     const colMatch = msg.match(/Could not find the '([^']+)' column/i) || msg.match(/column "([^"]+)"/i);
     if (colMatch?.[1] && colMatch[1] in insertPayload) {
       delete insertPayload[colMatch[1]];
-      continue;
-    }
-    if ((orderErr.code === '23514' || /order_status/i.test(msg)) && insertPayload.order_status !== 'new') {
-      insertPayload.order_status = 'new';
       continue;
     }
     break;
@@ -411,11 +501,49 @@ Deno.serve(async (req: Request) => {
     break;
   }
 
+  const ownerDigits = getOwnerWhatsAppDigits();
+  const waMessage = buildOwnerWhatsAppMessage(orderRow, itemRows);
+  const whatsappManualUrl = `https://wa.me/${ownerDigits}?text=${encodeURIComponent(waMessage)}`;
+  let whatsappStatus: 'pending' | 'sent' | 'failed' | 'skipped_no_consent' =
+    orderRow.location_share_consent === false ? 'skipped_no_consent' : 'pending';
+
+  const waPhoneId = Deno.env.get('WHATSAPP_PHONE_NUMBER_ID')?.trim() || '';
+  const waToken = Deno.env.get('WHATSAPP_ACCESS_TOKEN')?.trim() || '';
+  if (waPhoneId && waToken && whatsappStatus !== 'skipped_no_consent') {
+    try {
+      const waResp = await fetch(`https://graph.facebook.com/v19.0/${waPhoneId}/messages`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${waToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: ownerDigits,
+          type: 'text',
+          text: { preview_url: true, body: waMessage },
+        }),
+      });
+      whatsappStatus = waResp.ok ? 'sent' : 'failed';
+      if (waResp.ok) {
+        await supabaseAdmin
+          .from('orders')
+          .update({ whatsapp_status: 'sent', whatsapp_sent_at: now, updated_at: now })
+          .eq('id', orderId);
+      }
+    } catch {
+      whatsappStatus = 'failed';
+    }
+  }
+
   return jsonResponse({
     success: true,
     order: {
       ...orderRow,
       order_status: insertPayload.order_status,
+      whatsapp_status: whatsappStatus,
+      whatsapp_manual_url: whatsappManualUrl,
       items: itemRows,
     },
   });

@@ -22,8 +22,8 @@ export function getDeliveryCharge(
   ratePerKm: number = DELIVERY_RATE_PER_KM
 ): number {
   if (!Number.isFinite(distanceKm) || distanceKm <= 0) return 0;
-  const effectiveRate = Number.isFinite(ratePerKm) && ratePerKm >= 0 ? ratePerKm : DELIVERY_RATE_PER_KM;
-  return Math.round(distanceKm * effectiveRate);
+  const effectiveRate = Number.isFinite(ratePerKm) && ratePerKm > 0 ? ratePerKm : DELIVERY_RATE_PER_KM;
+  return Math.max(1, Math.round(distanceKm * effectiveRate));
 }
 
 /**

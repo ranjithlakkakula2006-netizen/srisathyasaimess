@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useCustomerAuth } from '../context/CustomerAuthContext';
-import { getMaxDobForMinAge, validateDateOfBirth, validatePhone10Digits } from '../utils/validation';
+import { isSyntheticPhoneEmail, validateDateOfBirth, validatePhone10Digits } from '../utils/validation';
 import { handleImgError, PLACEHOLDER_IMAGE } from '../utils/imageUrl';
 import {
   Calendar,
@@ -125,7 +125,11 @@ export const CustomerDobModal: React.FC = () => {
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               </div>
               <span className="text-[11px] text-[#DFCFC0] truncate block font-mono">
-                {customer.email}
+                {!isSyntheticPhoneEmail(customer.email) && customer.email
+                  ? customer.email
+                  : customer.phone || customer.whatsapp_number
+                  ? `+91 ${customer.phone || customer.whatsapp_number}`
+                  : 'Verified Customer'}
               </span>
             </div>
           </div>

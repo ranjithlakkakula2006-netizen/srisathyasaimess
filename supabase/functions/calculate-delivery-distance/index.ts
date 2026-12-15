@@ -285,7 +285,7 @@ Deno.serve(async (req: Request) => {
     const maxRadiusKm = DEFAULT_MAX_DELIVERY_KM;
 
     const eligible = true;
-    const deliveryCharge = distanceKm > 0 ? Math.round(distanceKm * RATE_PER_KM_INR) : 0;
+    const deliveryCharge = distanceKm > 0 ? Math.max(1, Math.round(distanceKm * RATE_PER_KM_INR)) : 0;
     const { durationText } = formatDurationFromSeconds(durationSeconds);
 
     const eligibilityMessage = `Great! We deliver to your location (${distanceKm.toFixed(1)} km • Unlimited Distance).`;
@@ -303,6 +303,8 @@ Deno.serve(async (req: Request) => {
       billable_km: distanceKm,
       rate_per_km: RATE_PER_KM_INR,
       delivery_charge: deliveryCharge,
+      delivery_fee: deliveryCharge,
+      pricing_tier_label: `${distanceKm.toFixed(1)} km × ₹${RATE_PER_KM_INR}/km`,
       duration: durationRaw,
       duration_seconds: durationSeconds,
       duration_text: durationText,

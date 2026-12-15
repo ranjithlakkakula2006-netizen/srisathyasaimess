@@ -315,9 +315,13 @@ CREATE TABLE IF NOT EXISTS public.orders (
     location_id TEXT,
     customer_latitude NUMERIC(10, 7),
     customer_longitude NUMERIC(10, 7),
+    restaurant_latitude NUMERIC(10, 7),
+    restaurant_longitude NUMERIC(10, 7),
     gps_accuracy NUMERIC(10, 2),
     google_maps_url TEXT,
     distance_km NUMERIC(10, 2),
+    billable_km INTEGER,
+    delivery_rate_per_km NUMERIC(10, 2) NOT NULL DEFAULT 7,
     delivery_tier_label TEXT,
     location_share_consent BOOLEAN NOT NULL DEFAULT TRUE,
     subtotal NUMERIC(10, 2) NOT NULL CHECK (subtotal >= 0),
@@ -332,7 +336,8 @@ CREATE TABLE IF NOT EXISTS public.orders (
     razorpay_signature TEXT,
     payment_verified_at TIMESTAMP WITH TIME ZONE,
     idempotency_key TEXT,
-    order_status TEXT NOT NULL DEFAULT 'new' CHECK (order_status IN ('new', 'order_placed', 'confirmed', 'order_confirmed', 'preparing', 'ready_for_delivery', 'out_for_delivery', 'delivered', 'cancelled')),
+    order_status TEXT NOT NULL DEFAULT 'new' CHECK (order_status IN ('new', 'confirmed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled')),
+    order_status_history JSONB DEFAULT '[]'::jsonb,
     whatsapp_status TEXT DEFAULT 'pending',
     whatsapp_error TEXT,
     whatsapp_sent_at TIMESTAMP WITH TIME ZONE,
@@ -509,7 +514,7 @@ BEGIN
 END;
 $$;
 
--- Customer Create Account / Profile Upsert RPC (validates DOB >= 10 years, 10-digit phone, email)
+-- Customer Create Account / Profile Upsert RPC (validates DOB, 10-digit phone, email)
 CREATE OR REPLACE FUNCTION public.upsert_customer_account(
   p_first_name TEXT,
   p_full_name TEXT,
@@ -544,12 +549,8 @@ BEGIN
     RAISE EXCEPTION 'Phone number must be exactly 10 digits.';
   END IF;
 
-  IF p_date_of_birth IS NULL OR p_date_of_birth >= current_date THEN
-    RAISE EXCEPTION 'Date of birth must be a valid past date.';
-  END IF;
-
-  IF p_date_of_birth > (current_date - INTERVAL '10 years')::date THEN
-    RAISE EXCEPTION 'Customer must be at least 10 years old.';
+  IF p_date_of_birth IS NULL OR p_date_of_birth > current_date THEN
+    RAISE EXCEPTION 'Date of birth cannot be in the future.';
   END IF;
 
   IF p_date_of_birth < (current_date - INTERVAL '120 years')::date THEN
@@ -644,6 +645,46 @@ BEGIN
 END;
 $$;
 
+-- Quick Sign-In RPC using 10-digit Phone only
+CREATE OR REPLACE FUNCTION public.quick_signin_customer_by_phone(
+  p_phone TEXT
+)
+RETURNS SETOF public.customers
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_phone TEXT := right(regexp_replace(coalesce(p_phone, ''), '\D', '', 'g'), 10);
+  v_now TIMESTAMP WITH TIME ZONE := timezone('utc'::text, now());
+BEGIN
+  IF char_length(v_phone) <> 10 THEN
+    RETURN;
+  END IF;
+
+  UPDATE public.customers
+  SET last_login = v_now,
+      last_login_at = v_now,
+      updated_at = v_now
+  WHERE account_status = 'active'
+    AND (
+      right(regexp_replace(coalesce(whatsapp_number, ''), '\D', '', 'g'), 10) = v_phone
+      OR right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10) = v_phone
+    );
+
+  RETURN QUERY
+  SELECT *
+  FROM public.customers
+  WHERE account_status = 'active'
+    AND (
+      right(regexp_replace(coalesce(whatsapp_number, ''), '\D', '', 'g'), 10) = v_phone
+      OR right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10) = v_phone
+    )
+  ORDER BY updated_at DESC
+  LIMIT 1;
+END;
+$$;
+
 -- Public Order Lookup by Order Number (SSM-XXXX) or 10-digit Customer Phone
 CREATE OR REPLACE FUNCTION public.lookup_orders_by_query(p_query TEXT)
 RETURNS JSONB
@@ -686,12 +727,190 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.calculate_haversine_distance_km(
+  p_lat1 DOUBLE PRECISION,
+  p_lon1 DOUBLE PRECISION,
+  p_lat2 DOUBLE PRECISION,
+  p_lon2 DOUBLE PRECISION
+)
+RETURNS NUMERIC
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_dlat DOUBLE PRECISION;
+  v_dlon DOUBLE PRECISION;
+  v_a DOUBLE PRECISION;
+  v_c DOUBLE PRECISION;
+  v_km DOUBLE PRECISION;
+BEGIN
+  IF p_lat1 IS NULL OR p_lon1 IS NULL OR p_lat2 IS NULL OR p_lon2 IS NULL THEN
+    RETURN 0;
+  END IF;
+  IF (p_lat1 = 0 AND p_lon1 = 0) OR (p_lat2 = 0 AND p_lon2 = 0) THEN
+    RETURN 0;
+  END IF;
+
+  v_dlat := radians(p_lat2 - p_lat1);
+  v_dlon := radians(p_lon2 - p_lon1);
+  v_a := sin(v_dlat / 2) * sin(v_dlat / 2)
+       + cos(radians(p_lat1)) * cos(radians(p_lat2)) * sin(v_dlon / 2) * sin(v_dlon / 2);
+  v_c := 2 * atan2(sqrt(least(1.0, greatest(0.0, v_a))), sqrt(least(1.0, greatest(0.0, 1.0 - v_a))));
+  v_km := 6371.0 * v_c;
+
+  RETURN ROUND(v_km::numeric, 2);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.calculate_delivery_charge_backend(
+  p_customer_latitude DOUBLE PRECISION DEFAULT NULL,
+  p_customer_longitude DOUBLE PRECISION DEFAULT NULL,
+  p_distance_km NUMERIC DEFAULT NULL
+)
+RETURNS TABLE (
+  distance_km NUMERIC,
+  billable_km INTEGER,
+  rate_per_km NUMERIC,
+  delivery_fee NUMERIC,
+  delivery_charge NUMERIC,
+  tier_label TEXT,
+  restaurant_latitude DOUBLE PRECISION,
+  restaurant_longitude DOUBLE PRECISION
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_rest_lat DOUBLE PRECISION := 17.6529488;
+  v_rest_lng DOUBLE PRECISION := 79.07283199999999;
+  v_rate NUMERIC := 7;
+  v_km NUMERIC := 0;
+  v_fee NUMERIC := 0;
+  v_billable INTEGER := 0;
+  v_label TEXT;
+BEGIN
+  SELECT
+    coalesce(r.latitude, 17.6529488),
+    coalesce(r.longitude, 79.07283199999999)
+  INTO v_rest_lat, v_rest_lng
+  FROM public.restaurants r
+  WHERE r.is_active = TRUE
+  ORDER BY r.created_at ASC
+  LIMIT 1;
+
+  IF p_distance_km IS NOT NULL AND p_distance_km > 0 THEN
+    v_km := ROUND(p_distance_km, 2);
+  ELSIF p_customer_latitude IS NOT NULL AND p_customer_longitude IS NOT NULL
+    AND (p_customer_latitude <> 0 OR p_customer_longitude <> 0) THEN
+    v_km := public.calculate_haversine_distance_km(v_rest_lat, v_rest_lng, p_customer_latitude, p_customer_longitude);
+  ELSE
+    v_km := 0;
+  END IF;
+
+  IF v_km > 0 THEN
+    v_fee := GREATEST(1, ROUND(v_km * v_rate));
+    v_billable := GREATEST(1, CEIL(v_km)::INTEGER);
+    v_label := to_char(ROUND(v_km, 1), 'FM999990.0') || ' km × ₹7/km';
+  ELSE
+    v_fee := 0;
+    v_billable := 0;
+    v_label := '0.0 km × ₹7/km';
+  END IF;
+
+  RETURN QUERY SELECT v_km, v_billable, v_rate, v_fee, v_fee, v_label, v_rest_lat, v_rest_lng;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.enforce_orders_backend_fields()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_rest_lat DOUBLE PRECISION := 17.6529488;
+  v_rest_lng DOUBLE PRECISION := 79.07283199999999;
+  v_rate NUMERIC := 7;
+  v_km NUMERIC := 0;
+  v_fee NUMERIC := 0;
+BEGIN
+  NEW.order_status := CASE
+    WHEN NEW.order_status IS NULL OR trim(NEW.order_status) = '' OR NEW.order_status = 'order_placed' THEN 'new'
+    WHEN NEW.order_status = 'order_confirmed' THEN 'confirmed'
+    WHEN NEW.order_status = 'ready_for_delivery' THEN 'preparing'
+    WHEN NEW.order_status IN ('new', 'confirmed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled') THEN NEW.order_status
+    ELSE 'new'
+  END;
+
+  SELECT
+    coalesce(r.latitude, 17.6529488),
+    coalesce(r.longitude, 79.07283199999999)
+  INTO v_rest_lat, v_rest_lng
+  FROM public.restaurants r
+  WHERE r.is_active = TRUE
+  ORDER BY r.created_at ASC
+  LIMIT 1;
+
+  NEW.restaurant_latitude := coalesce(NEW.restaurant_latitude, v_rest_lat);
+  NEW.restaurant_longitude := coalesce(NEW.restaurant_longitude, v_rest_lng);
+  NEW.delivery_rate_per_km := v_rate;
+
+  IF NEW.distance_km IS NOT NULL AND NEW.distance_km > 0 THEN
+    v_km := ROUND(NEW.distance_km, 2);
+  ELSIF NEW.customer_latitude IS NOT NULL AND NEW.customer_longitude IS NOT NULL
+    AND (NEW.customer_latitude <> 0 OR NEW.customer_longitude <> 0) THEN
+    v_km := public.calculate_haversine_distance_km(
+      NEW.restaurant_latitude::double precision,
+      NEW.restaurant_longitude::double precision,
+      NEW.customer_latitude::double precision,
+      NEW.customer_longitude::double precision
+    );
+  ELSE
+    v_km := 0;
+  END IF;
+
+  IF v_km > 0 THEN
+    v_fee := GREATEST(1, ROUND(v_km * v_rate));
+    NEW.distance_km := v_km;
+    NEW.billable_km := GREATEST(1, CEIL(v_km)::INTEGER);
+    NEW.delivery_fee := v_fee;
+    NEW.delivery_tier_label := coalesce(
+      nullif(trim(NEW.delivery_tier_label), ''),
+      to_char(ROUND(v_km, 1), 'FM999990.0') || ' km × ₹7/km'
+    );
+  ELSIF coalesce(NEW.delivery_fee, 0) > 0 THEN
+    NEW.delivery_fee := ROUND(NEW.delivery_fee);
+  ELSE
+    NEW.delivery_fee := 0;
+  END IF;
+
+  NEW.discount_amount := greatest(0, coalesce(NEW.discount_amount, 0));
+  NEW.final_total := greatest(0, coalesce(NEW.subtotal, 0) - NEW.discount_amount) + coalesce(NEW.delivery_fee, 0);
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_orders_enforce_backend_fields ON public.orders;
+CREATE TRIGGER trg_orders_enforce_backend_fields
+BEFORE INSERT ON public.orders
+FOR EACH ROW
+EXECUTE FUNCTION public.enforce_orders_backend_fields();
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.customers TO authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.customer_profiles TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.get_admin_slot_status() TO anon, authenticated;
 REVOKE ALL ON FUNCTION public.claim_single_admin_slot(TEXT, UUID) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.claim_single_admin_slot(TEXT, UUID) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.upsert_customer_account(TEXT, TEXT, DATE, TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.quick_signin_customer(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.quick_signin_customer_by_phone(TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.lookup_orders_by_query(TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.calculate_haversine_distance_km(DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION, DOUBLE PRECISION) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.calculate_delivery_charge_backend(DOUBLE PRECISION, DOUBLE PRECISION, NUMERIC) TO anon, authenticated;
 
 -- ==============================================================================
 -- ROW LEVEL SECURITY (RLS) POLICIES
@@ -1148,11 +1367,7 @@ VALUES
     ('cat-omelette', 'Omelette', 'Fluffy double egg masala omelette with onions, chillies and pepper', 8, TRUE),
     ('cat-quality-curries', 'Quality Curries', 'Chef special veg and non-veg homestyle gravy curries', 9, TRUE),
     ('cat-water-bottles', 'Water Bottles', 'Chilled & packaged mineral drinking water', 10, TRUE)
-ON CONFLICT (id) DO UPDATE SET
-    name = EXCLUDED.name,
-    description = EXCLUDED.description,
-    display_order = EXCLUDED.display_order,
-    is_active = EXCLUDED.is_active;
+ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO public.food_items (id, category_id, category_name, name, description, price, image_url, is_available, is_veg, display_order)
 VALUES
@@ -1172,17 +1387,7 @@ VALUES
     ('item-qc-1', 'cat-quality-curries', 'Quality Curries', 'Tomato Cashew Curry (Veg)', 'Rich velvety gravy made from fresh farm tomatoes, whole cashews, cream, and mild aromatic spices.', 140.00, '/images/south-indian-meals.jpg', TRUE, TRUE, 1),
     ('item-qc-2', 'cat-quality-curries', 'Quality Curries', 'Liver Fry Special', 'Tender lamb liver pieces pan-fried with roasted pepper, curry leaves, and caramelized shallots.', 190.00, '/images/mutton-curry.jpg', TRUE, FALSE, 2),
     ('item-wb-1', 'cat-water-bottles', 'Water Bottles', 'Packaged Drinking Water (1 Litre)', 'Sealed purified mineral water bottle chilled or room temperature.', 20.00, '/images/mineral-water.jpg', TRUE, TRUE, 1)
-ON CONFLICT (id) DO UPDATE SET
-    category_id = EXCLUDED.category_id,
-    category_name = EXCLUDED.category_name,
-    name = EXCLUDED.name,
-    description = EXCLUDED.description,
-    price = EXCLUDED.price,
-    image_url = EXCLUDED.image_url,
-    is_available = EXCLUDED.is_available,
-    is_veg = EXCLUDED.is_veg,
-    display_order = EXCLUDED.display_order,
-    updated_at = timezone('utc'::text, now());
+ON CONFLICT (id) DO NOTHING;
 
 -- 10. Enable Supabase Realtime on Core Tables
 DO $$
@@ -1198,3 +1403,5 @@ BEGIN
     BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.reviews; EXCEPTION WHEN duplicate_object THEN NULL; END;
   END IF;
 END $$;
+
+NOTIFY pgrst, 'reload schema';

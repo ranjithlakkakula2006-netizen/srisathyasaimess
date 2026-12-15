@@ -157,6 +157,14 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
                 <span>Food Items Subtotal</span>
                 <span className="tabular-nums">₹{order.subtotal}</span>
               </div>
+              {Number(order.discount_amount || 0) > 0 && (
+                <div className="flex justify-between text-emerald-700 font-semibold">
+                  <span>
+                    Coupon Discount{order.coupon_code ? ` (${order.coupon_code})` : ''}
+                  </span>
+                  <span className="tabular-nums">-₹{order.discount_amount}</span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span>
                   Delivery Charges (

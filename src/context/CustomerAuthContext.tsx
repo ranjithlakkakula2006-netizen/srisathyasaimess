@@ -7,6 +7,8 @@ import {
   isSupabaseConfigured,
 } from '../lib/supabaseClient';
 import {
+  isSyntheticPhoneEmail,
+  makePhonePlaceholderEmail,
   normalizePhone10,
   validateDateOfBirth,
   validateEmailAddress,
@@ -110,14 +112,14 @@ interface CustomerAuthContextType {
     opened_external_tab?: boolean;
   }>;
   registerWithGoogle: (payload: {
-    email: string;
+    email?: string;
     full_name: string;
     date_of_birth: string;
     whatsapp_number: string;
     avatar_url?: string;
   }) => Promise<{ success: boolean; error?: string }>;
   quickSignInWithDetails: (payload: {
-    email: string;
+    email?: string;
     whatsapp_number: string;
   }) => Promise<{ success: boolean; error?: string }>;
   updateCustomerProfile: (payload: {
@@ -149,6 +151,278 @@ const DEFAULT_BIRTHDAY_CONFIG: BirthdayOfferConfig = {
   validity_days_after: 7,
   description: '20% OFF (up to ₹150) on orders ₹300+',
 };
+
+function extractMissingColumnName(err: any): string | null {
+  if (!err) return null;
+  const msg = String(err.message || err.details || '');
+  // PostgREST PGRST204: "Could not find the 'account_status' column of 'customers' in the schema cache"
+  const pgrstMatch = /could not find the ['"]([^'"]+)['"] column/i.exec(msg);
+  if (pgrstMatch?.[1]) return pgrstMatch[1];
+  // Postgres 42703: column "auth_user_id" does not exist / column customers.auth_user_id does not exist
+  const pgMatch = /column\s+(?:[a-zA-Z0-9_]+\.)?["']?([a-zA-Z0-9_]+)["']?\s+does not exist/i.exec(msg);
+  if (pgMatch?.[1]) return pgMatch[1];
+  return null;
+}
+
+function isMissingColumnError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  return code === 'PGRST204' || code === '42703' || Boolean(extractMissingColumnName(err));
+}
+
+function isMissingTableError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('does not exist'))
+  );
+}
+
+function isMissingRpcError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || '').toLowerCase();
+  return (
+    code === 'PGRST202' ||
+    code === '42883' ||
+    msg.includes('could not find the function') ||
+    (msg.includes('function') && msg.includes('does not exist'))
+  );
+}
+
+function isMissingTableOrRpcError(err: any): boolean {
+  return isMissingTableError(err) || isMissingRpcError(err);
+}
+
+async function findCustomerRowByAuthOrEmail(
+  supabase: any,
+  authUserId: string | null | undefined,
+  email: string | null | undefined,
+  phone?: string | null | undefined
+): Promise<{ row: any; tableMissing: boolean; error: any }> {
+  if (authUserId) {
+    const { data: byAuthId, error: byAuthErr } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('auth_user_id', authUserId)
+      .limit(1)
+      .maybeSingle();
+
+    if (!byAuthErr && byAuthId) {
+      return { row: byAuthId, tableMissing: false, error: null };
+    }
+    if (byAuthErr && isMissingTableError(byAuthErr)) {
+      return { row: null, tableMissing: true, error: byAuthErr };
+    }
+    if (byAuthErr && !isMissingColumnError(byAuthErr)) {
+      console.warn('[CUSTOMER AUTH] auth_user_id lookup note:', byAuthErr.message);
+    }
+  }
+
+  const cleanPhone = normalizePhone10(phone);
+  if (cleanPhone.length === 10) {
+    const { data: byPhoneRows, error: byPhoneErr } = await supabase
+      .from('customers')
+      .select('*')
+      .or(`whatsapp_number.ilike.%${cleanPhone}%,phone.ilike.%${cleanPhone}%`)
+      .limit(5);
+
+    if (!byPhoneErr && Array.isArray(byPhoneRows)) {
+      const matched = byPhoneRows.find(
+        (r: any) => normalizePhone10(r.whatsapp_number || r.phone || r.phone_number) === cleanPhone
+      );
+      if (matched) return { row: matched, tableMissing: false, error: null };
+    } else if (byPhoneErr && isMissingTableError(byPhoneErr)) {
+      return { row: null, tableMissing: true, error: byPhoneErr };
+    } else if (byPhoneErr && isMissingColumnError(byPhoneErr)) {
+      const { data: byWaRows, error: byWaErr } = await supabase
+        .from('customers')
+        .select('*')
+        .ilike('whatsapp_number', `%${cleanPhone}%`)
+        .limit(5);
+      if (!byWaErr && Array.isArray(byWaRows)) {
+        const matched = byWaRows.find((r: any) => normalizePhone10(r.whatsapp_number) === cleanPhone);
+        if (matched) return { row: matched, tableMissing: false, error: null };
+      }
+    }
+  }
+
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (cleanEmail) {
+    const { data: byEmail, error: byEmailErr } = await supabase
+      .from('customers')
+      .select('*')
+      .ilike('email', cleanEmail)
+      .limit(1)
+      .maybeSingle();
+
+    if (!byEmailErr) {
+      return { row: byEmail || null, tableMissing: false, error: null };
+    }
+    if (isMissingTableError(byEmailErr)) {
+      return { row: null, tableMissing: true, error: byEmailErr };
+    }
+    return { row: null, tableMissing: false, error: byEmailErr };
+  }
+
+  return { row: null, tableMissing: false, error: null };
+}
+
+async function writeTableRowWithSchemaAdaptation(
+  supabase: any,
+  table: string,
+  mode: 'insert' | 'update',
+  payload: Record<string, any>,
+  matchId?: string
+): Promise<{ data: any; error: any }> {
+  const workingPayload: Record<string, any> = { ...payload };
+  const strippedColumns = new Set<string>();
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (mode === 'update' && Object.keys(workingPayload).length === 0) {
+      const { data: currentRow, error: fetchErr } = await supabase
+        .from(table)
+        .select('*')
+        .eq('id', matchId)
+        .limit(1)
+        .maybeSingle();
+      return { data: currentRow, error: fetchErr };
+    }
+
+    const query =
+      mode === 'update'
+        ? supabase.from(table).update(workingPayload).eq('id', matchId).select().maybeSingle()
+        : supabase.from(table).insert(workingPayload).select().maybeSingle();
+
+    const { data, error } = await query;
+    if (!error) {
+      return { data, error: null };
+    }
+
+    const missingCol = extractMissingColumnName(error);
+    if (missingCol && missingCol in workingPayload && !strippedColumns.has(missingCol)) {
+      strippedColumns.add(missingCol);
+      delete workingPayload[missingCol];
+      continue;
+    }
+
+    const errCode = String(error.code || '').toUpperCase();
+    const errMsg = String(error.message || '').toLowerCase();
+    if (
+      mode === 'insert' &&
+      'id' in workingPayload &&
+      (errCode === '22P02' || errCode === '22003' || errMsg.includes('invalid input syntax'))
+    ) {
+      delete workingPayload.id;
+      continue;
+    }
+
+    if (
+      mode === 'insert' &&
+      !('id' in workingPayload) &&
+      (errCode === '23502' || (errMsg.includes('null value in column') && errMsg.includes('"id"')))
+    ) {
+      workingPayload.id =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+      continue;
+    }
+
+    return { data: null, error };
+  }
+
+  return { data: null, error: { message: 'Could not adapt write payload to database columns.' } };
+}
+
+async function writeCustomerRowWithSchemaAdaptation(
+  supabase: any,
+  mode: 'insert' | 'update',
+  payload: Record<string, any>,
+  matchId?: string
+): Promise<{ data: any; error: any }> {
+  return writeTableRowWithSchemaAdaptation(supabase, 'customers', mode, payload, matchId);
+}
+
+async function syncCustomerProfileMirrorInSupabase(
+  supabase: any,
+  row: {
+    id?: string;
+    auth_user_id?: string | null;
+    full_name: string;
+    email: string;
+    phone: string;
+    date_of_birth?: string | null;
+    avatar_url?: string | null;
+    registration_date?: string;
+    last_login?: string;
+  }
+): Promise<void> {
+  if (!supabase) return;
+  try {
+    const nowIso = new Date().toISOString();
+    const cleanPhone = normalizePhone10(row.phone);
+    const cleanEmail = (row.email || makePhonePlaceholderEmail(cleanPhone)).trim().toLowerCase();
+    const hasDob = Boolean(row.date_of_birth && /^\d{4}-\d{2}-\d{2}$/.test(String(row.date_of_birth)));
+
+    let existing: any = null;
+    if (cleanPhone.length === 10) {
+      const { data: byPh } = await supabase
+        .from('customer_profiles')
+        .select('*')
+        .ilike('phone_number', `%${cleanPhone}%`)
+        .limit(5);
+      if (Array.isArray(byPh)) {
+        existing = byPh.find((p: any) => normalizePhone10(p.phone_number) === cleanPhone) || null;
+      }
+    }
+    if (!existing && cleanEmail) {
+      const { data: byEm } = await supabase
+        .from('customer_profiles')
+        .select('*')
+        .ilike('email', cleanEmail)
+        .limit(1)
+        .maybeSingle();
+      existing = byEm || null;
+    }
+
+    const basePayload: Record<string, any> = {
+      user_id: row.auth_user_id || existing?.user_id || null,
+      full_name: row.full_name,
+      email: cleanEmail,
+      google_user_id: row.auth_user_id || row.id || null,
+      profile_picture: row.avatar_url || null,
+      avatar_url: row.avatar_url || null,
+      phone_number: cleanPhone || null,
+      ...(hasDob ? { date_of_birth: String(row.date_of_birth).slice(0, 10) } : {}),
+      profile_completed: Boolean(hasDob && cleanPhone.length === 10 && row.full_name.trim().length >= 2),
+      account_status: 'active',
+      last_login: row.last_login || nowIso,
+      last_login_at: row.last_login || nowIso,
+      updated_at: nowIso,
+    };
+
+    if (existing?.id) {
+      await writeTableRowWithSchemaAdaptation(supabase, 'customer_profiles', 'update', basePayload, existing.id);
+    } else {
+      await writeTableRowWithSchemaAdaptation(supabase, 'customer_profiles', 'insert', {
+        id: row.id || (cleanPhone ? `cust_${cleanPhone}` : `cust_${Date.now()}`),
+        ...basePayload,
+        registration_date: row.registration_date || nowIso,
+        created_at: row.registration_date || nowIso,
+      });
+    }
+  } catch {
+    // non-blocking mirror to customer_profiles
+  }
+}
+
+const MISSING_CUSTOMERS_TABLE_MSG =
+  "Database table 'public.customers' is missing in Supabase. Please run supabase/migrations/20261211_fix_customers_table.sql in Supabase SQL Editor and refresh the schema cache.";
 
 const persistCustomerLocally = (cust: CustomerProfile | null) => {
   if (!cust) return;
@@ -475,23 +749,11 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         undefined;
 
       try {
-        let existingRow: any = null;
-        const { data: byAuthId } = await supabase
-          .from('customers')
-          .select('*')
-          .eq('auth_user_id', userId)
-          .maybeSingle();
-
-        existingRow = byAuthId;
-
-        if (!existingRow && userEmail) {
-          const { data: byEmail } = await supabase
-            .from('customers')
-            .select('*')
-            .ilike('email', userEmail)
-            .maybeSingle();
-          existingRow = byEmail;
+        const lookup = await findCustomerRowByAuthOrEmail(supabase, userId, userEmail);
+        if (lookup.tableMissing) {
+          console.error('[CUSTOMER AUTH] Missing public.customers table:', lookup.error?.message);
         }
+        const existingRow = lookup.row;
 
         if (existingRow) {
           if (existingRow.account_status === 'inactive') {
@@ -505,16 +767,18 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
           }
 
           const nowIso = new Date().toISOString();
-          await supabase
-            .from('customers')
-            .update({
+          await writeCustomerRowWithSchemaAdaptation(
+            supabase,
+            'update',
+            {
               auth_user_id: existingRow.auth_user_id || userId,
               avatar_url: existingRow.avatar_url || metaAvatar || null,
               last_login: nowIso,
               last_login_at: nowIso,
               updated_at: nowIso,
-            })
-            .eq('id', existingRow.id);
+            },
+            existingRow.id
+          ).catch(() => {});
 
           const mapped = mapRowToCustomerProfile({
             ...existingRow,
@@ -603,28 +867,87 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       // Restore persisted non-OAuth customer profile from Supabase if stored locally
       const savedRaw = localStorage.getItem('sai_mess_customer_profile');
-      if (savedRaw && supabase) {
+      if (savedRaw) {
         const parsed = JSON.parse(savedRaw);
         const savedEmail = String(parsed?.email || '').trim().toLowerCase();
         const savedPhone = normalizePhone10(parsed?.whatsapp_number || parsed?.phone);
-        if (savedEmail && savedPhone.length === 10) {
-          const { data: rpcData, error: rpcErr } = await supabase.rpc('quick_signin_customer', {
-            p_email: savedEmail,
-            p_phone: savedPhone,
-          });
-          if (!rpcErr && rpcData) {
-            const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
-            if (row && row.account_status !== 'inactive') {
-              const restored = mapRowToCustomerProfile(row);
-              setCustomer(restored);
-              persistCustomerLocally(restored);
-              refreshBirthdayOffer(restored);
-              if (restored.profile_completed && !hasShownSessionWelcomeRef.current) {
-                hasShownSessionWelcomeRef.current = true;
-                showWelcomeBackToast(restored.full_name);
+        const lookupEmail = savedEmail || (savedPhone.length === 10 ? makePhonePlaceholderEmail(savedPhone) : '');
+
+        if (savedPhone.length === 10) {
+          let row: any = null;
+          let clearLocal = false;
+
+          if (supabase && lookupEmail) {
+            const { data: rpcData, error: rpcErr } = await supabase.rpc('quick_signin_customer', {
+              p_email: lookupEmail,
+              p_phone: savedPhone,
+            });
+
+            if (!rpcErr && rpcData) {
+              row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+            } else if (rpcErr && isMissingRpcError(rpcErr)) {
+              const { data: directRow, error: directErr } = await supabase
+                .from('customers')
+                .select('*')
+                .ilike('email', lookupEmail)
+                .limit(1)
+                .maybeSingle();
+              if (!directErr && directRow) {
+                const rowPhone = normalizePhone10(
+                  directRow.whatsapp_number || directRow.phone || directRow.phone_number
+                );
+                if (rowPhone === savedPhone) {
+                  row = directRow;
+                } else {
+                  clearLocal = true;
+                }
+              } else if (directErr && isMissingTableError(directErr)) {
+                clearLocal = true;
               }
-              return;
             }
+          }
+
+          if (!row) {
+            try {
+              const apiRes = await fetch('/api/customer/google/quick-login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  whatsapp_number: savedPhone,
+                  ...(savedEmail ? { email: savedEmail } : {}),
+                }),
+              });
+              if (apiRes.ok) {
+                const apiData = await apiRes.json().catch(() => null);
+                if (apiData?.success && apiData?.customer) {
+                  row = apiData.customer;
+                  clearLocal = false;
+                }
+              } else if (apiRes.status === 401 || apiRes.status === 403) {
+                clearLocal = true;
+              }
+            } catch {
+              // ignore network fallback issues on reload
+            }
+          }
+
+          if (row && row.account_status !== 'inactive') {
+            const restored = mapRowToCustomerProfile(row);
+            setCustomer(restored);
+            persistCustomerLocally(restored);
+            refreshBirthdayOffer(restored);
+            if (restored.profile_completed && !hasShownSessionWelcomeRef.current) {
+              hasShownSessionWelcomeRef.current = true;
+              showWelcomeBackToast(restored.full_name);
+            }
+            return;
+          }
+
+          if (clearLocal || (row && row.account_status === 'inactive')) {
+            localStorage.removeItem('sai_mess_customer_profile');
+            localStorage.removeItem('sai_mess_customer_token');
+            setCustomer(null);
+            setToken(null);
           }
         }
       }
@@ -765,12 +1088,223 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const authUserId = sessionData?.session?.user?.id || customer?.auth_user_id || null;
 
     let savedRow: any = null;
+    let wasExistingRow = false;
 
     if (sessionData?.session?.user && authUserId) {
-      // Authenticated via Supabase Auth (Google OAuth / Email Auth): direct RLS-protected upsert
-      const rowPayload = {
-        id: customer?.id || authUserId,
-        auth_user_id: authUserId,
+      // Sync user_metadata in Supabase Auth alongside public.customers
+      await supabase.auth
+        .updateUser({
+          data: {
+            first_name: cleanFirstName,
+            full_name: cleanFirstName,
+            phone: cleanPhone,
+            whatsapp_number: cleanPhone,
+            date_of_birth: cleanDob,
+            avatar_url: params.avatarUrl || customer?.avatar_url || null,
+            profile_completed: true,
+            registration_date: customer?.registration_date || nowIso,
+          },
+        })
+        .catch(() => {});
+
+      // Check existing customer row cleanly (tolerates missing auth_user_id or optional columns)
+      const lookup = await findCustomerRowByAuthOrEmail(supabase, authUserId, cleanEmail, cleanPhone);
+      if (lookup.tableMissing) {
+        return { success: false, error: MISSING_CUSTOMERS_TABLE_MSG };
+      }
+      if (lookup.error) {
+        return {
+          success: false,
+          error: lookup.error.message || 'Failed to look up customer profile in Supabase.',
+        };
+      }
+
+      const existingRow = lookup.row;
+      wasExistingRow = Boolean(existingRow?.id);
+
+      if (existingRow?.id) {
+        const { data: updatedData, error: updateErr } = await writeCustomerRowWithSchemaAdaptation(
+          supabase,
+          'update',
+          {
+            auth_user_id: existingRow.auth_user_id || authUserId,
+            first_name: cleanFirstName,
+            full_name: cleanFirstName,
+            date_of_birth: cleanDob,
+            phone: cleanPhone,
+            whatsapp_number: cleanPhone,
+            avatar_url: params.avatarUrl || customer?.avatar_url || null,
+            account_status: 'active',
+            profile_completed: true,
+            last_login: nowIso,
+            last_login_at: nowIso,
+            updated_at: nowIso,
+          },
+          existingRow.id
+        );
+
+        if (updateErr) {
+          return {
+            success: false,
+            error: isMissingTableError(updateErr)
+              ? MISSING_CUSTOMERS_TABLE_MSG
+              : updateErr.message || 'Failed to update customer profile in Supabase.',
+          };
+        }
+        savedRow = updatedData || existingRow;
+      } else {
+        const { data: insertedData, error: insertErr } = await writeCustomerRowWithSchemaAdaptation(
+          supabase,
+          'insert',
+          {
+            id: authUserId,
+            auth_user_id: authUserId,
+            first_name: cleanFirstName,
+            full_name: cleanFirstName,
+            email: cleanEmail,
+            date_of_birth: cleanDob,
+            phone: cleanPhone,
+            whatsapp_number: cleanPhone,
+            avatar_url: params.avatarUrl || customer?.avatar_url || null,
+            account_status: 'active',
+            profile_completed: true,
+            registration_date: nowIso,
+            last_login: nowIso,
+            last_login_at: nowIso,
+            created_at: nowIso,
+            updated_at: nowIso,
+          }
+        );
+
+        if (insertErr) {
+          const isRlsErr =
+            String(insertErr.code || '') === '42501' ||
+            /row-level security|permission denied/i.test(String(insertErr.message || ''));
+          if (isRlsErr) {
+            const { data: rpcFallback, error: rpcFallbackErr } = await supabase.rpc('upsert_customer_account', {
+              p_first_name: cleanFirstName,
+              p_full_name: cleanFirstName,
+              p_date_of_birth: cleanDob,
+              p_phone: cleanPhone,
+              p_email: cleanEmail,
+              p_avatar_url: params.avatarUrl || customer?.avatar_url || null,
+            });
+            if (!rpcFallbackErr && rpcFallback) {
+              savedRow = Array.isArray(rpcFallback) ? rpcFallback[0] : rpcFallback;
+            }
+          }
+          if (!savedRow) {
+            return {
+              success: false,
+              error: isMissingTableError(insertErr)
+                ? MISSING_CUSTOMERS_TABLE_MSG
+                : insertErr.message || 'Failed to save customer profile in Supabase.',
+            };
+          }
+        } else {
+          savedRow = insertedData;
+        }
+      }
+    } else {
+      const preLookup = await findCustomerRowByAuthOrEmail(supabase, null, cleanEmail, cleanPhone);
+      wasExistingRow = Boolean(preLookup.row?.id);
+      const effectiveLookupEmail = preLookup.row?.email ? String(preLookup.row.email).trim().toLowerCase() : cleanEmail;
+
+      // Direct Create Account form without prior OAuth redirect:
+      // Try SECURITY DEFINER RPC `upsert_customer_account` first; if RPC is not installed, adaptively write to public.customers
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('upsert_customer_account', {
+        p_first_name: cleanFirstName,
+        p_full_name: cleanFirstName,
+        p_date_of_birth: cleanDob,
+        p_phone: cleanPhone,
+        p_email: effectiveLookupEmail,
+        p_avatar_url: params.avatarUrl || null,
+      });
+
+      if (!rpcErr && rpcData) {
+        savedRow = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+      } else if (rpcErr && isMissingRpcError(rpcErr)) {
+        if (preLookup.tableMissing) {
+          return { success: false, error: MISSING_CUSTOMERS_TABLE_MSG };
+        }
+        if (preLookup.error) {
+          return {
+            success: false,
+            error: preLookup.error.message || 'Could not look up customer record in Supabase.',
+          };
+        }
+
+        if (preLookup.row?.id) {
+          const { data: updatedData, error: updateErr } = await writeCustomerRowWithSchemaAdaptation(
+            supabase,
+            'update',
+            {
+              first_name: cleanFirstName,
+              full_name: cleanFirstName,
+              date_of_birth: cleanDob,
+              phone: cleanPhone,
+              whatsapp_number: cleanPhone,
+              avatar_url: params.avatarUrl || customer?.avatar_url || null,
+              account_status: 'active',
+              profile_completed: true,
+              last_login: nowIso,
+              last_login_at: nowIso,
+              updated_at: nowIso,
+            },
+            preLookup.row.id
+          );
+          if (updateErr) {
+            return {
+              success: false,
+              error: updateErr.message || 'Could not update your account in Supabase.',
+            };
+          }
+          savedRow = updatedData || preLookup.row;
+        } else {
+          const { data: insertedData, error: insertErr } = await writeCustomerRowWithSchemaAdaptation(
+            supabase,
+            'insert',
+            {
+              first_name: cleanFirstName,
+              full_name: cleanFirstName,
+              email: cleanEmail,
+              date_of_birth: cleanDob,
+              phone: cleanPhone,
+              whatsapp_number: cleanPhone,
+              avatar_url: params.avatarUrl || null,
+              account_status: 'active',
+              profile_completed: true,
+              registration_date: nowIso,
+              last_login: nowIso,
+              last_login_at: nowIso,
+              created_at: nowIso,
+              updated_at: nowIso,
+            }
+          );
+          if (insertErr) {
+            return {
+              success: false,
+              error: isMissingTableError(insertErr)
+                ? MISSING_CUSTOMERS_TABLE_MSG
+                : insertErr.message || 'Could not save your account to Supabase.',
+            };
+          }
+          savedRow = insertedData;
+        }
+      } else {
+        return {
+          success: false,
+          error: isMissingTableError(rpcErr)
+            ? MISSING_CUSTOMERS_TABLE_MSG
+            : rpcErr?.message || 'Could not save your account to Supabase.',
+        };
+      }
+    }
+
+    if (!savedRow) {
+      savedRow = {
+        id: authUserId || `cust_${Date.now()}`,
+        auth_user_id: authUserId || undefined,
         first_name: cleanFirstName,
         full_name: cleanFirstName,
         email: cleanEmail,
@@ -780,118 +1314,50 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         avatar_url: params.avatarUrl || customer?.avatar_url || null,
         account_status: 'active',
         profile_completed: true,
-        last_login: nowIso,
-        last_login_at: nowIso,
+        registration_date: nowIso,
+        created_at: nowIso,
         updated_at: nowIso,
       };
-
-      const { data, error } = await supabase
-        .from('customers')
-        .upsert(rowPayload, { onConflict: 'email' })
-        .select()
-        .single();
-
-      if (error) {
-        return { success: false, error: error.message || 'Failed to save customer profile in Supabase.' };
-      }
-      savedRow = data;
-
-      // Best-effort sync to customer_profiles
-      supabase
-        .from('customer_profiles')
-        .upsert(
-          {
-            id: savedRow.id,
-            user_id: authUserId,
-            full_name: cleanFirstName,
-            email: cleanEmail,
-            phone_number: cleanPhone,
-            date_of_birth: cleanDob,
-            avatar_url: rowPayload.avatar_url,
-            profile_completed: true,
-            account_status: 'active',
-            last_login: nowIso,
-            last_login_at: nowIso,
-            updated_at: nowIso,
-          },
-          { onConflict: 'email' }
-        )
-        .then(() => {}, () => {});
-    } else {
-      // Direct Create Account form without prior OAuth redirect:
-      // 1. Try SECURITY DEFINER RPC `upsert_customer_account` (safe even with strict SELECT RLS)
-      const { data: rpcData, error: rpcErr } = await supabase.rpc('upsert_customer_account', {
-        p_first_name: cleanFirstName,
-        p_full_name: cleanFirstName,
-        p_date_of_birth: cleanDob,
-        p_phone: cleanPhone,
-        p_email: cleanEmail,
-        p_avatar_url: params.avatarUrl || null,
-      });
-
-      if (!rpcErr && rpcData) {
-        savedRow = Array.isArray(rpcData) ? rpcData[0] : rpcData;
-      } else if (rpcErr && !['PGRST202', '42883'].includes(String(rpcErr.code || ''))) {
-        return { success: false, error: rpcErr.message || 'Failed to create customer account.' };
-      } else {
-        // 2. Direct table insert/upsert fallback if RPC isn't installed yet
-        const generatedId = `cust_${crypto.randomUUID()}`;
-        const directPayload = {
-          id: generatedId,
-          first_name: cleanFirstName,
-          full_name: cleanFirstName,
-          email: cleanEmail,
-          date_of_birth: cleanDob,
-          phone: cleanPhone,
-          whatsapp_number: cleanPhone,
-          avatar_url: params.avatarUrl || null,
-          account_status: 'active',
-          profile_completed: true,
-          registration_date: nowIso,
-          last_login: nowIso,
-          last_login_at: nowIso,
-          created_at: nowIso,
-          updated_at: nowIso,
-        };
-
-        const { data: insertedRow, error: insertErr } = await supabase
-          .from('customers')
-          .upsert(directPayload, { onConflict: 'email' })
-          .select()
-          .maybeSingle();
-
-        if (insertErr) {
-          return {
-            success: false,
-            error:
-              insertErr.message ||
-              'Could not save your account to Supabase. Please make sure the customers table SQL & RLS policies are applied.',
-          };
-        }
-        savedRow = insertedRow || directPayload;
-      }
     }
 
-    // Best-effort admin notification record
-    try {
-      await supabase.from('customer_notifications').insert([
-        {
-          id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          type: 'new_customer',
-          title: 'New Customer Registered',
-          message: `${cleanFirstName} (${cleanEmail}) registered an account.`,
-          customer_id: savedRow.id,
-          customer_name: cleanFirstName,
-          customer_email: cleanEmail,
-          customer_phone: cleanPhone,
-          customer_dob: cleanDob,
-          registration_date: savedRow.registration_date || nowIso,
-          is_read: false,
-          created_at: nowIso,
-        },
-      ]);
-    } catch {
-      // non-blocking
+    // Best-effort mirror to customer_profiles so both Supabase tables stay complete
+    await syncCustomerProfileMirrorInSupabase(supabase, {
+      id: savedRow.id,
+      auth_user_id: savedRow.auth_user_id || authUserId,
+      full_name: savedRow.full_name || cleanFirstName,
+      email: savedRow.email || cleanEmail,
+      phone: savedRow.whatsapp_number || savedRow.phone || cleanPhone,
+      date_of_birth: savedRow.date_of_birth || cleanDob,
+      avatar_url: savedRow.avatar_url || params.avatarUrl || null,
+      registration_date: savedRow.registration_date || savedRow.created_at || nowIso,
+      last_login: savedRow.last_login || savedRow.last_login_at || nowIso,
+    });
+
+    // Best-effort admin notification record for new registrations
+    if (!wasExistingRow) {
+      const displayContact = isSyntheticPhoneEmail(savedRow.email || cleanEmail)
+        ? `+91 ${cleanPhone}`
+        : savedRow.email || cleanEmail;
+      try {
+        await supabase.from('customer_notifications').insert([
+          {
+            id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            type: 'new_customer',
+            title: 'New Customer Registered',
+            message: `${cleanFirstName} (${displayContact}) registered an account.`,
+            customer_id: savedRow.id,
+            customer_name: cleanFirstName,
+            customer_email: isSyntheticPhoneEmail(savedRow.email || cleanEmail) ? null : savedRow.email || cleanEmail,
+            customer_phone: cleanPhone,
+            customer_dob: cleanDob,
+            registration_date: savedRow.registration_date || nowIso,
+            is_read: false,
+            created_at: nowIso,
+          },
+        ]);
+      } catch {
+        // non-blocking
+      }
     }
 
     const mapped = mapRowToCustomerProfile(savedRow);
@@ -924,7 +1390,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       return { success: false, error: phoneCheck.error };
     }
 
-    if (!customer?.email) {
+    if (!customer) {
       return { success: false, error: 'Customer session missing. Please sign in first.' };
     }
 
@@ -932,13 +1398,26 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       firstName: customer.full_name,
       dateOfBirth: dobCheck.value,
       phone: phoneCheck.value,
-      email: customer.email,
+      email: customer.email || makePhonePlaceholderEmail(phoneCheck.value),
       avatarUrl: customer.avatar_url,
     });
 
     if (!res.success) {
       return { success: false, error: res.error };
     }
+
+    fetch('/api/customer/google/direct-register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        full_name: customer.full_name,
+        date_of_birth: dobCheck.value,
+        whatsapp_number: phoneCheck.value,
+        email: customer.email || makePhonePlaceholderEmail(phoneCheck.value),
+        avatar_url: customer.avatar_url,
+      }),
+    }).catch(() => {});
+
     setIsDobModalOpen(false);
     return { success: true };
   };
@@ -1240,9 +1719,9 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     };
   };
 
-  // Create Account / Complete Profile (Direct Supabase customers table, zero /api calls)
+  // Create Account / Complete Profile (No Email ID required; syncs to Supabase + backend)
   const registerWithGoogle = async (payload: {
-    email: string;
+    email?: string;
     full_name: string;
     date_of_birth: string;
     whatsapp_number: string;
@@ -1257,8 +1736,14 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     const phoneCheck = validatePhone10Digits(payload.whatsapp_number);
     if (!phoneCheck.valid) return { success: false, error: phoneCheck.error };
 
-    const emailCheck = validateEmailAddress(payload.email);
-    if (!emailCheck.valid) return { success: false, error: emailCheck.error };
+    let effectiveEmail = makePhonePlaceholderEmail(phoneCheck.value);
+    if (payload.email && payload.email.trim()) {
+      const emailCheck = validateEmailAddress(payload.email);
+      if (!emailCheck.valid) return { success: false, error: emailCheck.error };
+      effectiveEmail = emailCheck.value;
+    } else if (customer?.email && customer.email.trim()) {
+      effectiveEmail = customer.email.trim().toLowerCase();
+    }
 
     setIsLoading(true);
     try {
@@ -1266,12 +1751,69 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         firstName: nameCheck.value,
         dateOfBirth: dobCheck.value,
         phone: phoneCheck.value,
-        email: emailCheck.value,
+        email: effectiveEmail,
         avatarUrl: payload.avatar_url || customer?.avatar_url,
       });
 
       if (!saved.success || !saved.customer) {
-        return { success: false, error: saved.error || 'Failed to save your account.' };
+        // Fallback to backend registration endpoint if direct Supabase RPC/table is unavailable
+        try {
+          const apiRes = await fetch('/api/customer/google/direct-register', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              full_name: nameCheck.value,
+              date_of_birth: dobCheck.value,
+              whatsapp_number: phoneCheck.value,
+              ...(payload.email?.trim() ? { email: effectiveEmail } : {}),
+              avatar_url: payload.avatar_url || customer?.avatar_url,
+            }),
+          });
+          const apiData = await apiRes.json().catch(() => null);
+          if (apiRes.ok && apiData?.success && apiData?.customer) {
+            const mapped = mapRowToCustomerProfile(apiData.customer);
+            const sessionToken = apiData.token || `sb_cust_${mapped.id}`;
+            manualLogoutRef.current = false;
+            tokenRef.current = sessionToken;
+            setToken(sessionToken);
+            setCustomer(mapped);
+            try {
+              localStorage.setItem('sai_mess_customer_token', sessionToken);
+            } catch {}
+            persistCustomerLocally(mapped);
+            setIsBirthdayBannerDismissed(false);
+            refreshBirthdayOffer(mapped);
+            hasShownSessionWelcomeRef.current = true;
+            setAuthModalStep('choose_google');
+            setIsAuthModalOpen(false);
+            setIsDobModalOpen(false);
+            showWelcomeBackToast(mapped.full_name);
+            return { success: true };
+          }
+          return {
+            success: false,
+            error: apiData?.error || saved.error || 'Failed to save your account.',
+          };
+        } catch {
+          return { success: false, error: saved.error || 'Failed to save your account.' };
+        }
+      }
+
+      // Ensure server memory, customer_profiles, and AdminDashboard receive all details synchronously
+      try {
+        await fetch('/api/customer/google/direct-register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            full_name: nameCheck.value,
+            date_of_birth: dobCheck.value,
+            whatsapp_number: phoneCheck.value,
+            email: saved.customer.email || effectiveEmail,
+            avatar_url: payload.avatar_url || customer?.avatar_url,
+          }),
+        });
+      } catch {
+        // Supabase save already succeeded
       }
 
       hasShownSessionWelcomeRef.current = true;
@@ -1287,53 +1829,109 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
   };
 
-  // Quick Sign In via Email + 10-digit phone directly against Supabase
+  // Quick Sign In via 10-digit Phone Number (Email optional)
   const quickSignInWithDetails = async (payload: {
-    email: string;
+    email?: string;
     whatsapp_number: string;
   }): Promise<{ success: boolean; error?: string }> => {
-    const emailCheck = validateEmailAddress(payload.email);
-    if (!emailCheck.valid) return { success: false, error: emailCheck.error };
-
     const phoneCheck = validatePhone10Digits(payload.whatsapp_number);
     if (!phoneCheck.valid) return { success: false, error: phoneCheck.error };
 
-    if (!isSupabaseConfigured()) {
-      return { success: false, error: getSupabaseConfigError() };
+    let optionalEmail = '';
+    if (payload.email && payload.email.trim()) {
+      const emailCheck = validateEmailAddress(payload.email);
+      if (!emailCheck.valid) return { success: false, error: emailCheck.error };
+      optionalEmail = emailCheck.value;
     }
 
     setIsLoading(true);
     try {
-      const supabase = await getCustomerSupabaseClient();
-      if (!supabase) {
-        return { success: false, error: getSupabaseConfigError() };
+      let foundRow: any = null;
+      let serverToken: string | null = null;
+      let foundFromServer = false;
+
+      // 1. Check backend API (matches existing customers by 10-digit mobile number across memory + Supabase)
+      try {
+        const apiRes = await fetch('/api/customer/google/quick-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            whatsapp_number: phoneCheck.value,
+            ...(optionalEmail ? { email: optionalEmail } : {}),
+          }),
+        });
+        const apiData = await apiRes.json().catch(() => null);
+        if (apiRes.status === 403 && apiData?.error) {
+          return { success: false, error: apiData.error };
+        }
+        if (apiRes.ok && apiData?.success && apiData?.customer) {
+          foundRow = apiData.customer;
+          serverToken = apiData.token || null;
+          foundFromServer = true;
+        }
+      } catch {
+        // Continue to direct Supabase lookup
       }
 
-      let foundRow: any = null;
+      // 2. Direct Supabase RPC / table lookup (works even if server cache hasn't hydrated yet)
+      if (!foundRow && isSupabaseConfigured()) {
+        const supabase = await getCustomerSupabaseClient();
+        if (supabase) {
+          const lookupEmail = optionalEmail || makePhonePlaceholderEmail(phoneCheck.value);
 
-      const { data: rpcData, error: rpcErr } = await supabase.rpc('quick_signin_customer', {
-        p_email: emailCheck.value,
-        p_phone: phoneCheck.value,
-      });
+          const { data: rpcPhoneData, error: rpcPhoneErr } = await supabase.rpc(
+            'quick_signin_customer_by_phone',
+            { p_phone: phoneCheck.value }
+          );
 
-      if (!rpcErr && rpcData) {
-        foundRow = Array.isArray(rpcData) ? rpcData[0] : rpcData;
-      } else if (!rpcErr && rpcData === null) {
-        foundRow = null;
-      } else {
-        const { data: tableRow, error: tableErr } = await supabase
-          .from('customers')
-          .select('*')
-          .ilike('email', emailCheck.value)
-          .maybeSingle();
+          if (!rpcPhoneErr && rpcPhoneData) {
+            foundRow = Array.isArray(rpcPhoneData) ? rpcPhoneData[0] : rpcPhoneData;
+          } else {
+            const { data: rpcData, error: rpcErr } = await supabase.rpc('quick_signin_customer', {
+              p_email: lookupEmail,
+              p_phone: phoneCheck.value,
+            });
 
-        if (tableErr) {
-          return { success: false, error: tableErr.message || 'Unable to look up your account.' };
-        }
-        if (tableRow) {
-          const dbPhone = normalizePhone10(tableRow.phone || tableRow.whatsapp_number);
-          if (dbPhone === phoneCheck.value) {
-            foundRow = tableRow;
+            if (!rpcErr && rpcData) {
+              foundRow = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+            } else {
+              const { data: directRows } = await supabase
+                .from('customers')
+                .select('*')
+                .or(`whatsapp_number.ilike.%${phoneCheck.value}%,phone.ilike.%${phoneCheck.value}%`)
+                .limit(5);
+
+              if (Array.isArray(directRows) && directRows.length > 0) {
+                const matched = directRows.find((r: any) => {
+                  const rowPhone = normalizePhone10(r.whatsapp_number || r.phone || r.phone_number);
+                  if (rowPhone !== phoneCheck.value) return false;
+                  if (optionalEmail) {
+                    return String(r.email || '').trim().toLowerCase() === optionalEmail;
+                  }
+                  return true;
+                });
+                if (matched) foundRow = matched;
+              }
+
+              if (!foundRow) {
+                const { data: profileRows } = await supabase
+                  .from('customer_profiles')
+                  .select('*')
+                  .ilike('phone_number', `%${phoneCheck.value}%`)
+                  .limit(5);
+                if (Array.isArray(profileRows) && profileRows.length > 0) {
+                  const matched = profileRows.find((r: any) => {
+                    const rowPhone = normalizePhone10(r.phone_number);
+                    if (rowPhone !== phoneCheck.value) return false;
+                    if (optionalEmail) {
+                      return String(r.email || '').trim().toLowerCase() === optionalEmail;
+                    }
+                    return true;
+                  });
+                  if (matched) foundRow = matched;
+                }
+              }
+            }
           }
         }
       }
@@ -1341,7 +1939,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       if (!foundRow) {
         return {
           success: false,
-          error: 'No account matched that Email ID and 10-digit Phone Number. Please create a new account.',
+          error: 'No account found with this 10-digit Phone Number. Please create a new account.',
         };
       }
 
@@ -1352,8 +1950,54 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         };
       }
 
-      const mapped = mapRowToCustomerProfile(foundRow);
-      const sessionToken = `sb_cust_${mapped.id}`;
+      const nowIso = new Date().toISOString();
+      const mapped = mapRowToCustomerProfile({
+        ...foundRow,
+        last_login: nowIso,
+        last_login_at: nowIso,
+      });
+
+      // Ensure Supabase (customer_profiles + last_login) AND server/AdminDashboard receive complete login details
+      if (!foundFromServer) {
+        try {
+          const supabase = await getCustomerSupabaseClient();
+          if (supabase) {
+            await syncCustomerProfileMirrorInSupabase(supabase, {
+              id: mapped.id,
+              auth_user_id: mapped.auth_user_id,
+              full_name: mapped.full_name,
+              email: mapped.email,
+              phone: phoneCheck.value,
+              date_of_birth: mapped.date_of_birth,
+              avatar_url: mapped.avatar_url,
+              registration_date: mapped.registration_date,
+              last_login: nowIso,
+            });
+          }
+        } catch {}
+
+        try {
+          const syncRes = await fetch('/api/customer/google/quick-login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: mapped.id,
+              full_name: mapped.full_name,
+              date_of_birth: mapped.date_of_birth || '',
+              whatsapp_number: phoneCheck.value,
+              ...(mapped.email ? { email: mapped.email } : {}),
+            }),
+          });
+          if (syncRes.ok) {
+            const syncData = await syncRes.json().catch(() => null);
+            if (syncData?.token) {
+              serverToken = syncData.token;
+            }
+          }
+        } catch {}
+      }
+
+      const sessionToken = serverToken || `sb_cust_${mapped.id}`;
 
       manualLogoutRef.current = false;
       tokenRef.current = sessionToken;
@@ -1404,17 +2048,30 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       if (!phoneCheck.valid) return { success: false, error: phoneCheck.error };
     }
 
+    const cleanPhone10 = normalizePhone10(nextPhone);
     const res = await persistCustomerInSupabase({
       firstName: nameCheck.value,
       dateOfBirth: nextDob || '2000-01-01',
-      phone: normalizePhone10(nextPhone),
-      email: customer.email,
+      phone: cleanPhone10,
+      email: customer.email || makePhonePlaceholderEmail(cleanPhone10),
       avatarUrl: payload.avatar_url || customer.avatar_url,
     });
 
     if (!res.success) {
       return { success: false, error: res.error };
     }
+
+    fetch('/api/customer/google/direct-register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        full_name: nameCheck.value,
+        date_of_birth: nextDob || '2000-01-01',
+        whatsapp_number: cleanPhone10,
+        email: customer.email || makePhonePlaceholderEmail(cleanPhone10),
+        avatar_url: payload.avatar_url || customer.avatar_url,
+      }),
+    }).catch(() => {});
 
     return { success: true };
   };

@@ -383,6 +383,15 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const deliveryCharge =
     computedDistanceKm !== null ? getDeliveryCharge(computedDistanceKm, ratePerKm) : 0;
 
+  const latRef = useRef<number | null>(latitude);
+  latRef.current = latitude;
+  const lngRef = useRef<number | null>(longitude);
+  lngRef.current = longitude;
+  const computedDistanceKmRef = useRef<number | null>(computedDistanceKm);
+  computedDistanceKmRef.current = computedDistanceKm;
+  const deliveryChargeRef = useRef<number>(deliveryCharge);
+  deliveryChargeRef.current = deliveryCharge;
+
   // Unlimited distance delivery enabled: any verified GPS location at any KM can order
   const isWithinDeliveryRadius = isLocationEnabled;
 
@@ -499,10 +508,16 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             typeof res.data.haversine_km === 'number' && Number.isFinite(res.data.haversine_km)
               ? Number(res.data.haversine_km.toFixed(2))
               : haversineFallback;
-          const serverFee =
+          const rawServerFee =
             typeof res.data.delivery_charge === 'number' && Number.isFinite(res.data.delivery_charge)
               ? Math.round(res.data.delivery_charge)
-              : getDeliveryCharge(distKm, ratePerKmRef.current);
+              : typeof res.data.delivery_fee === 'number' && Number.isFinite(res.data.delivery_fee)
+              ? Math.round(res.data.delivery_fee)
+              : getDeliveryCharge(distKm, ratePerKmRef.current || 7);
+          const serverFee =
+            distKm > 0 && rawServerFee <= 0
+              ? getDeliveryCharge(distKm, 7)
+              : rawServerFee;
 
           return {
             haversineKm: serverHaversine,
@@ -1082,13 +1097,6 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return { ok: false, reason: tRef.current.insecureSteps };
     }
 
-    const geo = getActiveGeolocation();
-    if (!geo) {
-      clearVerifiedLocation('gps_off');
-      setIsPermissionModalOpen(true);
-      return { ok: false, reason: tRef.current.gpsOffSteps };
-    }
-
     if (isNativeAndroidLocationEnabled() === false) {
       clearVerifiedLocation('gps_off');
       setIsPermissionModalOpen(true);
@@ -1100,6 +1108,40 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       clearVerifiedLocation('permission_denied');
       setIsPermissionModalOpen(true);
       return { ok: false, reason: tRef.current.paymentRecheckFailed };
+    }
+
+    // Location was already verified before entering the website — reuse it immediately without reloading GPS
+    if (
+      isLocationEnabledRef.current &&
+      isValidCoordinatePair(latRef.current, lngRef.current)
+    ) {
+      const verifiedLat = latRef.current as number;
+      const verifiedLng = lngRef.current as number;
+      const distKm =
+        computedDistanceKmRef.current ??
+        calculateHaversineDistanceKm(
+          restaurantCoordsRef.current.latitude,
+          restaurantCoordsRef.current.longitude,
+          verifiedLat,
+          verifiedLng
+        );
+      const charge =
+        deliveryChargeRef.current || getDeliveryCharge(distKm, ratePerKmRef.current);
+
+      return {
+        ok: true,
+        latitude: verifiedLat,
+        longitude: verifiedLng,
+        distanceKm: distKm,
+        deliveryCharge: charge,
+      };
+    }
+
+    const geo = getActiveGeolocation();
+    if (!geo) {
+      clearVerifiedLocation('gps_off');
+      setIsPermissionModalOpen(true);
+      return { ok: false, reason: tRef.current.gpsOffSteps };
     }
 
     setIsRequesting(true);
@@ -1166,7 +1208,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       );
     });
-  }, [applyVerifiedCoordinates, clearVerifiedLocation, showToast]);
+  }, [applyVerifiedCoordinates, clearVerifiedLocation]);
 
   // Register native Android WebView bridge callbacks + visibility/focus/permission listeners
   useEffect(() => {
@@ -1254,6 +1296,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           permStatusObj.onchange = () => {
             if (cancelled || !permStatusObj) return;
             if (permStatusObj.state === 'granted') {
+              if (isLocationEnabledRef.current) return;
               userActivatedLocationRef.current = true;
               startWaitingWatch();
               requestCurrentGpsPosition(persistenceRef.current || 'while_using', {
@@ -1279,7 +1322,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       if (stored) {
-        // Hydrate immediately from verified storage so page refreshes keep the location unlocked
+        // Hydrate immediately from verified storage without firing a redundant GPS reload
         setLatitude(stored.latitude);
         setLongitude(stored.longitude);
         setAccuracy(stored.accuracy ?? null);
@@ -1287,18 +1330,10 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (typeof stored.distanceKm === 'number') setDistanceKm(stored.distanceKm);
         if (stored.distanceSource) setDistanceSource(stored.distanceSource);
         if (stored.detectedAddress) setDetectedAddress(stored.detectedAddress);
-
-        if (permState === 'granted' || permState === 'unsupported') {
-          requestCurrentGpsPosition(stored.persistence, {
-            silentOnFail: true,
-            showSuccessToast: false,
-            useNativeBridge: false,
-          });
-        }
+        return;
       } else if (permState === 'granted') {
         // Permission is already granted in Chrome (never prompts the customer).
-        // Automatically verify OS GPS on load so if Location is ON the website opens immediately,
-        // or if Location is OFF we watch cleanly and unlock the instant they toggle Location ON.
+        // Verify OS GPS once on entry so the website opens seamlessly.
         userActivatedLocationRef.current = true;
         startWaitingWatch();
         requestCurrentGpsPosition(persistenceRef.current || 'while_using', {
@@ -1330,7 +1365,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (now - lastFocusRecheckAt < 800) return;
       lastFocusRecheckAt = now;
 
-      // Case 1: Storefront already unlocked -> quietly detect if user turned OS GPS OFF or revoked permission
+      // Case 1: Storefront already unlocked -> only check permission/OS toggle without re-fetching GPS coordinates
       if (isLocationEnabledRef.current) {
         leftForSettingsRef.current = false;
         if (isNativeAndroidLocationEnabled() === false) {
@@ -1342,30 +1377,6 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (permState === 'denied') {
           clearVerifiedLocation('permission_denied');
           return;
-        }
-        const geo = getActiveGeolocation();
-        if (permState === 'granted' && geo) {
-          geo.getCurrentPosition(
-            (pos) => {
-              if (cancelled) return;
-              if (isValidCoordinatePair(pos.coords.latitude, pos.coords.longitude)) {
-                applyVerifiedCoordinates(pos, persistenceRef.current || 'while_using', {
-                  showSuccessToast: false,
-                  closeModal: false,
-                });
-              }
-            },
-            async (err) => {
-              if (cancelled) return;
-              if (err.code === 1) {
-                const postPerm = await queryGeolocationPermissionState();
-                clearVerifiedLocation(postPerm === 'denied' ? 'permission_denied' : 'gps_off');
-              } else if (err.code === 2) {
-                clearVerifiedLocation('gps_off');
-              }
-            },
-            { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
-          );
         }
         return;
       }

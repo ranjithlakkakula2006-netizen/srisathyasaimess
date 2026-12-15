@@ -1,10 +1,7 @@
 export type OrderStatus =
   | 'new'
-  | 'order_placed'
   | 'confirmed'
-  | 'order_confirmed'
   | 'preparing'
-  | 'ready_for_delivery'
   | 'out_for_delivery'
   | 'delivered'
   | 'cancelled';
@@ -283,6 +280,24 @@ export interface BirthdayCoupon {
   created_at?: string;
 }
 
+export interface PromoCoupon {
+  id: string;
+  code: string;
+  offer_type: 'percentage' | 'fixed';
+  discount_value: number;
+  min_order_value: number;
+  max_discount_cap?: number;
+  valid_days: number;
+  valid_from: string; // YYYY-MM-DD
+  valid_until: string; // YYYY-MM-DD
+  status: 'active' | 'inactive' | 'expired';
+  usage_count: number;
+  max_uses?: number | null;
+  description?: string;
+  created_at: string;
+  updated_at?: string;
+}
+
 export interface AdminNotification {
   id: string;
   type: 'birthday_upcoming' | 'birthday_today' | 'coupon_redeemed' | 'new_order' | 'new_customer';
@@ -328,7 +343,8 @@ export interface SystemConfig {
 export interface OrderReview {
   id: string;
   order_id?: string;
-  order_number: string;
+  order_number?: string;
+  ordered_items?: string[];
   customer_name: string;
   rating: number; // 1 to 5
   comment: string;

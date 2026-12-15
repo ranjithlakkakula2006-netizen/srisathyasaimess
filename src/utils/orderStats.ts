@@ -1,5 +1,15 @@
 import { Order } from '../types/restaurant';
 
+export const SALES_COUNT_START_ISO = '2026-12-13T08:42:30.000Z';
+
+export function isOrderFromSalesStart(createdAt?: string | null): boolean {
+  if (!createdAt) return false;
+  const ts = Date.parse(createdAt);
+  const startTs = Date.parse(SALES_COUNT_START_ISO);
+  if (!Number.isFinite(ts) || !Number.isFinite(startTs)) return false;
+  return ts >= startTs;
+}
+
 export function formatISTDateYYYYMMDD(iso?: string | null): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -27,7 +37,13 @@ export interface AdminOrderStats {
   cancelled_orders: number;
   total_sales: number;
   today_orders_count: number;
+  today_total_orders: number;
+  today_pending_orders: number;
+  today_cancelled_orders: number;
+  today_delivered_orders: number;
   today_sales: number;
+  month_orders_count: number;
+  month_sales: number;
   online_orders_count: number;
   online_sales: number;
   cod_orders_count: number;
@@ -47,6 +63,7 @@ export function isOrderCountableInRevenue(order: Pick<Order, 'order_status' | 'p
 
 export function computeAdminOrderStats(ordersList: Order[], referenceTodayIst?: string): AdminOrderStats {
   const todayIst = referenceTodayIst || formatISTDateYYYYMMDD(new Date().toISOString());
+  const currentMonthIst = todayIst.slice(0, 7);
   const nextStats: AdminOrderStats = {
     total_orders: ordersList.length,
     new_orders: 0,
@@ -58,7 +75,13 @@ export function computeAdminOrderStats(ordersList: Order[], referenceTodayIst?: 
     cancelled_orders: 0,
     total_sales: 0,
     today_orders_count: 0,
+    today_total_orders: 0,
+    today_pending_orders: 0,
+    today_cancelled_orders: 0,
+    today_delivered_orders: 0,
     today_sales: 0,
+    month_orders_count: 0,
+    month_sales: 0,
     online_orders_count: 0,
     online_sales: 0,
     cod_orders_count: 0,
@@ -76,10 +99,13 @@ export function computeAdminOrderStats(ordersList: Order[], referenceTodayIst?: 
     const isOnline = o.payment_method === 'razorpay_online' || o.payment_method === 'upi';
     const isPaid = ps === 'paid';
     const countableRevenue = isOrderCountableInRevenue(o);
+    const orderIstDate = formatISTDateYYYYMMDD(o.created_at);
+    const isTodayOrder = orderIstDate === todayIst;
+    const isCurrentMonthOrder = orderIstDate.slice(0, 7) === currentMonthIst;
 
-    if (st === 'new' || st === 'order_placed') nextStats.new_orders++;
-    else if (st === 'confirmed' || st === 'order_confirmed') nextStats.confirmed_orders++;
-    else if (st === 'preparing' || st === 'ready_for_delivery') nextStats.preparing_orders++;
+    if (st === 'new') nextStats.new_orders++;
+    else if (st === 'confirmed') nextStats.confirmed_orders++;
+    else if (st === 'preparing') nextStats.preparing_orders++;
     else if (st === 'out_for_delivery') nextStats.out_for_delivery_orders++;
     else if (st === 'delivered') nextStats.completed_orders++;
     else if (isCancelled) nextStats.cancelled_orders++;
@@ -88,14 +114,34 @@ export function computeAdminOrderStats(ordersList: Order[], referenceTodayIst?: 
       nextStats.pending_orders++;
     }
 
+    if (isTodayOrder) {
+      nextStats.today_total_orders++;
+      if (st === 'delivered') {
+        nextStats.today_delivered_orders++;
+      } else if (isCancelled) {
+        nextStats.today_cancelled_orders++;
+      } else {
+        nextStats.today_pending_orders++;
+      }
+    }
+
     if (countableRevenue) {
       nextStats.total_sales += total;
-      if (formatISTDateYYYYMMDD(o.created_at) === todayIst) {
+      if (isTodayOrder) {
         nextStats.today_orders_count++;
         nextStats.today_sales += total;
       }
-    } else if (!isCancelled && !isFailedOrRefunded && formatISTDateYYYYMMDD(o.created_at) === todayIst) {
-      nextStats.today_orders_count++;
+      if (isCurrentMonthOrder) {
+        nextStats.month_orders_count++;
+        nextStats.month_sales += total;
+      }
+    } else if (!isCancelled && !isFailedOrRefunded) {
+      if (isTodayOrder) {
+        nextStats.today_orders_count++;
+      }
+      if (isCurrentMonthOrder) {
+        nextStats.month_orders_count++;
+      }
     }
 
     if (isOnline) {

@@ -1,6 +1,6 @@
-import { Order } from '../types/restaurant';
+import { CartItem, Order } from '../types/restaurant';
 
-const DEFAULT_OWNER_WHATSAPP = '919701576804';
+const DEFAULT_OWNER_WHATSAPP = '919390876804';
 
 function normalizeWhatsAppDigits(raw?: string | null): string {
   const digits = String(raw || DEFAULT_OWNER_WHATSAPP).replace(/\D/g, '');
@@ -8,61 +8,57 @@ function normalizeWhatsAppDigits(raw?: string | null): string {
   return digits || DEFAULT_OWNER_WHATSAPP;
 }
 
-export function buildOwnerWhatsAppOrderUrl(
-  order: Order,
-  fallbackCoords?: { latitude: number; longitude: number; accuracy?: number | null } | null,
-  ownerPhone?: string | null
-): string {
-  if (order.whatsapp_manual_url && order.whatsapp_manual_url.startsWith('https://')) {
-    return order.whatsapp_manual_url;
-  }
+export function getOwnerTelHref(ownerPhone?: string | null): string {
+  const envOwner =
+    typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_OWNER_WHATSAPP
+      ? String((import.meta as any).env.VITE_OWNER_WHATSAPP)
+      : null;
+  const digits = normalizeWhatsAppDigits(ownerPhone || envOwner || DEFAULT_OWNER_WHATSAPP);
+  return `tel:+${digits}`;
+}
 
+function extractOwnerDigitsFromUrl(manualUrl?: string | null): string | null {
+  if (!manualUrl) return null;
+  const waMeMatch = manualUrl.match(/wa\.me\/(\d{10,15})/);
+  if (waMeMatch?.[1]) return waMeMatch[1];
+  const phoneMatch = manualUrl.match(/[?&]phone=(\d{10,15})/);
+  if (phoneMatch?.[1]) return phoneMatch[1];
+  return null;
+}
+
+export function buildOwnerWhatsAppMessage(
+  order: Order,
+  fallbackCoords?: { latitude: number; longitude: number; accuracy?: number | null } | null
+): string {
   const lat = order.customer_latitude ?? fallbackCoords?.latitude;
   const lng = order.customer_longitude ?? fallbackCoords?.longitude;
-  const accuracy = order.gps_accuracy ?? fallbackCoords?.accuracy;
   const hasCoords =
     typeof lat === 'number' &&
     Number.isFinite(lat) &&
     typeof lng === 'number' &&
-    Number.isFinite(lng);
+    Number.isFinite(lng) &&
+    !(lat === 0 && lng === 0);
 
   const mapsLink =
     order.google_maps_url ||
     (hasCoords ? `https://www.google.com/maps?q=${lat},${lng}` : '');
 
-  const locationSummaryParts = [order.city, order.pincode].filter(Boolean);
-  const customerLocationSummary = locationSummaryParts.length > 0
-    ? locationSummaryParts.join(' - ')
-    : hasCoords
-    ? `${Number(lat).toFixed(6)}, ${Number(lng).toFixed(6)}`
-    : 'Address Provided';
-
-  const locationBlock =
+  const mapsLinkLine =
     order.location_share_consent === false
-      ? `*Customer Location:* ${customerLocationSummary}\n*Google Maps Location Link:* Customer opted out of GPS sharing`
-      : hasCoords
-      ? `*Customer Location:* ${customerLocationSummary} (${Number(lat).toFixed(6)}, ${Number(lng).toFixed(6)}${
-          accuracy ? `, ±${Math.round(accuracy)}m` : ''
-        })\n*Google Maps Location Link:* ${mapsLink}`
-      : `*Customer Location:* ${customerLocationSummary}\n*Google Maps Location Link:* Not captured`;
+      ? 'Customer opted out of GPS sharing'
+      : mapsLink || 'Not captured';
 
   const itemsText = (order.items || [])
     .map((item) => `• ${item.item_name} × ${item.quantity} @ ₹${item.unit_price} = ₹${item.total_price}`)
     .join('\n');
 
-  const distKmNum = order.distance_km !== undefined && order.distance_km !== null ? Number(order.distance_km) : null;
-  const distMilesNum =
-    order.distance_miles !== undefined && order.distance_miles !== null
-      ? Number(order.distance_miles)
-      : distKmNum !== null
-      ? Number((distKmNum * 0.621371).toFixed(2))
+  const distKmNum =
+    order.distance_km !== undefined &&
+    order.distance_km !== null &&
+    Number.isFinite(Number(order.distance_km))
+      ? Number(order.distance_km)
       : null;
-  const rateNum = order.delivery_rate_per_km ?? 7;
-
-  const distanceText =
-    distKmNum !== null
-      ? `*Driving Distance:* ${distKmNum.toFixed(2)} km / ${distMilesNum?.toFixed(2) ?? (distKmNum * 0.621371).toFixed(2)} miles\n*Delivery Rate:* ₹${rateNum}/km\n`
-      : '';
+  const rateNum = Number(order.delivery_rate_per_km ?? 7) || 7;
 
   const paymentMethodLabel =
     order.payment_method === 'razorpay_online'
@@ -75,27 +71,59 @@ export function buildOwnerWhatsAppOrderUrl(
     timeStyle: 'short',
   });
 
-  const messageText = `🍽️ *Sri Sathya Sai Mess – New Order*
+  const cleanNotes = String(order.notes || '')
+    .replace(/\s*\|\s*Distance:\s*[\d.]+\s*KM(?:\s*\([^)]*\))?/gi, '')
+    .replace(/^Distance:\s*[\d.]+\s*KM(?:\s*\([^)]*\))?\s*\|?\s*/i, '')
+    .trim();
+
+  const noteParts: string[] = [];
+  if (distKmNum !== null && distKmNum > 0) {
+    noteParts.push(`Distance: ${distKmNum.toFixed(2)} KM`);
+  }
+  if (cleanNotes) {
+    noteParts.push(cleanNotes);
+  }
+  const notesLine = noteParts.length > 0 ? `*Order Notes:* ${noteParts.join(' | ')}\n` : '';
+
+  const deliveryFeeNum = Number(order.delivery_fee || 0);
+  const deliveryLine = `*Delivery Charges:* ₹${deliveryFeeNum} (₹${rateNum}/km)`;
+
+  return `🍽️ *Sri Sathya Sai Mess – New Order*
 ----------------------------------------
 *Order ID:* #${order.order_number}
 *Customer Name:* ${order.customer_name}
 *Customer Mobile:* ${order.customer_phone}
 *Delivery Address:* ${order.delivery_address}
-${locationBlock}
+*Google Maps Location Link:* ${mapsLinkLine}
 ----------------------------------------
 *Ordered Items & Quantities:*
 ${itemsText}
 ----------------------------------------
 *Food Subtotal:* ₹${order.subtotal}
-${distanceText}*Delivery Charges:* ₹${order.delivery_fee}
+${deliveryLine}
 ${order.discount_amount ? `*Discount:* -₹${order.discount_amount}\n` : ''}*Final Order Total:* ₹${order.final_total}
 *Payment Method:* ${paymentMethodLabel}
-*Payment Status:* ${String(order.payment_status || 'pending').toUpperCase()}
 ${order.razorpay_payment_id ? `*Payment ID:* ${order.razorpay_payment_id}\n` : ''}*Order Date & Time:* ${orderTimeFormatted}
-${order.notes ? `*Order Notes:* ${order.notes}\n` : ''}----------------------------------------
-_Sri Sathya Sai Mess – Veg & Non-Veg • Alair, Saigudem_`;
+${notesLine}----------------------------------------`;
+}
 
-  return `https://wa.me/${normalizeWhatsAppDigits(ownerPhone)}?text=${encodeURIComponent(messageText)}`;
+export function buildOwnerWhatsAppOrderUrl(
+  order: Order,
+  fallbackCoords?: { latitude: number; longitude: number; accuracy?: number | null } | null,
+  ownerPhone?: string | null
+): string {
+  const extractedDigits = extractOwnerDigitsFromUrl(order.whatsapp_manual_url);
+  const envOwner =
+    typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_OWNER_WHATSAPP
+      ? String((import.meta as any).env.VITE_OWNER_WHATSAPP)
+      : null;
+  const targetDigits = normalizeWhatsAppDigits(
+    ownerPhone ||
+      envOwner ||
+      (extractedDigits && extractedDigits !== '919701576804' ? extractedDigits : DEFAULT_OWNER_WHATSAPP)
+  );
+  const messageText = buildOwnerWhatsAppMessage(order, fallbackCoords);
+  return `https://wa.me/${targetDigits}?text=${encodeURIComponent(messageText)}`;
 }
 
 /**
@@ -121,4 +149,37 @@ export function openOwnerWhatsAppForOrder(
   }
 
   return whatsappUrl;
+}
+
+export interface QuickWhatsAppOrderParams {
+  cart?: CartItem[];
+  subtotal?: number;
+  deliveryFee?: number;
+  finalTotal?: number;
+  distanceKm?: number | null;
+  ratePerKm?: number;
+  customerName?: string | null;
+  customerPhone?: string | null;
+  deliveryAddress?: string | null;
+  coords?: { latitude: number; longitude: number } | null;
+  ownerPhone?: string | null;
+}
+
+/**
+ * Builds a 1-click WhatsApp URL with the requested quick-order message
+ * directed exclusively to the restaurant owner's WhatsApp number (+91 9390876804).
+ */
+export function buildQuickWhatsAppOrderUrl(params: QuickWhatsAppOrderParams = {}): string {
+  const envOwner =
+    typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_OWNER_WHATSAPP
+      ? String((import.meta as any).env.VITE_OWNER_WHATSAPP)
+      : null;
+  const targetDigits = normalizeWhatsAppDigits(
+    params.ownerPhone || envOwner || DEFAULT_OWNER_WHATSAPP
+  );
+
+  const shortMessage =
+    'I would like to order food from Sri Sathya Sai Mess. Please share the menu and help me place my order. 🍽️';
+
+  return `https://wa.me/${targetDigits}?text=${encodeURIComponent(shortMessage)}`;
 }

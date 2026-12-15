@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Plus, Minus } from 'lucide-react';
 import { FoodItem } from '../types/restaurant';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { getDishFallbackImage, PLACEHOLDER_IMAGE, resolveFoodImageUrl } from '../utils/imageUrl';
+import { triggerFlyToCartAnimation } from '../utils/flyToCart';
 
 interface FoodCardProps {
   item: FoodItem;
@@ -20,11 +21,21 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
   const initialSrc = resolveFoodImageUrl(item.image_url, item.name, item.category_name);
   const [currentSrc, setCurrentSrc] = useState<string>(initialSrc);
   const [errorStep, setErrorStep] = useState<number>(0);
+  const [imgLoaded, setImgLoaded] = useState<boolean>(false);
+  const imgRef = useRef<HTMLImageElement>(null);
 
   React.useEffect(() => {
-    setCurrentSrc(resolveFoodImageUrl(item.image_url, item.name, item.category_name));
+    const resolved = resolveFoodImageUrl(item.image_url, item.name, item.category_name);
+    setCurrentSrc(resolved);
     setErrorStep(0);
+    setImgLoaded(false);
   }, [item.image_url, item.name, item.category_name]);
+
+  React.useEffect(() => {
+    if (imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
+      setImgLoaded(true);
+    }
+  }, [currentSrc]);
 
   const handleImageError = () => {
     if (errorStep === 0 && currentSrc !== fallbackSrc) {
@@ -36,22 +47,38 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
     }
   };
 
+  const imageContainerRef = useRef<HTMLDivElement>(null);
+
+  const handleAddToCartWithFly = () => {
+    if (!canOrder || !item.is_available || isClosedToday) return;
+    triggerFlyToCartAnimation({
+      sourceEl: imageContainerRef.current,
+      imageUrl: currentSrc,
+      itemName: item.name,
+    });
+    addToCart(item);
+  };
+
   const cartItem = cart.find((i) => i.food_item.id === item.id);
   const quantity = cartItem ? cartItem.quantity : 0;
 
   return (
-    <article className="group relative bg-white rounded-xl border border-[#EFE8DF] overflow-hidden shadow-xs hover:shadow-md transition-all duration-200 flex flex-col h-full min-w-0">
+    <article className="group relative bg-white rounded-xl border border-[#EFE8DF] overflow-hidden shadow-xs [@media(hover:hover)]:hover:-translate-y-0.5 [@media(hover:hover)]:hover:shadow-[0_12px_28px_-8px_rgba(91,70,50,0.16)] transition-[transform,box-shadow] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] flex flex-col h-full min-w-0">
       <div className="flex flex-col flex-1 min-w-0">
         {/* Image Slot */}
-        <div className="relative aspect-[4/3] w-full overflow-hidden bg-stone-100 shrink-0">
+        <div ref={imageContainerRef} className="relative aspect-[4/3] w-full overflow-hidden bg-[#EFE8DF]/50 shrink-0">
           <img
+            ref={imgRef}
             src={currentSrc}
             alt={item.name}
             loading="lazy"
             decoding="async"
             referrerPolicy="no-referrer"
+            onLoad={() => setImgLoaded(true)}
             onError={handleImageError}
-            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+            className={`w-full h-full object-cover transform-gpu backface-hidden [@media(hover:hover)]:group-hover:scale-[1.035] transition-[opacity,transform] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              imgLoaded ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1.5'
+            }`}
           />
 
           {/* FSSAI Veg / Non-Veg Indicator */}
@@ -117,10 +144,10 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
           <button
             type="button"
             disabled
-            className="min-h-[34px] sm:min-h-[38px] px-2.5 sm:px-3 py-1 sm:py-1.5 bg-stone-100 border border-stone-200 text-stone-500 font-semibold text-[11px] sm:text-xs rounded-lg cursor-not-allowed opacity-90 whitespace-nowrap shrink-0"
+            className="min-h-[34px] sm:min-h-[38px] px-2 sm:px-3 py-1 sm:py-1.5 bg-red-50 border border-red-200 text-red-700 font-bold text-[10px] sm:text-xs rounded-lg cursor-not-allowed whitespace-nowrap shrink-0"
             title="Restaurant is closed today. We are not accepting orders today."
           >
-            Closed
+            Closed Today
           </button>
         ) : item.is_available ? (
           quantity > 0 ? (
@@ -141,7 +168,7 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
                 className={!canOrder ? 'inline-flex cursor-not-allowed' : 'inline-flex'}
               >
                 <button
-                  onClick={() => addToCart(item)}
+                  onClick={handleAddToCartWithFly}
                   disabled={!canOrder}
                   className={`transition-colors h-7 w-7 sm:h-8 sm:w-8 flex items-center justify-center rounded-md ${
                     !canOrder
@@ -164,8 +191,8 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
               <button
                 type="button"
                 disabled={!canOrder}
-                onClick={() => addToCart(item)}
-                className={`min-h-[34px] sm:min-h-[38px] px-2.5 sm:px-4 py-1.5 sm:py-2 font-bold text-[11px] sm:text-xs rounded-lg sm:rounded-xl transition-all shadow-xs flex items-center justify-center gap-1 whitespace-nowrap shrink-0 ${
+                onClick={handleAddToCartWithFly}
+                className={`min-h-[34px] sm:min-h-[38px] px-3 sm:px-4 py-1.5 sm:py-2 font-bold text-[11px] sm:text-xs rounded-lg sm:rounded-xl transition-all shadow-xs flex items-center justify-center whitespace-nowrap shrink-0 ${
                   !canOrder
                     ? 'bg-stone-200 text-stone-500 border border-stone-300 cursor-not-allowed pointer-events-none opacity-75'
                     : 'bg-[#C8792C] hover:bg-[#B46A21] active:scale-95 text-white cursor-pointer'
@@ -173,7 +200,6 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
                 title={!canOrder ? blockedTooltip : `Order ${item.name}`}
               >
                 <span>Order</span>
-                <Plus className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
               </button>
             </span>
           )

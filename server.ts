@@ -20,6 +20,7 @@ import type {
   DeliveryPricingTier,
   DeliveryPricingConfig,
   WhatsAppNotificationStatus,
+  PromoCoupon,
 } from './src/types/restaurant.ts';
 
 dotenv.config();
@@ -134,13 +135,110 @@ if (fs.existsSync(IMAGES_PERSISTENCE_FILE)) {
   }
 }
 
-function savePersistedImage(filename: string, base64Data: string) {
-  try {
-    persistedImagesMap[filename] = base64Data;
-    fs.writeFileSync(IMAGES_PERSISTENCE_FILE, JSON.stringify(persistedImagesMap), 'utf-8');
-  } catch (e) {
-    console.warn('[STORAGE] Error saving image to persistent map', e);
+// Coalesced Non-Blocking Atomic Disk Persistence (prevents event-loop stalls under 1,000+ concurrent requests)
+interface PendingDiskWrite {
+  filePath: string;
+  getData: () => unknown;
+  pretty?: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  writing: boolean;
+  dirtyWhileWriting: boolean;
+}
+
+const pendingDiskWrites = new Map<string, PendingDiskWrite>();
+
+async function executeAsyncDiskWrite(entry: PendingDiskWrite): Promise<void> {
+  if (entry.writing) {
+    entry.dirtyWhileWriting = true;
+    return;
   }
+  entry.writing = true;
+  do {
+    entry.dirtyWhileWriting = false;
+    try {
+      const payload = entry.pretty
+        ? JSON.stringify(entry.getData(), null, 2)
+        : JSON.stringify(entry.getData());
+      const tmp = `${entry.filePath}.tmp.${process.pid}.${Date.now()}`;
+      await fs.promises.writeFile(tmp, payload, 'utf-8');
+      await fs.promises.rename(tmp, entry.filePath);
+    } catch (err) {
+      console.warn(`[STORAGE] Async coalesced write failed for ${path.basename(entry.filePath)}:`, err);
+    }
+  } while (entry.dirtyWhileWriting);
+  entry.writing = false;
+}
+
+function scheduleCoalescedDiskWrite(
+  filePath: string,
+  getData: () => unknown,
+  delayMs = 250,
+  pretty = false
+): boolean {
+  let entry = pendingDiskWrites.get(filePath);
+  if (!entry) {
+    entry = {
+      filePath,
+      getData,
+      pretty,
+      timer: null,
+      writing: false,
+      dirtyWhileWriting: false,
+    };
+    pendingDiskWrites.set(filePath, entry);
+  } else {
+    entry.getData = getData;
+  }
+
+  if (entry.timer) {
+    return true;
+  }
+
+  entry.timer = setTimeout(() => {
+    if (entry) {
+      entry.timer = null;
+      void executeAsyncDiskWrite(entry);
+    }
+  }, delayMs);
+  if (typeof entry.timer.unref === 'function') {
+    entry.timer.unref();
+  }
+  return true;
+}
+
+function flushAllPendingDiskSavesSync(): void {
+  for (const entry of pendingDiskWrites.values()) {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    try {
+      const payload = entry.pretty
+        ? JSON.stringify(entry.getData(), null, 2)
+        : JSON.stringify(entry.getData());
+      const tmp = `${entry.filePath}.tmp.shutdown.${Date.now()}`;
+      fs.writeFileSync(tmp, payload, 'utf-8');
+      fs.renameSync(tmp, entry.filePath);
+    } catch {
+      // Best-effort flush on shutdown
+    }
+  }
+}
+
+function extractClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim() || 'unknown';
+  }
+  if (Array.isArray(xff) && xff.length > 0) {
+    return String(xff[0]).split(',')[0].trim() || 'unknown';
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function savePersistedImage(filename: string, base64Data: string) {
+  persistedImagesMap[filename] = base64Data;
+  scheduleCoalescedDiskWrite(IMAGES_PERSISTENCE_FILE, () => persistedImagesMap, 300, false);
 }
 
 // Universal Dish Image Sanitizer to guarantee valid authentic food photos
@@ -252,6 +350,7 @@ app.get('/uploads/:filename', (req: Request, res: Response, next: NextFunction) 
 // Serve assets statically
 app.use('/src/assets', express.static(path.resolve(__dirname, 'src/assets')));
 app.use('/assets', express.static(path.resolve(__dirname, 'public/assets')));
+app.use('/images', express.static(path.resolve(__dirname, 'public/images'), { maxAge: '30d' }));
 app.use('/uploads', express.static(uploadsDir, { maxAge: '30d' }));
 
 // Response timing and request counting middleware
@@ -323,16 +422,56 @@ let WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || '';
 let RESTAURANT_OWNER_WHATSAPP =
   process.env.OWNER_WHATSAPP_NUMBER ||
   process.env.RESTAURANT_OWNER_WHATSAPP ||
-  '919701576804';
+  '919390876804';
 let isWhatsAppConfigured = Boolean(WHATSAPP_PHONE_NUMBER_ID && WHATSAPP_ACCESS_TOKEN && !WHATSAPP_PHONE_NUMBER_ID.includes('your_'));
 
 // SMTP Email configuration for Password Reset & Owner Notifications
-let SMTP_HOST = process.env.SMTP_HOST || '';
-let SMTP_PORT = parseInt(process.env.SMTP_PORT || '587', 10);
-let SMTP_USER = process.env.SMTP_USER || '';
-let SMTP_PASS = process.env.SMTP_PASS || '';
-let SMTP_FROM = process.env.SMTP_FROM || (SMTP_USER ? `"Sri Sathya Sai Mess" <${SMTP_USER}>` : '"Sri Sathya Sai Mess" <no-reply@srisathyasaimess.com>');
-let isSmtpConfigured = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
+function isValidSmtpHost(host: string): boolean {
+  const trimmed = host.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  return /^(localhost|[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+)$/.test(trimmed);
+}
+
+function resolveSmtpConfig(raw: {
+  host?: string;
+  port?: string | number;
+  user?: string;
+  pass?: string;
+  from?: string;
+}) {
+  let host = (raw.host || '').trim();
+  const portNum = parseInt(String(raw.port || '587'), 10);
+  const port = Number.isFinite(portNum) && portNum > 0 ? portNum : 587;
+  const user = (raw.user || '').trim();
+  let pass = (raw.pass || '').trim();
+  const from = (raw.from || '').trim() || (user ? `"Sri Sathya Sai Mess" <${user}>` : '"Sri Sathya Sai Mess" <no-reply@srisathyasaimess.com>');
+
+  // Guard against a 16-char Gmail App Password accidentally pasted into SMTP Host
+  const looksLikeAppPassword = /^[a-z]{4}(\s+[a-z]{4}){3}$/i.test(host);
+  if (looksLikeAppPassword && !pass && user.toLowerCase().endsWith('@gmail.com')) {
+    pass = host.replace(/\s+/g, '');
+    host = 'smtp.gmail.com';
+  }
+
+  const validHost = isValidSmtpHost(host);
+  const configured = Boolean(validHost && user && pass);
+  return { host: validHost ? host : '', port, user, pass, from, configured };
+}
+
+const initialSmtp = resolveSmtpConfig({
+  host: process.env.SMTP_HOST,
+  port: process.env.SMTP_PORT,
+  user: process.env.SMTP_USER,
+  pass: process.env.SMTP_PASS,
+  from: process.env.SMTP_FROM,
+});
+
+let SMTP_HOST = initialSmtp.host;
+let SMTP_PORT = initialSmtp.port;
+let SMTP_USER = initialSmtp.user;
+let SMTP_PASS = initialSmtp.pass;
+let SMTP_FROM = initialSmtp.from;
+let isSmtpConfigured = initialSmtp.configured;
 
 let mailTransporter = isSmtpConfigured
   ? nodemailer.createTransport({
@@ -490,21 +629,35 @@ function applyVaultToRuntime(): void {
   // 3. SMTP
   const smtpConf = apiVaultState['smtp'];
   if (smtpConf && smtpConf.is_enabled && smtpConf.credentials?.smtp_host && smtpConf.credentials?.smtp_user) {
-    SMTP_HOST = smtpConf.credentials.smtp_host;
-    SMTP_PORT = parseInt(smtpConf.credentials.smtp_port || '587', 10);
-    SMTP_USER = smtpConf.credentials.smtp_user;
-    SMTP_PASS = smtpConf.credentials.smtp_pass || '';
-    SMTP_FROM = smtpConf.credentials.smtp_from || (SMTP_USER ? `"Sri Sathya Sai Mess" <${SMTP_USER}>` : '"Sri Sathya Sai Mess" <no-reply@srisathyasaimess.com>');
-    isSmtpConfigured = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
-    try {
-      mailTransporter = nodemailer.createTransport({
-        host: SMTP_HOST,
-        port: SMTP_PORT,
-        secure: SMTP_PORT === 465,
-        auth: { user: SMTP_USER, pass: SMTP_PASS },
-      });
-    } catch (e) {
-      console.warn('[VAULT] SMTP initialization error:', e);
+    const resolved = resolveSmtpConfig({
+      host: smtpConf.credentials.smtp_host,
+      port: smtpConf.credentials.smtp_port,
+      user: smtpConf.credentials.smtp_user,
+      pass: smtpConf.credentials.smtp_pass,
+      from: smtpConf.credentials.smtp_from,
+    });
+    SMTP_HOST = resolved.host;
+    SMTP_PORT = resolved.port;
+    SMTP_USER = resolved.user;
+    SMTP_PASS = resolved.pass;
+    SMTP_FROM = resolved.from;
+    isSmtpConfigured = resolved.configured;
+    if (isSmtpConfigured) {
+      try {
+        mailTransporter = nodemailer.createTransport({
+          host: SMTP_HOST,
+          port: SMTP_PORT,
+          secure: SMTP_PORT === 465,
+          auth: { user: SMTP_USER, pass: SMTP_PASS },
+        });
+      } catch (e) {
+        console.warn('[VAULT] SMTP initialization error:', e);
+        isSmtpConfigured = false;
+        mailTransporter = null;
+      }
+    } else {
+      console.warn('[VAULT] Ignoring invalid SMTP host configuration.');
+      mailTransporter = null;
     }
   } else if (smtpConf && !smtpConf.is_enabled) {
     isSmtpConfigured = false;
@@ -888,31 +1041,13 @@ function saveRestaurantClosureState(): void {
 }
 
 /**
- * Evaluates whether the restaurant is currently closed for TODAY in Asia/Kolkata (IST).
- * Automatic Daily Reset: The closing status applies strictly to the selected calendar date.
- * The moment midnight IST rolls over, closed_date !== todayIST, so it automatically resets
- * to OPEN without manual intervention.
+ * Evaluates whether the restaurant is currently closed.
+ * Manual Owner-Only Control: Once the owner turns on "Close Today", it stays closed
+ * until the owner manually clicks "Reopen Today".
  */
 function isRestaurantClosedToday(): boolean {
-  if (!restaurantClosureState.is_closed || !restaurantClosureState.closed_date) {
-    return false;
-  }
-  const todayIST = getTodayIST();
-  if (restaurantClosureState.closed_date !== todayIST) {
-    restaurantClosureState.is_closed = false;
-    restaurantClosureState.closed_date = null;
-    restaurantClosureState.closed_at = null;
-    restaurantClosureState.updated_at = new Date().toISOString();
-    saveRestaurantClosureState();
-    return false;
-  }
-  return true;
+  return Boolean(restaurantClosureState.is_closed);
 }
-
-// Background sweep every 60s to maintain clean state across midnight IST
-setInterval(() => {
-  isRestaurantClosedToday();
-}, 60000);
 
 // =============================================================================
 // PERMANENT MENU & CATEGORIES DATABASE ENGINE (LOCAL ACID + CLOUD SUPABASE)
@@ -942,16 +1077,14 @@ function loadPersistedMenu(): void {
   }
 }
 
-// Atomic persistence with crash-resilient tmp write & atomic rename
+// Coalesced non-blocking atomic persistence
 function savePersistedMenu(): void {
-  try {
-    const tmpFile = `${MENU_STORAGE_FILE}.tmp.${Date.now()}`;
-    const payload = JSON.stringify({ categories: memoryCategories, foodItems: memoryFoodItems }, null, 2);
-    fs.writeFileSync(tmpFile, payload, 'utf-8');
-    fs.renameSync(tmpFile, MENU_STORAGE_FILE);
-  } catch (err) {
-    console.warn('[MENU] Could not save persisted menu to disk:', err);
-  }
+  scheduleCoalescedDiskWrite(
+    MENU_STORAGE_FILE,
+    () => ({ categories: memoryCategories, foodItems: memoryFoodItems }),
+    300,
+    false
+  );
 }
 
 let activeMenuSyncPromise: Promise<void> | null = null;
@@ -1180,6 +1313,7 @@ async function syncMenuWithSupabase(): Promise<void> {
 
       savePersistedMenu();
       invalidateMenuCache();
+      lastMenuSyncedAt = Date.now();
     } catch (err) {
       console.warn('[MENU] Cloud sync error:', err);
     } finally {
@@ -1195,11 +1329,23 @@ loadPersistedMenu();
 syncMenuWithSupabase();
 
 const ORDERS_STORAGE_FILE = path.resolve(__dirname, '.database-orders.json');
+const ORDER_STATUS_OVERRIDES_FILE = path.resolve(__dirname, '.persisted-order-statuses.json');
 const LOCATIONS_STORAGE_FILE = path.resolve(__dirname, '.database-locations.json');
 const DELIVERY_PRICING_FILE = path.resolve(__dirname, '.delivery-pricing.json');
+const REVIEWS_STORAGE_FILE = path.resolve(__dirname, '.persisted-reviews.json');
+
+interface OrderStatusOverrideRecord {
+  id: string;
+  order_number?: string;
+  order_status?: OrderStatus;
+  payment_status?: 'pending' | 'paid' | 'failed' | 'refunded';
+  payment_verified_at?: string;
+  updated_at: string;
+}
 
 let memoryOrders: Order[] = [];
 let memoryOrderCounter = 1002;
+let orderStatusOverrides: OrderStatusOverrideRecord[] = [];
 let memoryCustomerLocations: CustomerLocationRecord[] = [];
 
 const DELIVERY_RATE_PER_KM = 7;
@@ -1325,70 +1471,12 @@ function evaluateDeliveryCharge(distanceKm: number, distanceMeters?: number): {
   const effectiveMeters =
     typeof distanceMeters === 'number' && Number.isFinite(distanceMeters)
       ? Math.max(0, Math.round(distanceMeters))
-      : Math.max(0, Math.round(distanceKm * 1000));
+      : Math.max(0, Math.round((Number(distanceKm) || 0) * 1000));
   const effectiveDistanceKm = Number((effectiveMeters / 1000).toFixed(2));
-  const rawRate = Number(deliveryPricingConfig.rate_per_km);
-  const ratePerKm: number =
-    deliveryPricingConfig.rate_per_km !== undefined && Number.isFinite(rawRate) && rawRate >= 0
-      ? rawRate
-      : DELIVERY_RATE_PER_KM;
-  const pricingMode = deliveryPricingConfig.pricing_mode || 'per_km_round';
+  const ratePerKm: number = DELIVERY_RATE_PER_KM; // ₹7/km strictly enforced on backend
+  const deliveryFee =
+    effectiveMeters > 0 ? Math.max(1, Math.round(effectiveDistanceKm * ratePerKm)) : 0;
 
-  if (pricingMode === 'slabs' && Array.isArray(deliveryPricingConfig.tiers) && deliveryPricingConfig.tiers.length > 0) {
-    const matchedTier = deliveryPricingConfig.tiers.find(
-      (t) => effectiveDistanceKm >= t.min_km && effectiveDistanceKm <= t.max_km
-    );
-    if (matchedTier) {
-      return {
-        available: true,
-        eligible: true,
-        deliveryFee: Math.round(matchedTier.charge),
-        billableKm: effectiveDistanceKm,
-        ratePerKm,
-        tierLabel: `${matchedTier.label} (₹${Math.round(matchedTier.charge)})`,
-      };
-    }
-    const maxSlabKm = Math.max(...deliveryPricingConfig.tiers.map((t) => t.max_km));
-    if (effectiveDistanceKm > maxSlabKm) {
-      if (deliveryPricingConfig.above_10km_mode === 'flat') {
-        const flatFee = Math.round(deliveryPricingConfig.above_10km_flat_fee ?? 70);
-        return {
-          available: true,
-          eligible: true,
-          deliveryFee: flatFee,
-          billableKm: effectiveDistanceKm,
-          ratePerKm,
-          tierLabel: `Above ${maxSlabKm} KM Flat (₹${flatFee})`,
-        };
-      }
-      const perKmAbove = Number(deliveryPricingConfig.above_10km_per_km_rate ?? ratePerKm);
-      const feeAbove = effectiveMeters > 0 ? Math.round(effectiveDistanceKm * perKmAbove) : 0;
-      return {
-        available: true,
-        eligible: true,
-        deliveryFee: feeAbove,
-        billableKm: effectiveDistanceKm,
-        ratePerKm: perKmAbove,
-        tierLabel: `${effectiveDistanceKm.toFixed(2)} km × ₹${perKmAbove}/km`,
-      };
-    }
-  }
-
-  if (pricingMode === 'per_km_ceil') {
-    const billableKm = effectiveMeters > 0 ? Math.ceil(effectiveMeters / 1000) : 0;
-    const deliveryFee = Math.round(billableKm * ratePerKm);
-    return {
-      available: true,
-      eligible: true,
-      deliveryFee,
-      billableKm,
-      ratePerKm,
-      tierLabel: billableKm === 0 ? 'At Restaurant (₹0)' : `${billableKm} km × ₹${ratePerKm}/km`,
-    };
-  }
-
-  // Default ('per_km_round'): exact proportional rounding (e.g. 4.5 km × ₹7 = ₹31.50 → ₹32)
-  const deliveryFee = effectiveMeters > 0 ? Math.round(effectiveDistanceKm * ratePerKm) : 0;
   return {
     available: true,
     eligible: true,
@@ -1398,7 +1486,7 @@ function evaluateDeliveryCharge(distanceKm: number, distanceMeters?: number): {
     tierLabel:
       effectiveMeters === 0
         ? 'At Restaurant (₹0)'
-        : `${effectiveDistanceKm.toFixed(2)} km × ₹${ratePerKm}/km`,
+        : `${effectiveDistanceKm.toFixed(1)} km × ₹${ratePerKm}/km`,
   };
 }
 
@@ -1418,15 +1506,7 @@ function loadPersistedLocations(): void {
 }
 
 function savePersistedLocations(): boolean {
-  try {
-    const tmp = `${LOCATIONS_STORAGE_FILE}.tmp.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(memoryCustomerLocations, null, 2), 'utf-8');
-    fs.renameSync(tmp, LOCATIONS_STORAGE_FILE);
-    return true;
-  } catch (err) {
-    console.error('[LOCATIONS] Failed to save persisted locations:', err);
-    return false;
-  }
+  return scheduleCoalescedDiskWrite(LOCATIONS_STORAGE_FILE, () => memoryCustomerLocations, 250, false);
 }
 
 function normalizePhone10(phone?: string | null): string {
@@ -1525,12 +1605,12 @@ const initialSeedOrders: Order[] = [
     gps_accuracy: 18,
     google_maps_url: 'https://www.google.com/maps?q=17.6545,79.0702',
     distance_km: 1.2,
-    delivery_tier_label: '0–2 KM (₹20)',
+    delivery_tier_label: '1.2 km × ₹7/km',
     location_share_consent: true,
     whatsapp_status: 'sent',
     subtotal: 440,
-    delivery_fee: 20,
-    final_total: 460,
+    delivery_fee: 8,
+    final_total: 448,
     payment_method: 'razorpay_online',
     payment_status: 'paid',
     order_status: 'preparing',
@@ -1564,12 +1644,12 @@ const initialSeedOrders: Order[] = [
     gps_accuracy: 24,
     google_maps_url: 'https://www.google.com/maps?q=17.6488,79.0512',
     distance_km: 2.8,
-    delivery_tier_label: '2–5 KM (₹40)',
+    delivery_tier_label: '2.8 km × ₹7/km',
     location_share_consent: true,
     whatsapp_status: 'sent',
     subtotal: 520,
-    delivery_fee: 40,
-    final_total: 560,
+    delivery_fee: 20,
+    final_total: 540,
     payment_method: 'cash_on_delivery',
     payment_status: 'pending',
     order_status: 'new',
@@ -1616,61 +1696,135 @@ function loadPersistedOrders(): void {
 }
 
 function savePersistedOrders(): void {
-  try {
-    const tmp = `${ORDERS_STORAGE_FILE}.tmp.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(memoryOrders, null, 2), 'utf-8');
-    fs.renameSync(tmp, ORDERS_STORAGE_FILE);
-  } catch (err) {
-    console.warn('[ORDERS] Could not save persisted orders to disk:', err);
+  scheduleCoalescedDiskWrite(ORDERS_STORAGE_FILE, () => memoryOrders, 250, false);
+}
+
+const overrideById = new Map<string, OrderStatusOverrideRecord>();
+const overrideByNumber = new Map<string, OrderStatusOverrideRecord>();
+
+function indexOrderStatusOverride(record: OrderStatusOverrideRecord): void {
+  if (record.id) overrideById.set(record.id.trim(), record);
+  if (record.order_number) {
+    const numKey = record.order_number.trim().replace(/^#/, '').toUpperCase();
+    if (numKey) overrideByNumber.set(numKey, record);
   }
+}
+
+function rebuildOrderStatusOverrideIndexes(): void {
+  overrideById.clear();
+  overrideByNumber.clear();
+  for (const entry of orderStatusOverrides) {
+    indexOrderStatusOverride(entry);
+  }
+}
+
+function loadPersistedOrderStatuses(): void {
+  try {
+    if (fs.existsSync(ORDER_STATUS_OVERRIDES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ORDER_STATUS_OVERRIDES_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        orderStatusOverrides = parsed.filter(
+          (item) => item && typeof item === 'object' && (item.id || item.order_number)
+        );
+        rebuildOrderStatusOverrideIndexes();
+      }
+    }
+  } catch (err) {
+    console.warn('[ORDER STATUSES] Could not load persisted order status overrides:', err);
+  }
+}
+
+function savePersistedOrderStatuses(): void {
+  scheduleCoalescedDiskWrite(ORDER_STATUS_OVERRIDES_FILE, () => orderStatusOverrides, 250, false);
+}
+
+function findOrderStatusOverride(id?: string, orderNumber?: string): OrderStatusOverrideRecord | undefined {
+  const cleanId = String(id || '').trim();
+  if (cleanId) {
+    const byIdMatch = overrideById.get(cleanId);
+    if (byIdMatch) return byIdMatch;
+  }
+  const cleanNum = String(orderNumber || '').trim().replace(/^#/, '').toUpperCase();
+  if (cleanNum) {
+    const byNumMatch = overrideByNumber.get(cleanNum);
+    if (byNumMatch) return byNumMatch;
+  }
+  return undefined;
+}
+
+function upsertOrderStatusOverride(input: OrderStatusOverrideRecord): OrderStatusOverrideRecord {
+  const cleanId = String(input.id || '').trim();
+  const cleanNum = input.order_number ? String(input.order_number).trim().replace(/^#/, '') : undefined;
+  const existing = findOrderStatusOverride(cleanId, cleanNum);
+
+  const merged: OrderStatusOverrideRecord = {
+    id: cleanId || existing?.id || cleanNum || '',
+    order_number: cleanNum || existing?.order_number,
+    order_status: input.order_status ?? existing?.order_status,
+    payment_status: input.payment_status ?? existing?.payment_status,
+    payment_verified_at: input.payment_verified_at ?? existing?.payment_verified_at,
+    updated_at: input.updated_at || new Date().toISOString(),
+  };
+
+  if (existing) {
+    const idx = orderStatusOverrides.indexOf(existing);
+    if (idx !== -1) orderStatusOverrides.splice(idx, 1);
+  }
+  orderStatusOverrides.unshift(merged);
+  if (orderStatusOverrides.length > 500) {
+    orderStatusOverrides = orderStatusOverrides.slice(0, 500);
+    rebuildOrderStatusOverrideIndexes();
+  } else {
+    indexOrderStatusOverride(merged);
+  }
+  savePersistedOrderStatuses();
+  return merged;
+}
+
+function applyOrderStatusOverrideToOrder(order: Order): Order {
+  const override = findOrderStatusOverride(order.id, order.order_number);
+  if (!override) return order;
+  const orderTs = Date.parse(order.updated_at || order.created_at || '') || 0;
+  const overrideTs = Date.parse(override.updated_at || '') || 0;
+  if (overrideTs < orderTs) return order;
+  return {
+    ...order,
+    order_status: override.order_status || order.order_status,
+    payment_status: override.payment_status || order.payment_status,
+    updated_at: override.updated_at || order.updated_at,
+  };
 }
 
 loadDeliveryPricingConfig();
 loadPersistedLocations();
 loadPersistedOrders();
+loadPersistedOrderStatuses();
 
-let memoryReviews: OrderReview[] = [
-  {
-    id: 'rev-1',
-    order_id: 'ord-demo-1',
-    order_number: 'SSM-1001',
-    customer_name: 'Rajesh Sharma',
-    rating: 5,
-    food_taste_rating: 5,
-    delivery_rating: 5,
-    comment: 'The Hyderabadi Chicken Dum Biryani was phenomenal! Fragrant long-grain basmati with succulent chicken and the classic mirchi ka salan. Arrived piping hot.',
-    status: 'published',
-    created_at: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
-    owner_reply: 'Thank you so much Rajesh garu! Our biryani is slow-dum cooked fresh in earthen handis every morning.',
-    owner_replied_at: new Date(Date.now() - 1 * 3600 * 1000).toISOString(),
-  },
-  {
-    id: 'rev-2',
-    order_id: 'ord-demo-2',
-    order_number: 'SSM-1002',
-    customer_name: 'Venkatesh Rao',
-    rating: 5,
-    food_taste_rating: 5,
-    delivery_rating: 4,
-    comment: 'Authentic military mess taste. The Mutton Curry had tender bone-in goat cuts in rich spicy pepper gravy. Just like military messes in Telangana.',
-    status: 'published',
-    created_at: new Date(Date.now() - 5 * 3600 * 1000).toISOString(),
-    owner_reply: 'Glad you loved the military mutton curry! We hand-roast all whole spices on stone mortars.',
-    owner_replied_at: new Date(Date.now() - 4 * 3600 * 1000).toISOString(),
-  },
-  {
-    id: 'rev-3',
-    order_id: 'ord-prev-3',
-    order_number: 'SSM-998',
-    customer_name: 'Ananya S.',
-    rating: 5,
-    food_taste_rating: 5,
-    delivery_rating: 5,
-    comment: 'The unlimited South Indian Leaf Meal was so wholesome. Authentic drumstick sambar, pepper rasam, and spicy gongura pickle. Best homestyle meal in town!',
-    status: 'published',
-    created_at: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
-  },
-];
+const LEGACY_DEMO_REVIEW_IDS = new Set(['rev-1', 'rev-2', 'rev-3']);
+let memoryReviews: OrderReview[] = [];
+
+function loadPersistedReviews(): void {
+  try {
+    if (fs.existsSync(REVIEWS_STORAGE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(REVIEWS_STORAGE_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        memoryReviews = parsed.filter(
+          (r: any) => r && typeof r === 'object' && r.id && !LEGACY_DEMO_REVIEW_IDS.has(String(r.id))
+        );
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn('[REVIEWS] Could not load persisted reviews from disk:', err);
+  }
+  memoryReviews = [];
+}
+
+function savePersistedReviews(): void {
+  scheduleCoalescedDiskWrite(REVIEWS_STORAGE_FILE, () => memoryReviews, 250, false);
+}
+
+loadPersistedReviews();
 
 // Simple Auth token store for admin session and customer session tracking
 const activeSessions = new Set<string>();
@@ -1708,7 +1862,7 @@ function saveAdminSessions(): void {
 // Load admin sessions at startup
 loadAdminSessions();
 
-const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
+const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Unauthorized: Owner authentication required' });
@@ -1721,11 +1875,83 @@ const requireAdmin = (req: Request, res: Response, next: NextFunction): void => 
     return;
   }
   loadAdminSessions();
-  if (!activeSessions.has(token)) {
-    res.status(401).json({ error: 'Unauthorized: Owner session expired or invalid' });
+  if (activeSessions.has(token)) {
+    next();
     return;
   }
-  next();
+
+  // Also verify Supabase Auth JWT for Owner sessions (AuthContext stores Supabase JWT in sai_mess_admin_token)
+  if (token.includes('.')) {
+    try {
+      const supaUser = await verifySupabaseAccessToken(token);
+      if (supaUser?.email) {
+        const userEmail = supaUser.email.toLowerCase().trim();
+        let allowed = userEmail === OWNER_ADMIN_EMAIL.toLowerCase().trim();
+
+        if (!allowed && adminSlotState?.is_claimed) {
+          allowed =
+            (!!adminSlotState.admin_email &&
+              userEmail === adminSlotState.admin_email.toLowerCase().trim()) ||
+            (!!adminSlotState.supabase_user_id &&
+              adminSlotState.supabase_user_id === supaUser.id);
+        }
+
+        let hasRemoteAdminConfig = false;
+        if (!allowed && supabase && isSupabaseConfigured) {
+          try {
+            const { data: cfg } = await supabase
+              .from('admin_config')
+              .select('admin_email, auth_user_id')
+              .limit(1)
+              .maybeSingle();
+            if (cfg) {
+              hasRemoteAdminConfig = true;
+              allowed =
+                cfg.auth_user_id === supaUser.id ||
+                String(cfg.admin_email || '').toLowerCase().trim() === userEmail;
+            }
+          } catch {
+            // ignore if admin_config table not present
+          }
+        }
+
+        if (!allowed && !adminSlotState?.is_claimed && !hasRemoteAdminConfig && supaUser.role === 'owner' && supaUser.provider === 'email') {
+          let isCustomerEmail = false;
+          if (supabase && isSupabaseConfigured) {
+            try {
+              const { data: custMatch } = await supabase
+                .from('customers')
+                .select('id')
+                .ilike('email', userEmail)
+                .maybeSingle();
+              if (custMatch) isCustomerEmail = true;
+            } catch {
+              // ignore lookup error
+            }
+          }
+          if (!isCustomerEmail) {
+            adminSlotState = {
+              is_claimed: true,
+              admin_email: userEmail,
+              supabase_user_id: supaUser.id,
+              claimed_at: new Date().toISOString(),
+            };
+            saveAdminSlot(adminSlotState);
+            allowed = true;
+          }
+        }
+
+        if (allowed) {
+          next();
+          return;
+        }
+      }
+    } catch {
+      // fall through to 401
+    }
+  }
+
+  res.status(401).json({ error: 'Unauthorized: Owner session expired or invalid' });
 };
 
 // =============================================================================
@@ -1807,6 +2033,11 @@ function broadcastCustomerToAdmins(
   }
 }
 
+function isSyntheticPhoneEmailServer(email?: string | null): boolean {
+  const clean = String(email || '').trim().toLowerCase();
+  return clean.endsWith('@phone.srisathyasaimess.in');
+}
+
 function addCustomerRegisteredNotification(customer: CustomerRecord): boolean {
   loadPersistedAdminNotifications();
   if (customer.registration_notified) {
@@ -1814,12 +2045,14 @@ function addCustomerRegisteredNotification(customer: CustomerRecord): boolean {
   }
 
   const cleanEmail = (customer.email || '').trim().toLowerCase();
+  const phone = (customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
   const alreadyExists = memoryAdminNotifications.some(
     (n) =>
       n.type === 'new_customer' &&
       (n.customer_id === customer.id ||
         (customer.auth_user_id && n.customer_id === customer.auth_user_id) ||
-        (cleanEmail && n.customer_email?.toLowerCase() === cleanEmail))
+        (cleanEmail && n.customer_email?.toLowerCase() === cleanEmail) ||
+        (phone.length === 10 && String(n.customer_phone || '').replace(/\D/g, '').slice(-10) === phone))
   );
   if (alreadyExists) {
     customer.registration_notified = true;
@@ -1827,19 +2060,20 @@ function addCustomerRegisteredNotification(customer: CustomerRecord): boolean {
     return false;
   }
 
-  const phone = (customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
   const regIso = customer.registration_date || customer.created_at || new Date().toISOString();
   const regDateStr = formatISTDateDDMMYYYY(regIso);
   const regTimeStr = formatISTTime12h(regIso);
+  const displayEmail = isSyntheticPhoneEmailServer(cleanEmail) ? '' : cleanEmail;
+  const contactSummary = displayEmail ? `Email: ${displayEmail}` : `Phone: +91 ${phone || '—'}`;
 
   const newNotif: AdminNotification = {
     id: `notif-cust-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     type: 'new_customer',
     title: 'NEW CUSTOMER REGISTERED!',
-    message: `Customer Name: ${customer.full_name} | Mobile: ${phone || '—'} | Email: ${customer.email} | Registration Date: ${regDateStr} | Registration Time: ${regTimeStr}`,
+    message: `Customer Name: ${customer.full_name} | Mobile: ${phone || '—'} | ${contactSummary} | Registration Date: ${regDateStr} | Registration Time: ${regTimeStr}`,
     customer_id: customer.id,
     customer_name: customer.full_name,
-    customer_email: customer.email,
+    customer_email: displayEmail,
     customer_phone: phone,
     customer_dob: customer.date_of_birth || '',
     registration_date: regIso,
@@ -1931,16 +2165,31 @@ memoryOrders.forEach(indexOrder);
 
 // 2. High-Speed In-Memory Cache with ETag support for Menu Items & Categories
 let menuCacheVersion = 1;
-let cachedMenuItemsPayload: { etag: string; data: FoodItem[]; json: string } | null = null;
-let cachedCategoriesPayload: { etag: string; data: FoodCategory[]; json: string } | null = null;
+let lastMenuSyncedAt = 0;
+const MENU_SYNC_TTL_MS = 10000;
+let cachedMenuItemsPayload: { etag: string; data: FoodItem[]; json: string; builtAt: number } | null = null;
+let cachedCategoriesPayload: { etag: string; data: FoodCategory[]; json: string; builtAt: number } | null = null;
 
 function invalidateMenuCache(): void {
   menuCacheVersion++;
+  lastMenuSyncedAt = 0;
   cachedMenuItemsPayload = null;
   cachedCategoriesPayload = null;
 }
 
-// 3. Token-Bucket Rate Limiter (Protects API from traffic spikes, abuse, and DDOS)
+function generateUniqueServerOrderNumber(): string {
+  for (let i = 0; i < 25; i++) {
+    memoryOrderCounter += 1;
+    const candidate = `SSM-${memoryOrderCounter}`;
+    if (!ordersByNumber.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  const suffix = `${Date.now().toString().slice(-4)}${crypto.randomInt(100, 999)}`;
+  return `SSM-${suffix}`;
+}
+
+// 3. Token-Bucket Rate Limiter (Protects API from traffic spikes & abuse while staying shared-NAT safe)
 interface RateBucket {
   tokens: number;
   lastRefill: number;
@@ -1959,7 +2208,7 @@ setInterval(() => {
   }
 }, 300000);
 
-function checkGeneralRateLimit(ip: string, maxTokens = 200, refillRatePerSec = 5): boolean {
+function checkGeneralRateLimit(ip: string, maxTokens = 500, refillRatePerSec = 25): boolean {
   const now = Date.now();
   let bucket = rateLimitMap.get(ip);
   if (!bucket) {
@@ -2013,7 +2262,7 @@ setInterval(() => {
   }
 }, 60000);
 
-// 5. Asynchronous Background Task Queue (Decouples slow I/O: WhatsApp & Supabase)
+// 5. Concurrent Background Worker Pool (Decouples slow I/O: WhatsApp & Supabase across up to 12 parallel workers)
 interface AsyncTask {
   id: string;
   type: 'order_notification' | 'supabase_order_sync';
@@ -2021,7 +2270,8 @@ interface AsyncTask {
   retries: number;
 }
 const taskQueue: AsyncTask[] = [];
-let isQueueProcessing = false;
+const MAX_QUEUE_CONCURRENCY = 12;
+let activeQueueWorkers = 0;
 
 function enqueueTask(type: AsyncTask['type'], payload: any): void {
   perfMetrics.backgroundTasksEnqueued++;
@@ -2031,61 +2281,77 @@ function enqueueTask(type: AsyncTask['type'], payload: any): void {
     payload,
     retries: 0,
   });
-  if (!isQueueProcessing) {
-    setImmediate(processQueue);
+  scheduleQueueWorkers();
+}
+
+function scheduleQueueWorkers(): void {
+  while (activeQueueWorkers < MAX_QUEUE_CONCURRENCY && taskQueue.length > 0) {
+    activeQueueWorkers++;
+    setImmediate(() => {
+      void runQueueWorker();
+    });
   }
 }
 
-async function processQueue(): Promise<void> {
-  if (taskQueue.length === 0) {
-    isQueueProcessing = false;
-    return;
-  }
-  isQueueProcessing = true;
-  const task = taskQueue.shift();
-  if (!task) {
-    isQueueProcessing = false;
-    return;
-  }
-
-  try {
-    if (task.type === 'order_notification') {
-      await sendWhatsAppNotification(task.payload);
-    } else if (task.type === 'supabase_order_sync' && supabase) {
-      const { order, items, accessToken } = task.payload;
-      const writeClient = getSupabaseWriteClient(accessToken) || supabase;
-      try {
-        console.log(`[SUPABASE SYNC] Syncing Order #${order.order_number} to Supabase...`);
-        const orderUuid = crypto.randomUUID();
-        const resolvedUserId =
-          order.auth_user_id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(order.auth_user_id)
-            ? order.auth_user_id
-            : null;
-        const fullRow = {
+async function executeAsyncTask(task: AsyncTask): Promise<void> {
+  if (task.type === 'order_notification') {
+    await sendWhatsAppNotification(task.payload);
+  } else if (task.type === 'supabase_order_sync' && supabase) {
+    const { order, items, accessToken } = task.payload;
+    const writeClient = getSupabaseWriteClient(accessToken) || supabase;
+    console.log(`[SUPABASE SYNC] Syncing Order #${order.order_number} to Supabase...`);
+    const orderUuid = crypto.randomUUID();
+    const resolvedUserId =
+      order.auth_user_id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(order.auth_user_id)
+        ? order.auth_user_id
+        : null;
+    const fullRow = {
+      id: orderUuid,
+      user_id: resolvedUserId,
+      order_number: order.order_number,
+      customer_id: order.customer_id || null,
+      location_id: order.location_id || null,
+      customer_name: order.customer_name,
+      customer_phone: order.customer_phone,
+      customer_email: order.customer_email || null,
+      delivery_address: order.delivery_address,
+      customer_latitude: order.customer_latitude ?? null,
+      customer_longitude: order.customer_longitude ?? null,
+      restaurant_latitude: order.restaurant_latitude ?? null,
+      restaurant_longitude: order.restaurant_longitude ?? null,
+      gps_accuracy: order.gps_accuracy ?? null,
+      google_maps_url: order.google_maps_url || null,
+      distance_km: order.distance_km ?? null,
+      billable_km: order.billable_km ?? null,
+      delivery_rate_per_km: order.delivery_rate_per_km ?? 7,
+      delivery_tier_label: order.delivery_tier_label || null,
+      location_share_consent: order.location_share_consent ?? true,
+      whatsapp_status: order.whatsapp_status || 'pending',
+      whatsapp_error: order.whatsapp_error || null,
+      whatsapp_sent_at: order.whatsapp_sent_at || null,
+      whatsapp_message_id: order.whatsapp_message_id || null,
+      subtotal: order.subtotal,
+      delivery_fee: order.delivery_fee,
+      final_total: order.final_total,
+      payment_method: order.payment_method,
+      payment_status: order.payment_status,
+      order_status: order.order_status,
+      notes: order.notes || null,
+    };
+    let { error: orderErr } = await writeClient.from('orders').insert([fullRow]);
+    if (orderErr && /column/i.test(orderErr.message)) {
+      const fallbackRes = await writeClient.from('orders').insert([
+        {
           id: orderUuid,
           user_id: resolvedUserId,
           order_number: order.order_number,
-          customer_id: order.customer_id || null,
-          location_id: order.location_id || null,
           customer_name: order.customer_name,
           customer_phone: order.customer_phone,
           customer_email: order.customer_email || null,
           delivery_address: order.delivery_address,
           customer_latitude: order.customer_latitude ?? null,
           customer_longitude: order.customer_longitude ?? null,
-          restaurant_latitude: order.restaurant_latitude ?? null,
-          restaurant_longitude: order.restaurant_longitude ?? null,
-          gps_accuracy: order.gps_accuracy ?? null,
           google_maps_url: order.google_maps_url || null,
-          distance_km: order.distance_km ?? null,
-          billable_km: order.billable_km ?? null,
-          delivery_rate_per_km: order.delivery_rate_per_km ?? 7,
-          delivery_tier_label: order.delivery_tier_label || null,
-          location_share_consent: order.location_share_consent ?? true,
-          whatsapp_status: order.whatsapp_status || 'pending',
-          whatsapp_error: order.whatsapp_error || null,
-          whatsapp_sent_at: order.whatsapp_sent_at || null,
-          whatsapp_message_id: order.whatsapp_message_id || null,
           subtotal: order.subtotal,
           delivery_fee: order.delivery_fee,
           final_total: order.final_total,
@@ -2093,71 +2359,64 @@ async function processQueue(): Promise<void> {
           payment_status: order.payment_status,
           order_status: order.order_status,
           notes: order.notes || null,
-        };
-        let { error: orderErr } = await writeClient.from('orders').insert([fullRow]);
-        if (orderErr && /column/i.test(orderErr.message)) {
-          const fallbackRes = await writeClient.from('orders').insert([
-            {
-              id: orderUuid,
-              user_id: resolvedUserId,
-              order_number: order.order_number,
-              customer_name: order.customer_name,
-              customer_phone: order.customer_phone,
-              customer_email: order.customer_email || null,
-              delivery_address: order.delivery_address,
-              customer_latitude: order.customer_latitude ?? null,
-              customer_longitude: order.customer_longitude ?? null,
-              google_maps_url: order.google_maps_url || null,
-              subtotal: order.subtotal,
-              delivery_fee: order.delivery_fee,
-              final_total: order.final_total,
-              payment_method: order.payment_method,
-              payment_status: order.payment_status,
-              order_status: order.order_status,
-              notes: order.notes || null,
-            },
-          ]);
-          orderErr = fallbackRes.error;
-        }
+        },
+      ]);
+      orderErr = fallbackRes.error;
+    }
 
-        if (orderErr) {
-          console.warn(`[SUPABASE SYNC] Order #${order.order_number} insert note:`, orderErr.message);
+    if (orderErr) {
+      console.warn(`[SUPABASE SYNC] Order #${order.order_number} insert note:`, orderErr.message);
+    } else {
+      console.log(`[SUPABASE SYNC] Order #${order.order_number} inserted in Supabase with UUID: ${orderUuid}`);
+      if (items && Array.isArray(items) && items.length > 0) {
+        const itemsToInsert = items.map((oi: any) => ({
+          order_id: orderUuid,
+          food_item_id: String(oi.food_item_id || ''),
+          item_name: oi.item_name,
+          category_name: oi.category_name,
+          quantity: oi.quantity,
+          unit_price: oi.unit_price,
+          total_price: oi.total_price,
+        }));
+        const { error: itemsErr } = await writeClient.from('order_items').insert(itemsToInsert);
+        if (itemsErr) {
+          console.warn(`[SUPABASE SYNC] Order items insert note:`, itemsErr.message);
         } else {
-          console.log(`[SUPABASE SYNC] Order #${order.order_number} inserted in Supabase with UUID: ${orderUuid}`);
-          if (items && Array.isArray(items) && items.length > 0) {
-            const itemsToInsert = items.map((oi: any) => ({
-              order_id: orderUuid,
-              food_item_id: String(oi.food_item_id || ''),
-              item_name: oi.item_name,
-              category_name: oi.category_name,
-              quantity: oi.quantity,
-              unit_price: oi.unit_price,
-              total_price: oi.total_price,
-            }));
-            const { error: itemsErr } = await writeClient.from('order_items').insert(itemsToInsert);
-            if (itemsErr) {
-              console.warn(`[SUPABASE SYNC] Order items insert note:`, itemsErr.message);
-            } else {
-              console.log(`[SUPABASE SYNC] Successfully synced ${itemsToInsert.length} order items to Supabase!`);
-            }
-          }
+          console.log(`[SUPABASE SYNC] Successfully synced ${itemsToInsert.length} order items to Supabase!`);
         }
-      } catch (syncEx: any) {
-        console.warn(`[SUPABASE SYNC] Exception syncing order #${order.order_number}:`, syncEx?.message || syncEx);
       }
     }
-    perfMetrics.backgroundTasksCompleted++;
-  } catch (err) {
-    console.warn(`[WORKER] Task ${task.id} (${task.type}) attempt failed:`, err);
-    if (task.retries < 2) {
-      task.retries++;
-      taskQueue.push(task);
-    } else {
-      perfMetrics.backgroundTasksFailed++;
+  }
+}
+
+async function runQueueWorker(): Promise<void> {
+  try {
+    while (taskQueue.length > 0) {
+      const task = taskQueue.shift();
+      if (!task) break;
+      try {
+        await executeAsyncTask(task);
+        perfMetrics.backgroundTasksCompleted++;
+      } catch (err) {
+        console.warn(`[WORKER] Task ${task.id} (${task.type}) attempt failed:`, err);
+        if (task.retries < 2) {
+          task.retries++;
+          const backoffMs = 300 * task.retries;
+          setTimeout(() => {
+            taskQueue.push(task);
+            scheduleQueueWorkers();
+          }, backoffMs).unref?.();
+        } else {
+          perfMetrics.backgroundTasksFailed++;
+        }
+      }
+    }
+  } finally {
+    activeQueueWorkers = Math.max(0, activeQueueWorkers - 1);
+    if (taskQueue.length > 0) {
+      scheduleQueueWorkers();
     }
   }
-
-  setImmediate(processQueue);
 }
 
 // =============================================================================
@@ -2223,13 +2482,7 @@ function loadPersistedBirthdayReminders(): void {
 }
 
 function savePersistedBirthdayReminders(): void {
-  try {
-    const tmp = `${BIRTHDAY_REMINDERS_FILE}.tmp.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(memoryBirthdayReminders, null, 2), 'utf-8');
-    fs.renameSync(tmp, BIRTHDAY_REMINDERS_FILE);
-  } catch (err) {
-    console.warn('[BIRTHDAYS] Could not save birthday reminders to disk:', err);
-  }
+  scheduleCoalescedDiskWrite(BIRTHDAY_REMINDERS_FILE, () => memoryBirthdayReminders, 300, false);
 }
 
 async function syncReminderToSupabase(reminder: BirthdayReminderRecord): Promise<void> {
@@ -2542,13 +2795,7 @@ function loadPersistedCustomers(): void {
 }
 
 function savePersistedCustomers(): void {
-  try {
-    const tmp = `${CUSTOMER_STORAGE_FILE}.tmp.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(memoryCustomers, null, 2), 'utf-8');
-    fs.renameSync(tmp, CUSTOMER_STORAGE_FILE);
-  } catch (e) {
-    console.warn('[CUSTOMER] Could not save customers to disk:', e);
-  }
+  scheduleCoalescedDiskWrite(CUSTOMER_STORAGE_FILE, () => memoryCustomers, 300, false);
 }
 
 function loadCustomerSessions(): void {
@@ -2742,6 +2989,7 @@ async function verifySupabaseAccessToken(accessToken: string): Promise<{
   full_name: string;
   avatar_url?: string;
   provider?: string;
+  role?: string;
   created_at?: string;
 } | null> {
   if (!accessToken || !SUPABASE_URL || !SUPABASE_ANON_KEY) return null;
@@ -2774,6 +3022,7 @@ async function verifySupabaseAccessToken(accessToken: string): Promise<{
       identityData.picture ||
       undefined;
     const provider = user.app_metadata?.provider || (Array.isArray(user.identities) ? user.identities[0]?.provider : undefined) || 'google';
+    const role = typeof meta.role === 'string' ? meta.role : undefined;
 
     return {
       id: String(user.id),
@@ -2781,6 +3030,7 @@ async function verifySupabaseAccessToken(accessToken: string): Promise<{
       full_name: fullName || fallbackName,
       avatar_url: avatarUrl,
       provider,
+      role,
       created_at: user.created_at || new Date().toISOString(),
     };
   } catch (err) {
@@ -2812,70 +3062,160 @@ function sanitizeAvatarUrl(rawUrl?: unknown): string | undefined {
   return undefined;
 }
 
+function extractMissingColumnNameServer(err: any): string | null {
+  if (!err) return null;
+  const msg = String(err.message || err.details || '');
+  const pgrstMatch = /could not find the ['"]([^'"]+)['"] column/i.exec(msg);
+  if (pgrstMatch?.[1]) return pgrstMatch[1];
+  const pgMatch = /column\s+(?:[a-zA-Z0-9_]+\.)?["']?([a-zA-Z0-9_]+)["']?\s+does not exist/i.exec(msg);
+  if (pgMatch?.[1]) return pgMatch[1];
+  return null;
+}
+
+async function writeSupabaseRowWithSchemaAdaptation(
+  writeClient: NonNullable<ReturnType<typeof getSupabaseWriteClient>>,
+  table: 'customers' | 'customer_profiles',
+  mode: 'insert' | 'update',
+  payload: Record<string, any>,
+  matchId?: string
+): Promise<void> {
+  const workingPayload: Record<string, any> = { ...payload };
+  const stripped = new Set<string>();
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (mode === 'update' && (!matchId || Object.keys(workingPayload).length === 0)) {
+      return;
+    }
+
+    const query =
+      mode === 'update'
+        ? writeClient.from(table).update(workingPayload).eq('id', matchId!)
+        : writeClient.from(table).insert([workingPayload]);
+
+    const { error } = await query;
+    if (!error) return;
+
+    const missingCol = extractMissingColumnNameServer(error);
+    if (missingCol && missingCol in workingPayload && !stripped.has(missingCol)) {
+      stripped.add(missingCol);
+      delete workingPayload[missingCol];
+      continue;
+    }
+
+    const errCode = String(error.code || '').toUpperCase();
+    const errMsg = String(error.message || '').toLowerCase();
+    if (
+      mode === 'insert' &&
+      'id' in workingPayload &&
+      (errCode === '22P02' || errCode === '22003' || errMsg.includes('invalid input syntax'))
+    ) {
+      delete workingPayload.id;
+      continue;
+    }
+    return;
+  }
+}
+
+async function findSupabaseRowByEmailOrPhone(
+  client: NonNullable<ReturnType<typeof getSupabaseWriteClient>>,
+  table: 'customers' | 'customer_profiles',
+  email: string,
+  phone10: string,
+  id?: string
+): Promise<any | null> {
+  if (id) {
+    const { data: byId } = await client.from(table).select('*').eq('id', id).limit(1).maybeSingle();
+    if (byId) return byId;
+  }
+  if (email) {
+    const { data: byEmail } = await client.from(table).select('*').ilike('email', email).limit(1).maybeSingle();
+    if (byEmail) return byEmail;
+  }
+  if (phone10.length === 10) {
+    if (table === 'customer_profiles') {
+      const { data: byPhone } = await client
+        .from('customer_profiles')
+        .select('*')
+        .ilike('phone_number', `%${phone10}%`)
+        .limit(5);
+      if (Array.isArray(byPhone)) {
+        const matched = byPhone.find(
+          (r: any) => String(r.phone_number || '').replace(/\D/g, '').slice(-10) === phone10
+        );
+        if (matched) return matched;
+      }
+    } else {
+      const { data: byPhoneOr, error: orErr } = await client
+        .from('customers')
+        .select('*')
+        .or(`whatsapp_number.ilike.%${phone10}%,phone.ilike.%${phone10}%`)
+        .limit(5);
+      if (!orErr && Array.isArray(byPhoneOr)) {
+        const matched = byPhoneOr.find(
+          (r: any) => String(r.whatsapp_number || r.phone || '').replace(/\D/g, '').slice(-10) === phone10
+        );
+        if (matched) return matched;
+      } else if (orErr) {
+        const { data: byWa } = await client
+          .from('customers')
+          .select('*')
+          .ilike('whatsapp_number', `%${phone10}%`)
+          .limit(5);
+        if (Array.isArray(byWa)) {
+          const matched = byWa.find(
+            (r: any) => String(r.whatsapp_number || '').replace(/\D/g, '').slice(-10) === phone10
+          );
+          if (matched) return matched;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 async function syncCustomerProfileToSupabase(
   writeClient: ReturnType<typeof getSupabaseWriteClient>,
   customer: CustomerRecord
 ): Promise<void> {
   if (!writeClient || !isSupabaseConfigured) return;
   const nowIso = customer.updated_at || new Date().toISOString();
-  const cleanEmail = customer.email.trim().toLowerCase();
+  const cleanPhone = String(customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
+  const cleanEmail = (customer.email || (cleanPhone ? `${cleanPhone}@phone.srisathyasaimess.in` : '')).trim().toLowerCase();
+  if (!cleanEmail) return;
   const profileCompleted = isCustomerProfileComplete(customer);
   const regDate = customer.registration_date || customer.created_at || nowIso;
   const lastLogin = customer.last_login || customer.last_login_at || nowIso;
-  const mutableFields = {
+
+  const fullFields: Record<string, any> = {
     user_id: customer.auth_user_id || null,
     full_name: customer.full_name,
     email: cleanEmail,
     google_user_id: customer.auth_user_id || customer.id,
     profile_picture: customer.avatar_url || null,
-    phone_number: customer.whatsapp_number || customer.phone || null,
-    date_of_birth: customer.date_of_birth || null,
-    updated_at: nowIso,
-    last_login_at: lastLogin,
-  };
-  const extendedFields = {
-    ...mutableFields,
     avatar_url: customer.avatar_url || null,
+    phone_number: cleanPhone || null,
+    date_of_birth: customer.date_of_birth || null,
     profile_completed: profileCompleted,
     account_status: customer.account_status || 'active',
     last_login: lastLogin,
+    last_login_at: lastLogin,
+    updated_at: nowIso,
   };
 
   try {
-    const { data: existing } = await writeClient
-      .from('customer_profiles')
-      .select('id')
-      .eq('email', cleanEmail)
-      .maybeSingle();
-
+    const existing = await findSupabaseRowByEmailOrPhone(writeClient, 'customer_profiles', cleanEmail, cleanPhone, customer.id);
     if (existing?.id) {
-      const { error } = await writeClient
-        .from('customer_profiles')
-        .update(extendedFields)
-        .eq('id', existing.id);
-      if (error && (error.code === '42703' || /avatar_url|profile_completed|account_status|last_login/.test(String(error.message || '')))) {
-        await writeClient.from('customer_profiles').update(mutableFields).eq('id', existing.id);
+      if (!fullFields.date_of_birth && existing.date_of_birth) {
+        fullFields.date_of_birth = existing.date_of_birth;
       }
+      await writeSupabaseRowWithSchemaAdaptation(writeClient, 'customer_profiles', 'update', fullFields, existing.id);
     } else {
-      const { error } = await writeClient
-        .from('customer_profiles')
-        .insert([
-          {
-            id: customer.id,
-            ...extendedFields,
-            created_at: customer.created_at || regDate,
-            registration_date: regDate,
-          },
-        ]);
-      if (error && (error.code === '42703' || /avatar_url|profile_completed|account_status|registration_date|last_login/.test(String(error.message || '')))) {
-        await writeClient.from('customer_profiles').insert([
-          {
-            id: customer.id,
-            ...mutableFields,
-            created_at: customer.created_at || regDate,
-          },
-        ]);
-      }
+      await writeSupabaseRowWithSchemaAdaptation(writeClient, 'customer_profiles', 'insert', {
+        id: customer.id,
+        ...fullFields,
+        registration_date: regDate,
+        created_at: customer.created_at || regDate,
+      });
     }
   } catch (e) {
     console.warn('[SUPABASE] customer_profiles sync notice:', e);
@@ -2886,56 +3226,56 @@ async function syncCustomerRecordToCustomersTable(
   writeClient: ReturnType<typeof getSupabaseWriteClient>,
   customer: CustomerRecord
 ): Promise<void> {
-  if (!writeClient || !isSupabaseConfigured || !customer.date_of_birth) return;
+  if (!writeClient || !isSupabaseConfigured) return;
   const nowIso = customer.updated_at || new Date().toISOString();
-  const cleanEmail = customer.email.trim().toLowerCase();
-  const mutableFields = {
-    auth_user_id: customer.auth_user_id || null,
-    full_name: customer.full_name,
-    email: cleanEmail,
-    date_of_birth: customer.date_of_birth,
-    whatsapp_number: customer.whatsapp_number || customer.phone || '0000000000',
-    avatar_url: customer.avatar_url || null,
-    updated_at: nowIso,
-    last_login_at: customer.last_login_at || customer.last_login || nowIso,
-  };
+  const cleanPhone = String(customer.whatsapp_number || customer.phone || '').replace(/\D/g, '').slice(-10);
+  const cleanEmail = (customer.email || (cleanPhone ? `${cleanPhone}@phone.srisathyasaimess.in` : '')).trim().toLowerCase();
+  if (!cleanEmail) return;
+  const regDate = customer.registration_date || customer.created_at || nowIso;
+  const lastLogin = customer.last_login || customer.last_login_at || nowIso;
+  const firstName = String(customer.full_name || '').trim().split(/\s+/)[0] || customer.full_name;
 
   try {
-    const { data: existing } = await writeClient
-      .from('customers')
-      .select('id')
-      .eq('email', cleanEmail)
-      .maybeSingle();
+    const existing = await findSupabaseRowByEmailOrPhone(writeClient, 'customers', cleanEmail, cleanPhone, customer.id);
+    const effectiveDob = customer.date_of_birth || existing?.date_of_birth || null;
 
     if (existing?.id) {
-      const { error } = await writeClient
-        .from('customers')
-        .update({
-          ...mutableFields,
-          account_status: customer.account_status || 'active',
-        })
-        .eq('id', existing.id);
-      if (error && (error.code === '42703' || String(error.message || '').includes('account_status'))) {
-        await writeClient.from('customers').update(mutableFields).eq('id', existing.id);
-      }
-    } else {
-      const { error } = await writeClient.from('customers').insert([
-        {
-          id: customer.id,
-          ...mutableFields,
-          account_status: customer.account_status || 'active',
-          created_at: customer.created_at || nowIso,
-        },
-      ]);
-      if (error && (error.code === '42703' || String(error.message || '').includes('account_status'))) {
-        await writeClient.from('customers').insert([
-          {
-            id: customer.id,
-            ...mutableFields,
-            created_at: customer.created_at || nowIso,
-          },
-        ]);
-      }
+      const updatePayload: Record<string, any> = {
+        auth_user_id: customer.auth_user_id || existing.auth_user_id || null,
+        first_name: firstName,
+        full_name: customer.full_name || existing.full_name,
+        email: cleanEmail,
+        ...(effectiveDob ? { date_of_birth: effectiveDob } : {}),
+        phone: cleanPhone || existing.phone || null,
+        whatsapp_number: cleanPhone || existing.whatsapp_number || '0000000000',
+        avatar_url: customer.avatar_url || existing.avatar_url || null,
+        profile_completed: isCustomerProfileComplete({ ...customer, date_of_birth: effectiveDob || '' }),
+        account_status: customer.account_status || existing.account_status || 'active',
+        last_login: lastLogin,
+        last_login_at: lastLogin,
+        updated_at: nowIso,
+      };
+      await writeSupabaseRowWithSchemaAdaptation(writeClient, 'customers', 'update', updatePayload, existing.id);
+    } else if (effectiveDob) {
+      const insertPayload: Record<string, any> = {
+        id: customer.id,
+        auth_user_id: customer.auth_user_id || null,
+        first_name: firstName,
+        full_name: customer.full_name,
+        email: cleanEmail,
+        date_of_birth: effectiveDob,
+        phone: cleanPhone || null,
+        whatsapp_number: cleanPhone || '0000000000',
+        avatar_url: customer.avatar_url || null,
+        profile_completed: isCustomerProfileComplete(customer),
+        account_status: customer.account_status || 'active',
+        registration_date: regDate,
+        last_login: lastLogin,
+        last_login_at: lastLogin,
+        created_at: customer.created_at || regDate,
+        updated_at: nowIso,
+      };
+      await writeSupabaseRowWithSchemaAdaptation(writeClient, 'customers', 'insert', insertPayload);
     }
   } catch (e) {
     console.warn('[SUPABASE] customers sync notice:', e);
@@ -3157,6 +3497,145 @@ async function resolveVerifiedSupabaseToken(req: Request, expectedCustomer?: Cus
 
 // Initialize persistent customer & notification state
 const ADMIN_NOTIFICATIONS_FILE = path.resolve(__dirname, '.database-admin-notifications.json');
+const PROMO_COUPONS_FILE = path.resolve(__dirname, '.persisted-promo-coupons.json');
+
+let memoryPromoCoupons: PromoCoupon[] = [];
+
+function addDaysToYYYYMMDD(dateStr: string, daysToAdd: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  const baseUtc = m
+    ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+    : (() => {
+        const today = getTodayIST();
+        const tm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(today)!;
+        return Date.UTC(Number(tm[1]), Number(tm[2]) - 1, Number(tm[3]));
+      })();
+  const target = new Date(baseUtc + daysToAdd * 86400000);
+  const y = target.getUTCFullYear();
+  const mo = String(target.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(target.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${d}`;
+}
+
+function getEffectivePromoCouponStatus(coupon: PromoCoupon): 'active' | 'inactive' | 'expired' {
+  if (coupon.status === 'inactive') return 'inactive';
+  const todayIST = getTodayIST();
+  if (coupon.valid_until && coupon.valid_until.slice(0, 10) < todayIST) {
+    return 'expired';
+  }
+  if (coupon.max_uses && coupon.max_uses > 0 && coupon.usage_count >= coupon.max_uses) {
+    return 'inactive';
+  }
+  return 'active';
+}
+
+function loadPersistedPromoCoupons(): void {
+  try {
+    if (fs.existsSync(PROMO_COUPONS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PROMO_COUPONS_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        memoryPromoCoupons = parsed.map((c: PromoCoupon) => ({
+          ...c,
+          status: getEffectivePromoCouponStatus(c),
+        }));
+      }
+    }
+  } catch (err) {
+    console.warn('[COUPONS] Could not load persisted promo coupons from disk:', err);
+  }
+}
+
+function savePersistedPromoCoupons(): void {
+  scheduleCoalescedDiskWrite(PROMO_COUPONS_FILE, () => memoryPromoCoupons, 250, false);
+}
+
+async function syncPromoCouponToSupabase(coupon: PromoCoupon): Promise<void> {
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (!writeClient || !isSupabaseConfigured) return;
+  try {
+    await writeClient.from('promo_coupons').upsert(
+      [
+        {
+          id: coupon.id,
+          code: coupon.code,
+          offer_type: coupon.offer_type,
+          discount_value: coupon.discount_value,
+          min_order_value: coupon.min_order_value || 0,
+          max_discount_cap: coupon.max_discount_cap || 0,
+          valid_days: coupon.valid_days,
+          valid_from: coupon.valid_from,
+          valid_until: coupon.valid_until,
+          status: coupon.status,
+          usage_count: coupon.usage_count || 0,
+          max_uses: coupon.max_uses ?? null,
+          description: coupon.description || null,
+          created_at: coupon.created_at,
+          updated_at: coupon.updated_at || new Date().toISOString(),
+        },
+      ],
+      { onConflict: 'id' }
+    );
+  } catch {
+    // promo_coupons table may not yet be created in Supabase
+  }
+}
+
+async function deletePromoCouponFromSupabase(id: string): Promise<void> {
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (!writeClient || !isSupabaseConfigured) return;
+  try {
+    await writeClient.from('promo_coupons').delete().eq('id', id);
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function refreshPromoCouponsFromSupabase(): Promise<void> {
+  const readClient = getSupabaseWriteClient() || supabase;
+  if (!readClient || !isSupabaseConfigured) return;
+  try {
+    const { data, error } = await readClient
+      .from('promo_coupons')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (!error && Array.isArray(data)) {
+      const byId = new Map<string, PromoCoupon>();
+      for (const local of memoryPromoCoupons) {
+        byId.set(local.id, local);
+      }
+      for (const row of data as any[]) {
+        const local = byId.get(row.id);
+        const normalized: PromoCoupon = {
+          id: String(row.id),
+          code: String(row.code || '').toUpperCase(),
+          offer_type: row.offer_type === 'fixed' ? 'fixed' : 'percentage',
+          discount_value: Number(row.discount_value || 0),
+          min_order_value: Number(row.min_order_value || 0),
+          max_discount_cap: Number(row.max_discount_cap || 0),
+          valid_days: Number(row.valid_days || 7),
+          valid_from: String(row.valid_from || '').slice(0, 10),
+          valid_until: String(row.valid_until || '').slice(0, 10),
+          status: (row.status || 'active') as 'active' | 'inactive' | 'expired',
+          usage_count: Math.max(Number(row.usage_count || 0), Number(local?.usage_count || 0)),
+          max_uses: row.max_uses !== null && row.max_uses !== undefined ? Number(row.max_uses) : null,
+          description: row.description || undefined,
+          created_at: row.created_at || new Date().toISOString(),
+          updated_at: row.updated_at || new Date().toISOString(),
+        };
+        normalized.status = getEffectivePromoCouponStatus(normalized);
+        byId.set(normalized.id, normalized);
+      }
+      memoryPromoCoupons = Array.from(byId.values()).sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+      savePersistedPromoCoupons();
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+loadPersistedPromoCoupons();
 
 let memoryBirthdayCoupons: BirthdayCoupon[] = [
   {
@@ -3230,19 +3709,14 @@ function loadPersistedAdminNotifications(): void {
 }
 
 function savePersistedAdminNotifications(): void {
-  try {
-    const tmp = `${ADMIN_NOTIFICATIONS_FILE}.tmp.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(memoryAdminNotifications, null, 2), 'utf-8');
-    fs.renameSync(tmp, ADMIN_NOTIFICATIONS_FILE);
-  } catch (e) {
-    console.warn('[NOTIFICATIONS] Could not save admin notifications to disk:', e);
-  }
+  scheduleCoalescedDiskWrite(ADMIN_NOTIFICATIONS_FILE, () => memoryAdminNotifications, 300, false);
 }
 
 async function syncNotificationToSupabase(notif: AdminNotification): Promise<void> {
-  if (!supabase || !isSupabaseConfigured) return;
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (!writeClient || !isSupabaseConfigured) return;
   try {
-    await supabase.from('customer_notifications').upsert(
+    await writeClient.from('customer_notifications').upsert(
       [
         {
           id: notif.id,
@@ -3251,7 +3725,7 @@ async function syncNotificationToSupabase(notif: AdminNotification): Promise<voi
           message: notif.message,
           customer_id: notif.customer_id || null,
           customer_name: notif.customer_name || null,
-          customer_email: notif.customer_email || null,
+          customer_email: isSyntheticPhoneEmailServer(notif.customer_email) ? null : notif.customer_email || null,
           customer_phone: notif.customer_phone || null,
           customer_dob: notif.customer_dob || null,
           registration_date: notif.registration_date || null,
@@ -3272,9 +3746,11 @@ loadPersistedAdminNotifications();
 
 let customerPasswordResetRecords: CustomerPasswordResetRecord[] = [];
 
-// Helper: Create admin notification & notify owner
+// Helper: Create admin notification & notify owner (non-blocking)
 function createAdminNotification(data: Omit<AdminNotification, 'id' | 'is_read' | 'created_at'>): AdminNotification {
-  loadPersistedAdminNotifications();
+  if (memoryAdminNotifications.length === 0) {
+    loadPersistedAdminNotifications();
+  }
   const newNotif: AdminNotification = {
     id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
     ...data,
@@ -3597,10 +4073,77 @@ app.get('/api/config/supabase', (_req: Request, res: Response) => {
 // RESTAURANT CLOSURE STATUS & ADMIN ONE-CLICK CONTROLS
 // =============================================================================
 
-// Public Restaurant Closure Status (Used across Customer Website & Admin)
-app.get('/api/restaurant/status', (_req: Request, res: Response) => {
-  const isClosed = isRestaurantClosedToday();
+// Helper: sync restaurant closure state with Supabase `restaurants` table
+async function syncRestaurantClosureToSupabase(
+  shouldClose: boolean,
+  closedDate: string | null,
+  closedAt: string | null,
+  updatedAt: string,
+  accessToken?: string
+): Promise<void> {
+  try {
+    const client = getSupabaseWriteClient(accessToken);
+    if (!client) return;
+    const { data: existing } = await client.from('restaurants').select('id').limit(1).maybeSingle();
+    const targetId = existing?.id || 'sri-sathya-sai-mess';
+    await client
+      .from('restaurants')
+      .update({
+        is_closed_today: shouldClose,
+        closed_date: closedDate,
+        closed_at: closedAt,
+        updated_at: updatedAt,
+      })
+      .eq('id', targetId);
+  } catch (err) {
+    console.warn('Could not sync closure status to Supabase:', err);
+  }
+}
+
+let lastStatusSyncedAt = 0;
+let activeStatusSyncPromise: Promise<void> | null = null;
+const RESTAURANT_STATUS_CACHE_TTL_MS = 5000;
+
+function invalidateRestaurantStatusCache(): void {
+  lastStatusSyncedAt = Date.now();
+}
+
+// Public Restaurant Closure Status (Cached + Single-Flight for 1,000+ concurrent clients)
+app.get('/api/restaurant/status', async (_req: Request, res: Response) => {
   const todayIST = getTodayIST();
+  const now = Date.now();
+  if (supabase && isSupabaseConfigured && now - lastStatusSyncedAt > RESTAURANT_STATUS_CACHE_TTL_MS) {
+    if (!activeStatusSyncPromise) {
+      activeStatusSyncPromise = (async () => {
+        try {
+          const { data } = await supabase
+            .from('restaurants')
+            .select('is_closed_today, closed_date, closed_at, updated_at')
+            .limit(1)
+            .maybeSingle();
+          if (data && typeof data.is_closed_today === 'boolean') {
+            const supaTs = data.updated_at ? Date.parse(data.updated_at) : 0;
+            const localTs = restaurantClosureState.updated_at ? Date.parse(restaurantClosureState.updated_at) : 0;
+            if (supaTs > localTs) {
+              restaurantClosureState.is_closed = data.is_closed_today;
+              restaurantClosureState.closed_date = data.is_closed_today ? (data.closed_date || todayIST) : null;
+              restaurantClosureState.closed_at = data.is_closed_today ? data.closed_at : null;
+              restaurantClosureState.updated_at = data.updated_at;
+            }
+          }
+          lastStatusSyncedAt = Date.now();
+        } catch {
+          // Keep in-memory state if Supabase query fails
+        } finally {
+          activeStatusSyncPromise = null;
+        }
+      })();
+    }
+    await activeStatusSyncPromise;
+  }
+
+  const isClosed = isRestaurantClosedToday();
+  res.setHeader('Cache-Control', 'public, max-age=3, stale-while-revalidate=10');
   res.json({
     is_closed_today: isClosed,
     today_ist: todayIST,
@@ -3613,7 +4156,7 @@ app.get('/api/restaurant/status', (_req: Request, res: Response) => {
 });
 
 // One-Click Admin Button: Close Restaurant Today
-app.post('/api/admin/restaurant/close-today', requireAdmin, (_req: Request, res: Response): void => {
+app.post('/api/admin/restaurant/close-today', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   const todayIST = getTodayIST();
   const nowIso = new Date().toISOString();
 
@@ -3625,18 +4168,20 @@ app.post('/api/admin/restaurant/close-today', requireAdmin, (_req: Request, res:
     announcement_message: 'Sorry for the inconvenience. We are not accepting orders today. Please visit us again soon!',
     updated_at: nowIso,
   };
+  invalidateRestaurantStatusCache();
   saveRestaurantClosureState();
+  await syncRestaurantClosureToSupabase(true, todayIST, nowIso, nowIso, extractBearerToken(req));
 
   // Create real admin notification for the event
   createAdminNotification({
     type: 'birthday_today',
     title: '🚪 Restaurant Closed for Today',
-    message: `Owner closed restaurant operations for ${todayIST}. Customer ordering, cart additions, and payment checkouts are blocked across the website.`,
+    message: `Owner closed restaurant operations on ${todayIST}. Customer ordering, cart additions, and payment checkouts are suspended until manually reopened.`,
   });
 
   res.json({
     success: true,
-    message: 'Restaurant status set to CLOSED for today.',
+    message: 'Restaurant status set to CLOSED. It will stay closed until you reopen it.',
     status: {
       is_closed_today: true,
       today_ist: todayIST,
@@ -3650,7 +4195,7 @@ app.post('/api/admin/restaurant/close-today', requireAdmin, (_req: Request, res:
 });
 
 // One-Click Admin Button: Reopen Restaurant Today
-app.post('/api/admin/restaurant/reopen-today', requireAdmin, (_req: Request, res: Response): void => {
+app.post('/api/admin/restaurant/reopen-today', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   const todayIST = getTodayIST();
   const nowIso = new Date().toISOString();
 
@@ -3662,18 +4207,20 @@ app.post('/api/admin/restaurant/reopen-today', requireAdmin, (_req: Request, res
     announcement_message: 'Sorry for the inconvenience. We are not accepting orders today. Please visit us again soon!',
     updated_at: nowIso,
   };
+  invalidateRestaurantStatusCache();
   saveRestaurantClosureState();
+  await syncRestaurantClosureToSupabase(false, null, null, nowIso, extractBearerToken(req));
 
   // Create real admin notification for reopening
   createAdminNotification({
     type: 'birthday_today',
     title: '🍽️ Restaurant Reopened Today',
-    message: `Owner reopened restaurant operations for ${todayIST}. Online customer ordering and checkouts have resumed.`,
+    message: `Owner reopened restaurant operations on ${todayIST}. Online customer ordering and checkouts have resumed.`,
   });
 
   res.json({
     success: true,
-    message: 'Restaurant reopened successfully for today.',
+    message: 'Restaurant reopened successfully.',
     status: {
       is_closed_today: false,
       today_ist: todayIST,
@@ -3684,94 +4231,6 @@ app.post('/api/admin/restaurant/reopen-today', requireAdmin, (_req: Request, res
       status_updated_at: nowIso,
     },
   });
-});
-
-// Financial Record-keeping: Download Last 30 Days of Customer Orders as CSV
-app.get('/api/admin/orders/export-csv', requireAdmin, (_req: Request, res: Response): void => {
-  const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
-  const filteredOrders = memoryOrders.filter(
-    (o) => new Date(o.created_at).getTime() >= thirtyDaysAgo
-  );
-
-  // Sort newest orders first
-  filteredOrders.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-
-  const headers = [
-    'Order Number',
-    'Order Date & Time (IST)',
-    'Customer Name',
-    'Customer Phone',
-    'Customer Email',
-    'Delivery Address',
-    'Items Ordered',
-    'Subtotal (INR)',
-    'Discount Amount (INR)',
-    'Coupon Code',
-    'Delivery Fee (INR)',
-    'Final Total (INR)',
-    'Payment Method',
-    'Payment Status',
-    'Order Status',
-    'Razorpay Payment ID',
-    'Special Notes',
-  ];
-
-  const escapeCSV = (val: any) => {
-    if (val === null || val === undefined) return '""';
-    const str = String(val).replace(/"/g, '""');
-    return `"${str}"`;
-  };
-
-  const formatIST = (isoString: string) => {
-    try {
-      return new Intl.DateTimeFormat('en-IN', {
-        timeZone: 'Asia/Kolkata',
-        year: 'numeric',
-        month: 'short',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true,
-      }).format(new Date(isoString));
-    } catch {
-      return isoString;
-    }
-  };
-
-  const rows = filteredOrders.map((o) => {
-    const itemsStr = (o.items || [])
-      .map((i) => `${i.item_name} x ${i.quantity} (₹${i.total_price})`)
-      .join('; ');
-
-    return [
-      escapeCSV(o.order_number),
-      escapeCSV(formatIST(o.created_at)),
-      escapeCSV(o.customer_name),
-      escapeCSV(o.customer_phone),
-      escapeCSV(o.customer_email || 'N/A'),
-      escapeCSV(o.delivery_address),
-      escapeCSV(itemsStr),
-      escapeCSV(o.subtotal),
-      escapeCSV(o.discount_amount || 0),
-      escapeCSV(o.coupon_code || 'None'),
-      escapeCSV(o.delivery_fee),
-      escapeCSV(o.final_total),
-      escapeCSV(o.payment_method.toUpperCase()),
-      escapeCSV(o.payment_status.toUpperCase()),
-      escapeCSV(o.order_status.toUpperCase()),
-      escapeCSV(o.razorpay_payment_id || 'N/A'),
-      escapeCSV(o.notes || 'None'),
-    ].join(',');
-  });
-
-  // UTF-8 BOM (\uFEFF) for Microsoft Excel compatibility
-  const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\r\n');
-  const todayIST = getTodayIST();
-  const filename = `sri-sathya-sai-mess-orders-last-30-days-${todayIST}.csv`;
-
-  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-  res.status(200).send(csvContent);
 });
 
 // Performance & High-Concurrency Health Diagnostics
@@ -3809,7 +4268,8 @@ app.get('/api/system/performance', (_req: Request, res: Response) => {
       tasks_enqueued: perfMetrics.backgroundTasksEnqueued,
       tasks_completed: perfMetrics.backgroundTasksCompleted,
       tasks_failed: perfMetrics.backgroundTasksFailed,
-      is_processing: isQueueProcessing,
+      is_processing: activeQueueWorkers > 0,
+      active_workers: activeQueueWorkers,
     },
     memory: {
       heap_used_mb: (mem.heapUsed / 1024 / 1024).toFixed(2),
@@ -5124,18 +5584,17 @@ app.post('/api/customer/google/register', async (req: Request, res: Response): P
   });
 });
 
-// 2b. Direct Customer Registration / Sign-In (Name, DOB, Mobile Number, Email ID)
-// Used when customer clicks Sign in with Google while Supabase external Google provider is not yet configured
+// 2b. Direct Customer Registration / Sign-In (Name, DOB, Mobile Number; Email optional)
 app.post('/api/customer/google/direct-register', async (req: Request, res: Response): Promise<void> => {
   const { full_name, email, date_of_birth, whatsapp_number, avatar_url } = req.body;
 
-  if (!full_name || !email || !date_of_birth || !whatsapp_number) {
-    res.status(400).json({ error: 'All fields (Full Name, Email ID, Mobile Number, and Date of Birth) are required.' });
+  if (!full_name || !date_of_birth || !whatsapp_number) {
+    res.status(400).json({ error: 'All fields (First Name, Mobile Number, and Date of Birth) are required.' });
     return;
   }
 
   const cleanName = String(full_name).trim();
-  const cleanEmail = String(email).trim().toLowerCase();
+  const rawEmail = String(email || '').trim().toLowerCase();
   const cleanPhone = String(whatsapp_number).replace(/\D/g, '').slice(-10);
 
   if (cleanName.length < 2) {
@@ -5143,13 +5602,13 @@ app.post('/api/customer/google/direct-register', async (req: Request, res: Respo
     return;
   }
 
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+  if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
     res.status(400).json({ error: 'Please enter a valid Email ID (e.g. name@gmail.com).' });
     return;
   }
 
-  if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
-    res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number (starting with 6–9).' });
+  if (!/^\d{10}$/.test(cleanPhone)) {
+    res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
     return;
   }
 
@@ -5168,26 +5627,26 @@ app.post('/api/customer/google/direct-register', async (req: Request, res: Respo
   const nowIso = new Date().toISOString();
   const sanitizedAvatar = sanitizeAvatarUrl(avatar_url);
 
-  let existingByEmail = memoryCustomers.find((c) => c.email.trim().toLowerCase() === cleanEmail);
   const existingByPhone = memoryCustomers.find(
     (c) => String(c.whatsapp_number || c.phone || '').replace(/\D/g, '').slice(-10) === cleanPhone
   );
+  const cleanEmail = rawEmail || existingByPhone?.email?.trim().toLowerCase() || `${cleanPhone}@phone.srisathyasaimess.in`;
+  let existingByEmail =
+    memoryCustomers.find((c) => c.email.trim().toLowerCase() === cleanEmail) ||
+    (!rawEmail ? existingByPhone : undefined);
 
   // Also check Supabase if local disk cache doesn't have this customer yet (prevents duplicates on fresh containers)
-  if (!existingByEmail && supabase && isSupabaseConfigured) {
+  const dbLookupClient = getSupabaseWriteClient() || supabase;
+  if (!existingByEmail && dbLookupClient && isSupabaseConfigured) {
     try {
-      const { data: supaProfile } = await supabase
-        .from('customer_profiles')
-        .select('*')
-        .eq('email', cleanEmail)
-        .maybeSingle();
+      const supaProfile = await findSupabaseRowByEmailOrPhone(dbLookupClient, 'customer_profiles', cleanEmail, cleanPhone);
       if (supaProfile) {
         const pPhone = String(supaProfile.phone_number || '').replace(/\D/g, '').slice(-10);
         existingByEmail = {
           id: supaProfile.id || supaProfile.user_id || `cust-${Date.now()}`,
           auth_user_id: supaProfile.user_id || undefined,
           full_name: supaProfile.full_name || cleanName,
-          email: cleanEmail,
+          email: String(supaProfile.email || cleanEmail).trim().toLowerCase(),
           phone: pPhone || cleanPhone,
           whatsapp_number: pPhone || cleanPhone,
           date_of_birth: supaProfile.date_of_birth || date_of_birth,
@@ -5202,18 +5661,14 @@ app.post('/api/customer/google/direct-register', async (req: Request, res: Respo
         };
         memoryCustomers.unshift(existingByEmail);
       } else {
-        const { data: supaCustomer } = await supabase
-          .from('customers')
-          .select('*')
-          .eq('email', cleanEmail)
-          .maybeSingle();
+        const supaCustomer = await findSupabaseRowByEmailOrPhone(dbLookupClient, 'customers', cleanEmail, cleanPhone);
         if (supaCustomer) {
-          const cPhone = String(supaCustomer.whatsapp_number || '').replace(/\D/g, '').slice(-10);
+          const cPhone = String(supaCustomer.whatsapp_number || supaCustomer.phone || '').replace(/\D/g, '').slice(-10);
           existingByEmail = {
             id: supaCustomer.id || supaCustomer.auth_user_id || `cust-${Date.now()}`,
             auth_user_id: supaCustomer.auth_user_id || undefined,
-            full_name: supaCustomer.full_name || cleanName,
-            email: cleanEmail,
+            full_name: supaCustomer.full_name || supaCustomer.first_name || cleanName,
+            email: String(supaCustomer.email || cleanEmail).trim().toLowerCase(),
             phone: cPhone || cleanPhone,
             whatsapp_number: cPhone || cleanPhone,
             date_of_birth: supaCustomer.date_of_birth || date_of_birth,
@@ -5250,7 +5705,6 @@ app.post('/api/customer/google/direct-register', async (req: Request, res: Respo
     }
 
     const wasNotified = Boolean(existingByEmail.registration_notified);
-    // Preserve permanently saved Name/DOB/Phone for returning customers; fill only if missing
     if (!existingByEmail.full_name || !existingByEmail.full_name.trim()) {
       existingByEmail.full_name = cleanName;
     }
@@ -5276,8 +5730,10 @@ app.post('/api/customer/google/direct-register', async (req: Request, res: Respo
 
     const writeClient = getSupabaseWriteClient() || supabase;
     if (writeClient && isSupabaseConfigured) {
-      await syncCustomerRecordToCustomersTable(writeClient, existingByEmail);
-      await syncCustomerProfileToSupabase(writeClient, existingByEmail);
+      await Promise.all([
+        syncCustomerRecordToCustomersTable(writeClient, existingByEmail),
+        syncCustomerProfileToSupabase(writeClient, existingByEmail),
+      ]);
     }
 
     const token = findOrCreateCustomerSession(req, existingByEmail);
@@ -5333,24 +5789,10 @@ app.post('/api/customer/google/direct-register', async (req: Request, res: Respo
 
   const writeClient = getSupabaseWriteClient() || supabase;
   if (writeClient && isSupabaseConfigured) {
-    try {
-      await writeClient.from('customers').upsert([
-        {
-          id: newCustomer.id,
-          full_name: newCustomer.full_name,
-          email: newCustomer.email,
-          date_of_birth: newCustomer.date_of_birth,
-          whatsapp_number: newCustomer.whatsapp_number,
-          avatar_url: newCustomer.avatar_url || null,
-          created_at: newCustomer.created_at,
-          updated_at: newCustomer.updated_at,
-          last_login_at: newCustomer.last_login_at,
-        },
-      ], { onConflict: 'email' });
-    } catch (e) {
-      console.warn('[SUPABASE] Direct customer registration sync notice:', e);
-    }
-    await syncCustomerProfileToSupabase(writeClient, newCustomer);
+    await Promise.all([
+      syncCustomerRecordToCustomersTable(writeClient, newCustomer),
+      syncCustomerProfileToSupabase(writeClient, newCustomer),
+    ]);
   }
 
   const token = createCustomerSession(newCustomer.id);
@@ -5373,17 +5815,17 @@ app.post('/api/customer/google/direct-register', async (req: Request, res: Respo
   });
 });
 
-// 2c. Returning customer quick sign-in using Email ID + registered 10-digit Mobile Number
+// 2c. Returning customer quick sign-in using registered 10-digit Mobile Number (Email optional)
 app.post('/api/customer/google/quick-login', async (req: Request, res: Response): Promise<void> => {
-  const { email, whatsapp_number } = req.body;
+  const { email, whatsapp_number, full_name, date_of_birth, id } = req.body;
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanPhone = String(whatsapp_number || '').replace(/\D/g, '').slice(-10);
 
-  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     res.status(400).json({ error: 'Please enter a valid Email ID.' });
     return;
   }
-  if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+  if (!/^\d{10}$/.test(cleanPhone)) {
     res.status(400).json({ error: 'Please enter your registered 10-digit mobile number.' });
     return;
   }
@@ -5391,37 +5833,63 @@ app.post('/api/customer/google/quick-login', async (req: Request, res: Response)
   loadPersistedCustomers();
   let customer = memoryCustomers.find((c) => {
     const cPhone = String(c.whatsapp_number || c.phone || '').replace(/\D/g, '').slice(-10);
-    return c.email.trim().toLowerCase() === cleanEmail && cPhone === cleanPhone;
+    if (cPhone !== cleanPhone) return false;
+    if (cleanEmail && !isSyntheticPhoneEmailServer(cleanEmail) && !isSyntheticPhoneEmailServer(c.email)) {
+      return c.email.trim().toLowerCase() === cleanEmail;
+    }
+    return true;
   });
 
   // Also check Supabase if not found in local disk cache (e.g. fresh container)
-  if (!customer && supabase && isSupabaseConfigured) {
+  const readClient = getSupabaseWriteClient() || supabase;
+  if (!customer && readClient && isSupabaseConfigured) {
     try {
-      const { data: supaProfile } = await supabase
-        .from('customer_profiles')
-        .select('*')
-        .eq('email', cleanEmail)
-        .maybeSingle();
-
-      if (supaProfile) {
-        const pPhone = String(supaProfile.phone_number || '').replace(/\D/g, '').slice(-10);
-        if (pPhone === cleanPhone) {
-          const nowSync = new Date().toISOString();
-          customer = {
-            id: supaProfile.id || supaProfile.user_id || `cust-${Date.now()}`,
-            auth_user_id: supaProfile.user_id || undefined,
-            full_name: supaProfile.full_name || cleanEmail.split('@')[0],
-            email: cleanEmail,
-            phone: pPhone,
-            whatsapp_number: pPhone,
-            date_of_birth: supaProfile.date_of_birth || '',
-            avatar_url: supaProfile.avatar_url || supaProfile.profile_picture || undefined,
-            auth_provider: 'google',
-            registration_date: supaProfile.registration_date || supaProfile.created_at || nowSync,
-            created_at: supaProfile.created_at || nowSync,
-            updated_at: nowSync,
-          };
-          memoryCustomers.unshift(customer);
+      const supaCustomer = await findSupabaseRowByEmailOrPhone(readClient, 'customers', cleanEmail, cleanPhone);
+      if (supaCustomer) {
+        const nowSync = new Date().toISOString();
+        customer = {
+          id: supaCustomer.id || supaCustomer.auth_user_id || `cust-${Date.now()}`,
+          auth_user_id: supaCustomer.auth_user_id || undefined,
+          full_name: supaCustomer.full_name || supaCustomer.first_name || 'Customer',
+          email: String(supaCustomer.email || cleanEmail || `${cleanPhone}@phone.srisathyasaimess.in`).trim().toLowerCase(),
+          phone: cleanPhone,
+          whatsapp_number: cleanPhone,
+          date_of_birth: supaCustomer.date_of_birth || '',
+          avatar_url: supaCustomer.avatar_url || undefined,
+          auth_provider: supaCustomer.auth_user_id ? 'google' : 'email',
+          account_status: supaCustomer.account_status === 'inactive' ? 'inactive' : 'active',
+          registration_date: supaCustomer.registration_date || supaCustomer.created_at || nowSync,
+          last_login: supaCustomer.last_login || supaCustomer.last_login_at || nowSync,
+          last_login_at: supaCustomer.last_login_at || supaCustomer.last_login || nowSync,
+          created_at: supaCustomer.created_at || nowSync,
+          updated_at: nowSync,
+        };
+        memoryCustomers.unshift(customer);
+      } else {
+        const supaProfile = await findSupabaseRowByEmailOrPhone(readClient, 'customer_profiles', cleanEmail, cleanPhone);
+        if (supaProfile) {
+          const pPhone = String(supaProfile.phone_number || '').replace(/\D/g, '').slice(-10);
+          if (pPhone === cleanPhone) {
+            const nowSync = new Date().toISOString();
+            customer = {
+              id: supaProfile.id || supaProfile.user_id || `cust-${Date.now()}`,
+              auth_user_id: supaProfile.user_id || undefined,
+              full_name: supaProfile.full_name || 'Customer',
+              email: String(supaProfile.email || cleanEmail || `${cleanPhone}@phone.srisathyasaimess.in`).trim().toLowerCase(),
+              phone: pPhone,
+              whatsapp_number: pPhone,
+              date_of_birth: supaProfile.date_of_birth || '',
+              avatar_url: supaProfile.avatar_url || supaProfile.profile_picture || undefined,
+              auth_provider: 'google',
+              account_status: supaProfile.account_status === 'inactive' ? 'inactive' : 'active',
+              registration_date: supaProfile.registration_date || supaProfile.created_at || nowSync,
+              last_login: supaProfile.last_login || supaProfile.last_login_at || nowSync,
+              last_login_at: supaProfile.last_login_at || supaProfile.last_login || nowSync,
+              created_at: supaProfile.created_at || nowSync,
+              updated_at: nowSync,
+            };
+            memoryCustomers.unshift(customer);
+          }
         }
       }
     } catch {
@@ -5429,8 +5897,29 @@ app.post('/api/customer/google/quick-login', async (req: Request, res: Response)
     }
   }
 
+  // If frontend already authenticated via Supabase client RPC and passed a verified snapshot, hydrate server memory & Supabase mirror cleanly
+  if (!customer && full_name && String(full_name).trim().length >= 2) {
+    const nowSync = new Date().toISOString();
+    customer = {
+      id: String(id || `cust-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`),
+      full_name: String(full_name).trim(),
+      email: cleanEmail || `${cleanPhone}@phone.srisathyasaimess.in`,
+      phone: cleanPhone,
+      whatsapp_number: cleanPhone,
+      date_of_birth: date_of_birth && /^\d{4}-\d{2}-\d{2}$/.test(String(date_of_birth)) ? String(date_of_birth) : '',
+      auth_provider: 'google',
+      account_status: 'active',
+      registration_date: nowSync,
+      last_login: nowSync,
+      last_login_at: nowSync,
+      created_at: nowSync,
+      updated_at: nowSync,
+    };
+    memoryCustomers.unshift(customer);
+  }
+
   if (!customer) {
-    res.status(401).json({ error: 'No matching account found for this Email ID and mobile number. Please complete registration first.' });
+    res.status(401).json({ error: 'No matching account found for this mobile number. Please complete registration first.' });
     return;
   }
 
@@ -5441,6 +5930,10 @@ app.post('/api/customer/google/quick-login', async (req: Request, res: Response)
 
   const nowIso = new Date().toISOString();
   if (!customer.registration_date) customer.registration_date = customer.created_at || nowIso;
+  if (!customer.full_name && full_name) customer.full_name = String(full_name).trim();
+  if (!customer.date_of_birth && date_of_birth && /^\d{4}-\d{2}-\d{2}$/.test(String(date_of_birth))) {
+    customer.date_of_birth = String(date_of_birth);
+  }
   customer.last_login = nowIso;
   customer.last_login_at = nowIso;
   customer.updated_at = nowIso;
@@ -5449,7 +5942,10 @@ app.post('/api/customer/google/quick-login', async (req: Request, res: Response)
 
   const writeClient = getSupabaseWriteClient() || supabase;
   if (writeClient && isSupabaseConfigured) {
-    await syncCustomerProfileToSupabase(writeClient, customer);
+    await Promise.all([
+      syncCustomerRecordToCustomersTable(writeClient, customer),
+      syncCustomerProfileToSupabase(writeClient, customer),
+    ]);
   }
 
   const token = findOrCreateCustomerSession(req, customer);
@@ -5503,9 +5999,9 @@ app.post('/api/customer/session/restore', async (req: Request, res: Response): P
   const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
   const cleanPhone = String(req.body?.whatsapp_number || req.body?.phone || '').replace(/\D/g, '').slice(-10);
   const cleanId = String(req.body?.customer_id || req.body?.id || '').trim();
-  const hasValidPhone = /^[6-9]\d{9}$/.test(cleanPhone);
+  const hasValidPhone = /^\d{10}$/.test(cleanPhone);
 
-  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || (!hasValidPhone && !cleanId)) {
+  if ((!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) && !hasValidPhone && !cleanId) {
     res.status(401).json({ error: 'No active customer session.' });
     return;
   }
@@ -5513,19 +6009,16 @@ app.post('/api/customer/session/restore', async (req: Request, res: Response): P
   loadPersistedCustomers();
   let customer = memoryCustomers.find((c) => {
     const cPhone = String(c.whatsapp_number || c.phone || '').replace(/\D/g, '').slice(-10);
-    const emailMatches = c.email.trim().toLowerCase() === cleanEmail;
+    const emailMatches = cleanEmail ? c.email.trim().toLowerCase() === cleanEmail : true;
     const phoneMatches = hasValidPhone ? cPhone === cleanPhone : true;
     const idMatches = cleanId ? (c.id === cleanId || c.auth_user_id === cleanId) : true;
     return emailMatches && phoneMatches && idMatches;
   });
 
-  if (!customer && supabase && isSupabaseConfigured) {
+  const restoreClient = getSupabaseWriteClient() || supabase;
+  if (!customer && restoreClient && isSupabaseConfigured) {
     try {
-      const { data: supaProfile } = await supabase
-        .from('customer_profiles')
-        .select('*')
-        .eq('email', cleanEmail)
-        .maybeSingle();
+      const supaProfile = await findSupabaseRowByEmailOrPhone(restoreClient, 'customer_profiles', cleanEmail, cleanPhone, cleanId || undefined);
 
       if (supaProfile) {
         const pPhone = String(supaProfile.phone_number || '').replace(/\D/g, '').slice(-10);
@@ -5533,11 +6026,12 @@ app.post('/api/customer/session/restore', async (req: Request, res: Response): P
         const pPhoneMatches = !hasValidPhone || pPhone === cleanPhone;
         if (pIdMatches && pPhoneMatches) {
           const nowSync = new Date().toISOString();
+          const resolvedEmail = String(supaProfile.email || cleanEmail || (pPhone ? `${pPhone}@phone.srisathyasaimess.in` : '')).trim().toLowerCase();
           customer = {
             id: supaProfile.id || supaProfile.user_id || cleanId || `cust-${Date.now()}`,
             auth_user_id: supaProfile.user_id || undefined,
-            full_name: supaProfile.full_name || cleanEmail.split('@')[0],
-            email: cleanEmail,
+            full_name: supaProfile.full_name || 'Customer',
+            email: resolvedEmail,
             phone: pPhone,
             whatsapp_number: pPhone,
             date_of_birth: supaProfile.date_of_birth || '',
@@ -5556,22 +6050,19 @@ app.post('/api/customer/session/restore', async (req: Request, res: Response): P
       }
 
       if (!customer) {
-        const { data: supaCustomer } = await supabase
-          .from('customers')
-          .select('*')
-          .eq('email', cleanEmail)
-          .maybeSingle();
+        const supaCustomer = await findSupabaseRowByEmailOrPhone(restoreClient, 'customers', cleanEmail, cleanPhone, cleanId || undefined);
         if (supaCustomer) {
-          const cPhone = String(supaCustomer.whatsapp_number || '').replace(/\D/g, '').slice(-10);
+          const cPhone = String(supaCustomer.whatsapp_number || supaCustomer.phone || '').replace(/\D/g, '').slice(-10);
           const cIdMatches = !cleanId || supaCustomer.id === cleanId || supaCustomer.auth_user_id === cleanId;
           const cPhoneMatches = !hasValidPhone || cPhone === cleanPhone;
           if (cIdMatches && cPhoneMatches) {
             const nowSync = new Date().toISOString();
+            const resolvedEmail = String(supaCustomer.email || cleanEmail || (cPhone ? `${cPhone}@phone.srisathyasaimess.in` : '')).trim().toLowerCase();
             customer = {
               id: supaCustomer.id || supaCustomer.auth_user_id || cleanId || `cust-${Date.now()}`,
               auth_user_id: supaCustomer.auth_user_id || undefined,
-              full_name: supaCustomer.full_name || cleanEmail.split('@')[0],
-              email: cleanEmail,
+              full_name: supaCustomer.full_name || supaCustomer.first_name || 'Customer',
+              email: resolvedEmail,
               phone: cPhone,
               whatsapp_number: cPhone,
               date_of_birth: supaCustomer.date_of_birth || '',
@@ -6225,87 +6716,165 @@ app.get('/api/customer/birthday-offer', async (req: Request, res: Response): Pro
 app.get('/api/admin/customers', requireAdmin, async (_req: Request, res: Response): Promise<void> => {
   loadPersistedCustomers();
 
-  // Merge any remote Supabase customer_profiles & customers rows so permanent customer storage is always complete
-  if (supabase && isSupabaseConfigured) {
+  const dbClient = getSupabaseWriteClient() || supabase;
+
+  const mergeRemoteRowIntoMemory = (row: {
+    id: string;
+    auth_user_id?: string;
+    full_name: string;
+    email: string;
+    phone: string;
+    date_of_birth: string;
+    avatar_url?: string;
+    account_status: 'active' | 'inactive';
+    registration_date: string;
+    last_login: string;
+    created_at: string;
+    updated_at: string;
+    last_login_at: string;
+  }): boolean => {
+    const cleanEmail = row.email.trim().toLowerCase();
+    const cleanPhone = row.phone.replace(/\D/g, '').slice(-10);
+    if (!cleanEmail && !cleanPhone && !row.id) return false;
+
+    const existing = memoryCustomers.find((c) => {
+      if (row.id && c.id === row.id) return true;
+      if (row.auth_user_id && c.auth_user_id === row.auth_user_id) return true;
+      if (cleanEmail && c.email && c.email.trim().toLowerCase() === cleanEmail) return true;
+      if (cleanPhone.length === 10) {
+        const cPhone = String(c.whatsapp_number || c.phone || '').replace(/\D/g, '').slice(-10);
+        if (cPhone === cleanPhone) return true;
+      }
+      return false;
+    });
+
+    if (!existing) {
+      memoryCustomers.push({
+        id: row.id || `cust-${Date.now()}`,
+        auth_user_id: row.auth_user_id,
+        full_name: row.full_name || 'Customer',
+        email: cleanEmail || (cleanPhone ? `${cleanPhone}@phone.srisathyasaimess.in` : ''),
+        phone: cleanPhone,
+        whatsapp_number: cleanPhone,
+        date_of_birth: row.date_of_birth,
+        avatar_url: row.avatar_url,
+        auth_provider: 'google',
+        account_status: row.account_status,
+        registration_date: row.registration_date,
+        last_login: row.last_login,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        last_login_at: row.last_login_at,
+      });
+      return true;
+    }
+
+    let changed = false;
+    if ((!existing.full_name || existing.full_name === 'Customer') && row.full_name) {
+      existing.full_name = row.full_name;
+      changed = true;
+    }
+    if ((!existing.email || isSyntheticPhoneEmailServer(existing.email)) && cleanEmail && !isSyntheticPhoneEmailServer(cleanEmail)) {
+      existing.email = cleanEmail;
+      changed = true;
+    }
+    if (!existing.whatsapp_number && cleanPhone) {
+      existing.whatsapp_number = cleanPhone;
+      existing.phone = cleanPhone;
+      changed = true;
+    }
+    if (!existing.date_of_birth && row.date_of_birth) {
+      existing.date_of_birth = row.date_of_birth;
+      changed = true;
+    }
+    if (!existing.avatar_url && row.avatar_url) {
+      existing.avatar_url = row.avatar_url;
+      changed = true;
+    }
+    const existingLoginMs = new Date(existing.last_login || existing.last_login_at || 0).getTime();
+    const rowLoginMs = new Date(row.last_login || row.last_login_at || 0).getTime();
+    if (rowLoginMs > existingLoginMs) {
+      existing.last_login = row.last_login;
+      existing.last_login_at = row.last_login_at;
+      changed = true;
+    }
+    return changed;
+  };
+
+  // Merge remote Supabase customer_profiles & customers rows so permanent customer storage is always complete
+  if (dbClient && isSupabaseConfigured) {
+    let changedAny = false;
     try {
-      const { data: supaProfiles } = await supabase
+      const { data: supaProfiles } = await dbClient
         .from('customer_profiles')
         .select('*')
         .order('created_at', { ascending: false });
-      if (Array.isArray(supaProfiles) && supaProfiles.length > 0) {
-        let addedAny = false;
+      if (Array.isArray(supaProfiles)) {
         for (const p of supaProfiles) {
           const cleanEmail = String(p.email || '').trim().toLowerCase();
-          if (!cleanEmail) continue;
-          const exists = memoryCustomers.find(
-            (c) => c.id === p.id || (p.user_id && c.auth_user_id === p.user_id) || c.email.toLowerCase() === cleanEmail
-          );
-          if (!exists) {
-            memoryCustomers.push({
-              id: p.id || p.user_id,
+          const cleanPhone = String(p.phone_number || '').replace(/\D/g, '').slice(-10);
+          const nowFallback = new Date().toISOString();
+          if (
+            mergeRemoteRowIntoMemory({
+              id: p.id || p.user_id || `cust-${cleanPhone || Date.now()}`,
               auth_user_id: p.user_id || p.google_user_id || undefined,
-              full_name: p.full_name || cleanEmail.split('@')[0],
+              full_name: p.full_name || (!isSyntheticPhoneEmailServer(cleanEmail) && cleanEmail ? cleanEmail.split('@')[0] : 'Customer'),
               email: cleanEmail,
-              phone: p.phone_number || '',
-              whatsapp_number: p.phone_number || '',
+              phone: cleanPhone,
               date_of_birth: p.date_of_birth || '',
               avatar_url: p.avatar_url || p.profile_picture || undefined,
-              auth_provider: 'google',
               account_status: p.account_status === 'inactive' ? 'inactive' : 'active',
-              registration_date: p.registration_date || p.created_at || new Date().toISOString(),
-              last_login: p.last_login || p.last_login_at || p.updated_at || p.created_at,
-              created_at: p.created_at || new Date().toISOString(),
-              updated_at: p.updated_at || p.created_at || new Date().toISOString(),
-              last_login_at: p.last_login_at || p.last_login || p.updated_at || p.created_at,
-            });
-            addedAny = true;
+              registration_date: p.registration_date || p.created_at || nowFallback,
+              last_login: p.last_login || p.last_login_at || p.updated_at || p.created_at || nowFallback,
+              created_at: p.created_at || nowFallback,
+              updated_at: p.updated_at || p.created_at || nowFallback,
+              last_login_at: p.last_login_at || p.last_login || p.updated_at || p.created_at || nowFallback,
+            })
+          ) {
+            changedAny = true;
           }
         }
-        if (addedAny) savePersistedCustomers();
       }
     } catch (e) {
       console.warn('[ADMIN] Supabase customer_profiles merge notice:', e);
     }
 
     try {
-      const { data: supaCustomers } = await supabase
+      const { data: supaCustomers } = await dbClient
         .from('customers')
         .select('*')
         .order('created_at', { ascending: false });
-      if (Array.isArray(supaCustomers) && supaCustomers.length > 0) {
-        let addedCust = false;
+      if (Array.isArray(supaCustomers)) {
         for (const sc of supaCustomers) {
           const cleanEmail = String(sc.email || '').trim().toLowerCase();
-          if (!cleanEmail) continue;
-          const exists = memoryCustomers.find(
-            (c) => c.id === sc.id || (sc.auth_user_id && c.auth_user_id === sc.auth_user_id) || c.email.toLowerCase() === cleanEmail
-          );
-          if (!exists) {
-            memoryCustomers.push({
-              id: sc.id || sc.auth_user_id || `cust-${Date.now()}`,
+          const cleanPhone = String(sc.whatsapp_number || sc.phone || '').replace(/\D/g, '').slice(-10);
+          const nowFallback = new Date().toISOString();
+          if (
+            mergeRemoteRowIntoMemory({
+              id: sc.id || sc.auth_user_id || `cust-${cleanPhone || Date.now()}`,
               auth_user_id: sc.auth_user_id || undefined,
-              full_name: sc.full_name || cleanEmail.split('@')[0],
+              full_name: sc.full_name || sc.first_name || (!isSyntheticPhoneEmailServer(cleanEmail) && cleanEmail ? cleanEmail.split('@')[0] : 'Customer'),
               email: cleanEmail,
-              phone: sc.whatsapp_number || '',
-              whatsapp_number: sc.whatsapp_number || '',
+              phone: cleanPhone,
               date_of_birth: sc.date_of_birth || '',
               avatar_url: sc.avatar_url || undefined,
-              auth_provider: 'google',
               account_status: sc.account_status === 'inactive' ? 'inactive' : 'active',
-              registration_date: sc.created_at || new Date().toISOString(),
-              last_login: sc.last_login_at || sc.updated_at || sc.created_at,
-              created_at: sc.created_at || new Date().toISOString(),
-              updated_at: sc.updated_at || sc.created_at || new Date().toISOString(),
-              last_login_at: sc.last_login_at || sc.updated_at || sc.created_at,
-            });
-            addedCust = true;
+              registration_date: sc.registration_date || sc.created_at || nowFallback,
+              last_login: sc.last_login || sc.last_login_at || sc.updated_at || sc.created_at || nowFallback,
+              created_at: sc.created_at || nowFallback,
+              updated_at: sc.updated_at || sc.created_at || nowFallback,
+              last_login_at: sc.last_login_at || sc.last_login || sc.updated_at || sc.created_at || nowFallback,
+            })
+          ) {
+            changedAny = true;
           }
         }
-        if (addedCust) savePersistedCustomers();
       }
     } catch (e) {
       console.warn('[ADMIN] Supabase customers merge notice:', e);
     }
+
+    if (changedAny) savePersistedCustomers();
   }
 
   const customerData = memoryCustomers.map((customer) => {
@@ -6416,15 +6985,16 @@ app.patch('/api/admin/customers/:id/status', requireAdmin, async (req: Request, 
     revokeAllCustomerSessions(customer.id, customer.auth_user_id);
   }
 
-  if (supabase && isSupabaseConfigured) {
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (writeClient && isSupabaseConfigured) {
     try {
-      await supabase
+      await writeClient
         .from('customer_profiles')
         .update({ account_status, updated_at: customer.updated_at })
         .eq('email', customer.email);
     } catch {}
     try {
-      await supabase
+      await writeClient
         .from('customers')
         .update({ account_status, updated_at: customer.updated_at })
         .eq('email', customer.email);
@@ -6454,15 +7024,16 @@ app.delete('/api/admin/customers/:id', requireAdmin, async (req: Request, res: R
   savePersistedCustomers();
   revokeAllCustomerSessions(removed.id, removed.auth_user_id);
 
-  if (supabase && isSupabaseConfigured) {
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (writeClient && isSupabaseConfigured) {
     try {
-      await supabase
+      await writeClient
         .from('customer_profiles')
         .delete()
         .eq('email', removed.email);
     } catch {}
     try {
-      await supabase
+      await writeClient
         .from('customers')
         .delete()
         .eq('email', removed.email);
@@ -6710,6 +7281,322 @@ Sri Sathya Sai Mess 🍽️`;
   });
 });
 
+// =========================================================================
+// OWNER PROMO COUPONS MANAGEMENT (Owner Only) & CUSTOMER VALIDATION
+// =========================================================================
+
+// List all owner-generated promo coupons (Admin / Owner Only)
+app.get('/api/admin/promo-coupons', requireAdmin, async (_req: Request, res: Response): Promise<void> => {
+  loadPersistedPromoCoupons();
+  await refreshPromoCouponsFromSupabase();
+  const refreshed = memoryPromoCoupons.map((c) => ({
+    ...c,
+    status: getEffectivePromoCouponStatus(c),
+  }));
+  memoryPromoCoupons = refreshed;
+  savePersistedPromoCoupons();
+  res.json(refreshed);
+});
+
+// Create a new promo coupon (Admin / Owner Only)
+app.post('/api/admin/promo-coupons', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  loadPersistedPromoCoupons();
+  const {
+    code,
+    offer_type,
+    discount_value,
+    min_order_value,
+    max_discount_cap,
+    valid_days,
+    valid_from,
+    max_uses,
+    description,
+  } = req.body || {};
+
+  const cleanCode = String(code || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '');
+
+  if (cleanCode.length < 2 || cleanCode.length > 32) {
+    res.status(400).json({ error: 'Please enter a valid coupon code (2–32 letters/numbers).' });
+    return;
+  }
+
+  const resolvedOfferType: 'percentage' | 'fixed' = offer_type === 'fixed' ? 'fixed' : 'percentage';
+  const resolvedValue = Number(discount_value);
+  if (!Number.isFinite(resolvedValue) || resolvedValue <= 0) {
+    res.status(400).json({ error: 'Please enter a valid offer amount greater than 0.' });
+    return;
+  }
+  if (resolvedOfferType === 'percentage' && resolvedValue > 100) {
+    res.status(400).json({ error: 'Percentage offer cannot exceed 100%.' });
+    return;
+  }
+
+  const resolvedDays = Math.round(Number(valid_days));
+  if (!Number.isFinite(resolvedDays) || resolvedDays < 1 || resolvedDays > 3650) {
+    res.status(400).json({ error: 'Please select validity between 1 and 3650 days.' });
+    return;
+  }
+
+  if (memoryPromoCoupons.some((c) => c.code.toUpperCase() === cleanCode)) {
+    res.status(409).json({ error: `Coupon code "${cleanCode}" already exists. Please choose a different code.` });
+    return;
+  }
+
+  const todayIST = getTodayIST();
+  const startDate =
+    typeof valid_from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(valid_from.trim())
+      ? valid_from.trim()
+      : todayIST;
+  const endDate = addDaysToYYYYMMDD(startDate, resolvedDays);
+
+  const minOrder = Math.max(0, Number(min_order_value || 0) || 0);
+  const maxCap = resolvedOfferType === 'percentage' ? Math.max(0, Number(max_discount_cap || 0) || 0) : 0;
+  const parsedMaxUses =
+    max_uses !== undefined && max_uses !== null && String(max_uses).trim() !== '' && Number(max_uses) > 0
+      ? Math.round(Number(max_uses))
+      : null;
+
+  const autoDesc =
+    typeof description === 'string' && description.trim()
+      ? description.trim()
+      : resolvedOfferType === 'percentage'
+      ? `${resolvedValue}% OFF${maxCap > 0 ? ` (Up to ₹${maxCap})` : ''}`
+      : `₹${resolvedValue} Flat OFF`;
+
+  const nowIso = new Date().toISOString();
+  const newCoupon: PromoCoupon = {
+    id: `promo-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    code: cleanCode,
+    offer_type: resolvedOfferType,
+    discount_value: resolvedValue,
+    min_order_value: minOrder,
+    max_discount_cap: maxCap,
+    valid_days: resolvedDays,
+    valid_from: startDate,
+    valid_until: endDate,
+    status: 'active',
+    usage_count: 0,
+    max_uses: parsedMaxUses,
+    description: autoDesc,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+  newCoupon.status = getEffectivePromoCouponStatus(newCoupon);
+
+  memoryPromoCoupons.unshift(newCoupon);
+  savePersistedPromoCoupons();
+  await syncPromoCouponToSupabase(newCoupon);
+
+  res.status(201).json({
+    success: true,
+    message: `Coupon ${newCoupon.code} created! Valid until ${endDate}.`,
+    coupon: newCoupon,
+  });
+});
+
+// Toggle active/inactive status of a promo coupon (Admin / Owner Only)
+app.patch('/api/admin/promo-coupons/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  loadPersistedPromoCoupons();
+  const { id } = req.params;
+  const idx = memoryPromoCoupons.findIndex((c) => c.id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Coupon not found.' });
+    return;
+  }
+
+  const current = memoryPromoCoupons[idx];
+  const requestedStatus = req.body?.status;
+  if (requestedStatus === 'active' || requestedStatus === 'inactive') {
+    current.status = requestedStatus;
+  }
+  current.updated_at = new Date().toISOString();
+  current.status = getEffectivePromoCouponStatus(current);
+
+  savePersistedPromoCoupons();
+  await syncPromoCouponToSupabase(current);
+
+  res.json({
+    success: true,
+    coupon: current,
+  });
+});
+
+// Delete a promo coupon (Admin / Owner Only)
+app.delete('/api/admin/promo-coupons/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  loadPersistedPromoCoupons();
+  const { id } = req.params;
+  const existing = memoryPromoCoupons.find((c) => c.id === id);
+  if (!existing) {
+    res.status(404).json({ error: 'Coupon not found.' });
+    return;
+  }
+
+  memoryPromoCoupons = memoryPromoCoupons.filter((c) => c.id !== id);
+  savePersistedPromoCoupons();
+  await deletePromoCouponFromSupabase(id);
+
+  res.json({
+    success: true,
+    message: `Coupon ${existing.code} deleted.`,
+  });
+});
+
+// Public Coupon Validation Endpoint for Customers during Ordering/Checkout
+app.post('/api/coupons/validate', async (req: Request, res: Response): Promise<void> => {
+  const { code, subtotal } = req.body || {};
+  const cleanCode = String(code || '').trim().toUpperCase();
+  const orderSubtotal = Math.max(0, Number(subtotal || 0) || 0);
+
+  if (!cleanCode) {
+    res.status(400).json({ valid: false, error: 'Please enter a coupon code.' });
+    return;
+  }
+
+  loadPersistedPromoCoupons();
+  await refreshPromoCouponsFromSupabase();
+
+  const todayIST = getTodayIST();
+
+  // 1. Check owner-created Promo Coupons first
+  const promo = memoryPromoCoupons.find((c) => c.code.toUpperCase() === cleanCode);
+  if (promo) {
+    const effectiveStatus = getEffectivePromoCouponStatus(promo);
+    if (effectiveStatus === 'expired' || (promo.valid_until && promo.valid_until.slice(0, 10) < todayIST)) {
+      res.status(400).json({ valid: false, error: `Coupon "${cleanCode}" expired on ${promo.valid_until}.` });
+      return;
+    }
+    if (promo.valid_from && promo.valid_from.slice(0, 10) > todayIST) {
+      res.status(400).json({ valid: false, error: `Coupon "${cleanCode}" is valid starting ${promo.valid_from}.` });
+      return;
+    }
+    if (promo.status === 'inactive') {
+      res.status(400).json({ valid: false, error: `Coupon "${cleanCode}" is currently paused by the restaurant.` });
+      return;
+    }
+    if (promo.max_uses && promo.max_uses > 0 && promo.usage_count >= promo.max_uses) {
+      res.status(400).json({ valid: false, error: `Coupon "${cleanCode}" has reached its maximum usage limit.` });
+      return;
+    }
+    if (orderSubtotal < Number(promo.min_order_value || 0)) {
+      res.status(400).json({
+        valid: false,
+        error: `Minimum food order of ₹${promo.min_order_value} required for "${cleanCode}".`,
+      });
+      return;
+    }
+
+    let discountAmount = 0;
+    if (promo.offer_type === 'percentage') {
+      const raw = (orderSubtotal * promo.discount_value) / 100;
+      discountAmount = promo.max_discount_cap && promo.max_discount_cap > 0 ? Math.min(raw, promo.max_discount_cap) : raw;
+    } else {
+      discountAmount = Math.min(promo.discount_value, orderSubtotal);
+    }
+    discountAmount = Math.min(orderSubtotal, Math.round(discountAmount));
+
+    res.json({
+      valid: true,
+      coupon_kind: 'promo',
+      code: promo.code,
+      offer_type: promo.offer_type,
+      discount_value: promo.discount_value,
+      min_order_value: promo.min_order_value || 0,
+      max_discount_cap: promo.max_discount_cap || 0,
+      discount_amount: discountAmount,
+      valid_from: promo.valid_from,
+      valid_until: promo.valid_until,
+      description:
+        promo.description ||
+        (promo.offer_type === 'percentage' ? `${promo.discount_value}% OFF` : `₹${promo.discount_value} OFF`),
+    });
+    return;
+  }
+
+  // 2. Fallback: Check Birthday Coupons
+  let bdayCoupon: any = memoryBirthdayCoupons.find((c) => c.code.toUpperCase() === cleanCode);
+  if (!bdayCoupon && supabase && isSupabaseConfigured) {
+    try {
+      const { data } = await supabase.from('birthday_coupons').select('*').eq('code', cleanCode).maybeSingle();
+      if (data) bdayCoupon = data;
+    } catch {}
+  }
+
+  if (!bdayCoupon) {
+    res.status(404).json({ valid: false, error: 'Invalid or expired coupon code.' });
+    return;
+  }
+  if (bdayCoupon.status !== 'active') {
+    res.status(400).json({ valid: false, error: `Coupon "${cleanCode}" is ${bdayCoupon.status}.` });
+    return;
+  }
+  if (bdayCoupon.valid_until && new Date(bdayCoupon.valid_until).getTime() < Date.now()) {
+    res.status(400).json({ valid: false, error: `Coupon "${cleanCode}" has expired.` });
+    return;
+  }
+  const bMin = Number(bdayCoupon.min_order_value ?? bdayCoupon.min_order_amount ?? 0);
+  if (orderSubtotal < bMin) {
+    res.status(400).json({ valid: false, error: `Minimum order amount of ₹${bMin} required for "${cleanCode}".` });
+    return;
+  }
+
+  let bDiscount = 0;
+  const bVal = Number(bdayCoupon.discount_value || 0);
+  const bCap = Number(bdayCoupon.max_discount_cap ?? bdayCoupon.max_discount_amount ?? 0);
+  if (bdayCoupon.offer_type === 'percentage' || bdayCoupon.offer_type === 'percentage_discount') {
+    const raw = (orderSubtotal * Math.max(0, bVal)) / 100;
+    bDiscount = bCap > 0 ? Math.min(raw, bCap) : raw;
+  } else if (bdayCoupon.offer_type === 'fixed' || bdayCoupon.offer_type === 'flat' || bdayCoupon.offer_type === 'flat_discount') {
+    bDiscount = Math.min(Math.max(0, bVal), orderSubtotal);
+  }
+  bDiscount = Math.min(orderSubtotal, Math.round(bDiscount));
+
+  res.json({
+    valid: true,
+    coupon_kind: 'birthday',
+    code: bdayCoupon.code,
+    offer_type: bdayCoupon.offer_type,
+    discount_value: bVal,
+    min_order_value: bMin,
+    max_discount_cap: bCap,
+    discount_amount: bDiscount,
+    free_item_name: bdayCoupon.free_item_name || undefined,
+    valid_until: bdayCoupon.valid_until,
+    description: bdayCoupon.description || 'Birthday Special Reward',
+  });
+});
+
+// Record coupon usage when a customer places a COD order via Supabase client directly
+app.post('/api/coupons/record-use', async (req: Request, res: Response): Promise<void> => {
+  const { code, order_number, customer_name, discount_amount } = req.body || {};
+  const cleanCode = String(code || '').trim().toUpperCase();
+  if (!cleanCode) {
+    res.status(400).json({ ok: false });
+    return;
+  }
+
+  loadPersistedPromoCoupons();
+  const promo = memoryPromoCoupons.find((c) => c.code.toUpperCase() === cleanCode);
+  if (promo) {
+    promo.usage_count = (promo.usage_count || 0) + 1;
+    promo.updated_at = new Date().toISOString();
+    promo.status = getEffectivePromoCouponStatus(promo);
+    savePersistedPromoCoupons();
+    await syncPromoCouponToSupabase(promo);
+    createAdminNotification({
+      type: 'coupon_redeemed',
+      title: `🎟️ Coupon Applied: ${promo.code}`,
+      message: `${customer_name || 'Customer'} used coupon ${promo.code}${order_number ? ` on Order #${order_number}` : ''} (Saved ₹${Math.round(Number(discount_amount || 0))}).`,
+      customer_name: customer_name || undefined,
+      coupon_code: promo.code,
+      order_number: order_number || undefined,
+    });
+  }
+  res.json({ ok: true });
+});
+
 // Admin Notifications List (Persisted on disk + synced with Supabase customer_notifications)
 app.get('/api/admin/notifications', requireAdmin, async (_req: Request, res: Response): Promise<void> => {
   loadPersistedAdminNotifications();
@@ -6813,20 +7700,34 @@ app.delete('/api/admin/notifications/:id', requireAdmin, async (req: Request, re
 // MENU & CATEGORIES
 // -----------------------------------------------------------------------------
 
-// Get categories (Fresh from Supabase database with zero stale caching)
-app.get('/api/menu/categories', async (_req: Request, res: Response) => {
-  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-
-  if (supabase && isSupabaseConfigured) {
+// Get categories (High-speed cached with 10s sync TTL & instant invalidation on updates)
+app.get('/api/menu/categories', async (req: Request, res: Response) => {
+  if (supabase && isSupabaseConfigured && Date.now() - lastMenuSyncedAt > MENU_SYNC_TTL_MS) {
     await syncMenuWithSupabase();
-  } else {
-    loadPersistedMenu();
   }
 
-  const activeCategories = memoryCategories.filter((c) => c.is_active !== false);
-  res.json(activeCategories);
+  if (!cachedCategoriesPayload) {
+    const activeCategories = memoryCategories.filter((c) => c.is_active !== false);
+    const json = JSON.stringify(activeCategories);
+    cachedCategoriesPayload = {
+      etag: `"cats-v${menuCacheVersion}"`,
+      data: activeCategories,
+      json,
+      builtAt: Date.now(),
+    };
+    perfMetrics.cacheMisses++;
+  } else {
+    perfMetrics.cacheHits++;
+  }
+
+  res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=15');
+  res.setHeader('ETag', cachedCategoriesPayload.etag);
+  if (req.headers['if-none-match'] === cachedCategoriesPayload.etag) {
+    res.status(304).end();
+    return;
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.send(cachedCategoriesPayload.json);
 });
 
 // Add Category (Admin - Permanent Database Insertion)
@@ -6890,35 +7791,61 @@ app.post('/api/menu/categories', requireAdmin, async (req: Request, res: Respons
   res.status(201).json(newCat);
 });
 
-// Get Food Items (Fresh from Supabase database with zero stale caching)
+// Get Food Items (High-speed cached with ETag, 10s cloud sync TTL & instant invalidation on admin edits)
 app.get('/api/menu/items', async (req: Request, res: Response) => {
   const { category_id, search } = req.query;
 
-  // Never serve outdated cached menu data to users or admin
-  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-
-  if (supabase && isSupabaseConfigured) {
+  if (supabase && isSupabaseConfigured && Date.now() - lastMenuSyncedAt > MENU_SYNC_TTL_MS) {
     await syncMenuWithSupabase();
+  }
+
+  if (!cachedMenuItemsPayload) {
+    const sanitized = memoryFoodItems.map((it) => ({
+      ...it,
+      image_url: sanitizeDishImageUrl(it.image_url, it.name, it.category_name),
+    }));
+    cachedMenuItemsPayload = {
+      etag: `"menu-v${menuCacheVersion}"`,
+      data: sanitized,
+      json: JSON.stringify(sanitized),
+      builtAt: Date.now(),
+    };
+    perfMetrics.cacheMisses++;
   } else {
-    loadPersistedMenu();
+    perfMetrics.cacheHits++;
   }
 
-  let items = [...memoryFoodItems];
+  const hasCategoryFilter = category_id && typeof category_id === 'string' && category_id !== 'all';
+  const hasSearchFilter = search && typeof search === 'string' && search.trim().length > 0;
 
-  if (category_id && typeof category_id === 'string' && category_id !== 'all') {
+  res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=15');
+
+  if (!hasCategoryFilter && !hasSearchFilter) {
+    res.setHeader('ETag', cachedMenuItemsPayload.etag);
+    if (req.headers['if-none-match'] === cachedMenuItemsPayload.etag) {
+      res.status(304).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.send(cachedMenuItemsPayload.json);
+    return;
+  }
+
+  let items = cachedMenuItemsPayload.data;
+
+  if (hasCategoryFilter) {
+    const catParam = String(category_id);
     const matchedCategory = memoryCategories.find(
-      (c) => c.id === category_id || c.name.trim().toLowerCase() === category_id.trim().toLowerCase()
+      (c) => c.id === catParam || c.name.trim().toLowerCase() === catParam.trim().toLowerCase()
     );
-    const catName = matchedCategory ? matchedCategory.name.toLowerCase() : category_id.toLowerCase();
+    const catName = matchedCategory ? matchedCategory.name.toLowerCase() : catParam.toLowerCase();
     items = items.filter(
-      (i) => i.category_id === category_id || (catName && i.category_name.toLowerCase() === catName)
+      (i) => i.category_id === catParam || (catName && i.category_name.toLowerCase() === catName)
     );
   }
 
-  if (search && typeof search === 'string' && search.trim()) {
-    const s = search.toLowerCase().trim();
+  if (hasSearchFilter) {
+    const s = String(search).toLowerCase().trim();
     items = items.filter(
       (i) =>
         i.name.toLowerCase().includes(s) ||
@@ -6927,13 +7854,7 @@ app.get('/api/menu/items', async (req: Request, res: Response) => {
     );
   }
 
-  // Ensure every returned item has a valid, accessible food photo
-  const sanitizedItems = items.map((it) => ({
-    ...it,
-    image_url: sanitizeDishImageUrl(it.image_url, it.name, it.category_name),
-  }));
-
-  res.json(sanitizedItems);
+  res.json(items);
 });
 
 // Add Food Item (Admin - Permanent Cloud & Local Database Insertion)
@@ -8391,8 +9312,72 @@ async function computeOsrmRoadDistance(
   return null;
 }
 
-// Authoritative road distance calculation (Google Maps Routes API -> Supabase Edge Function -> OSRM -> Haversine)
+// Server-side Road Distance Cache + Single-Flight Dedupe (prevents external API saturation when 1,000+ users share areas)
+interface CachedRoadDistance {
+  distanceKm: number;
+  distanceMiles: number;
+  distanceMeters: number;
+  durationText: string | null;
+  polyline: string | null;
+  travelMode: string;
+  distanceSource: 'road' | 'haversine';
+  restaurantLatitude: number;
+  restaurantLongitude: number;
+  restaurantSource: 'supabase' | 'persisted_origin';
+  expiresAt: number;
+}
+const roadDistanceCache = new Map<string, CachedRoadDistance>();
+const inFlightRoadDistance = new Map<string, Promise<Omit<CachedRoadDistance, 'expiresAt'>>>();
+
+// Authoritative road distance calculation (Cached + Deduped -> Google Maps Routes API -> Supabase Edge Function -> OSRM -> Haversine)
 async function computeGoogleRoadDistance(
+  customerLat: number,
+  customerLon: number
+): Promise<{
+  distanceKm: number;
+  distanceMiles: number;
+  distanceMeters: number;
+  durationText: string | null;
+  polyline: string | null;
+  travelMode: string;
+  distanceSource: 'road' | 'haversine';
+  restaurantLatitude: number;
+  restaurantLongitude: number;
+  restaurantSource: 'supabase' | 'persisted_origin';
+}> {
+  const routeKey = `${customerLat.toFixed(3)},${customerLon.toFixed(3)}`;
+  const cachedRoute = roadDistanceCache.get(routeKey);
+  if (cachedRoute && cachedRoute.expiresAt > Date.now()) {
+    const { expiresAt: _exp, ...rest } = cachedRoute;
+    return rest;
+  }
+
+  const existingInFlight = inFlightRoadDistance.get(routeKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const lookupPromise = computeGoogleRoadDistanceUncached(customerLat, customerLon)
+    .then((result) => {
+      if (roadDistanceCache.size > 2000) {
+        const firstKey = roadDistanceCache.keys().next().value;
+        if (firstKey) roadDistanceCache.delete(firstKey);
+      }
+      roadDistanceCache.set(routeKey, {
+        ...result,
+        expiresAt: Date.now() + 10 * 60 * 1000,
+      });
+      return result;
+    })
+    .finally(() => {
+      inFlightRoadDistance.delete(routeKey);
+    });
+
+  inFlightRoadDistance.set(routeKey, lookupPromise);
+  return lookupPromise;
+}
+
+async function computeGoogleRoadDistanceUncached(
   customerLat: number,
   customerLon: number
 ): Promise<{
@@ -9208,42 +10193,37 @@ app.post('/api/locations', async (req: Request, res: Response): Promise<void> =>
     source: source === 'address' || source === 'manual' ? source : 'gps',
   });
 
-  if (!savePersistedLocations()) {
-    res.status(500).json({
-      success: false,
-      error: 'Database failure: Could not save customer location record to storage. Please retry.',
-    });
-    return;
-  }
+  savePersistedLocations();
 
   if (supabase && isSupabaseConfigured) {
-    try {
-      const baseRow = {
-        id: savedRecord.id,
-        customer_id: savedRecord.customer_id || null,
-        customer_name: savedRecord.customer_name || null,
-        mobile_number: savedRecord.mobile_number || null,
-        latitude: savedRecord.latitude,
-        longitude: savedRecord.longitude,
-        delivery_address: savedRecord.delivery_address,
-        gps_accuracy: savedRecord.gps_accuracy ?? null,
-        location_updated_at: savedRecord.location_updated_at,
-      };
-      const { error: dbErr } = await supabase.from('customer_locations').upsert([
-        {
-          ...baseRow,
-          location_permission_status: savedRecord.location_permission_status || 'granted',
-        },
-      ]);
-      if (dbErr && (dbErr.code === 'PGRST204' || dbErr.message?.includes('location_permission_status'))) {
-        // Fallback if remote Supabase table hasn't added location_permission_status column yet
-        await supabase.from('customer_locations').upsert([baseRow]);
-      } else if (dbErr && dbErr.code !== 'PGRST205' && dbErr.code !== '42P01') {
-        console.warn('[SUPABASE] customer_locations sync error:', dbErr.message);
+    const baseRow = {
+      id: savedRecord.id,
+      customer_id: savedRecord.customer_id || null,
+      customer_name: savedRecord.customer_name || null,
+      mobile_number: savedRecord.mobile_number || null,
+      latitude: savedRecord.latitude,
+      longitude: savedRecord.longitude,
+      delivery_address: savedRecord.delivery_address,
+      gps_accuracy: savedRecord.gps_accuracy ?? null,
+      location_updated_at: savedRecord.location_updated_at,
+    };
+    void (async () => {
+      try {
+        const { error: dbErr } = await supabase.from('customer_locations').upsert([
+          {
+            ...baseRow,
+            location_permission_status: savedRecord.location_permission_status || 'granted',
+          },
+        ]);
+        if (dbErr && (dbErr.code === 'PGRST204' || dbErr.message?.includes('location_permission_status'))) {
+          await supabase.from('customer_locations').upsert([baseRow]);
+        } else if (dbErr && dbErr.code !== 'PGRST205' && dbErr.code !== '42P01') {
+          console.warn('[SUPABASE] customer_locations sync error:', dbErr.message);
+        }
+      } catch (err: any) {
+        console.warn('[SUPABASE] customer_locations sync exception:', err?.message || err);
       }
-    } catch (err: any) {
-      console.warn('[SUPABASE] customer_locations sync exception:', err?.message || err);
-    }
+    })();
   }
 
   res.status(200).json({
@@ -9351,7 +10331,8 @@ app.post('/api/delivery/calculate-distance', async (req: Request, res: Response)
       delivery_available: result.deliveryAvailable,
       pricing_tier_label: result.deliveryTierLabel,
       availability_message: result.availabilityMessage || null,
-      delivery_charge: result.deliveryAvailable ? result.deliveryFee : null,
+      delivery_charge: result.deliveryAvailable ? result.deliveryFee : 0,
+      delivery_fee: result.deliveryAvailable ? result.deliveryFee : 0,
       pricing_config: deliveryPricingConfig,
       calculation_formula: result.deliveryAvailable
         ? `Distance: ${result.distanceKm.toFixed(1)} km, Delivery charge: ₹${result.deliveryFee} (₹${result.ratePerKm}/km)`
@@ -9499,12 +10480,12 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
     return;
   }
 
-  const clientIp = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || 'unknown';
+  const clientIp = extractClientIp(req);
 
-  // 1. Order Rate Limiter
-  if (!checkOrderRateLimit(clientIp)) {
+  // 1. Shared-NAT friendly IP burst guard (allows 3,000+ concurrent orders on shared campus/office Wi-Fi)
+  if (!checkOrderRateLimit(`ip:${clientIp}`, 3000, 1200)) {
     perfMetrics.rateLimitRejections++;
-    res.status(429).json({ error: 'Order submission rate limit reached. Please wait a moment before trying again.' });
+    res.status(429).json({ error: 'High order traffic right now. Please wait a second and try again.' });
     return;
   }
 
@@ -9540,9 +10521,16 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
     return;
   }
 
-  // 3. Validation
+  // 3. Validation + per-customer spam throttling
   if (!customer_name || !customer_phone || !delivery_address) {
     res.status(400).json({ error: 'Customer name, phone number, and delivery address are required.' });
+    return;
+  }
+
+  const cleanCustPhoneKey = normalizePhone10(String(customer_phone)) || authCustomer.id;
+  if (!checkOrderRateLimit(`cust:${authCustomer.id}:${cleanCustPhoneKey}`, 25, 12)) {
+    perfMetrics.rateLimitRejections++;
+    res.status(429).json({ error: 'Too many order attempts from this account. Please wait a moment before retrying.' });
     return;
   }
 
@@ -9610,32 +10598,31 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
       });
     }
 
-    // Check and validate birthday coupon if supplied
+    // Check and validate coupon (owner promo coupon or birthday coupon) if supplied
     let discountAmount = 0;
-    let appliedCoupon: BirthdayCoupon | null = null;
+    let appliedCoupon: any = null;
+    let appliedCouponKind: 'promo' | 'birthday' | null = null;
     if (coupon_code && typeof coupon_code === 'string') {
       const cleanCode = coupon_code.trim().toUpperCase();
-      const coupon = memoryBirthdayCoupons.find(c => c.code.toUpperCase() === cleanCode && c.status === 'active');
-      if (coupon) {
-        if (calculatedSubtotal >= coupon.min_order_value) {
-          if (coupon.offer_type === 'percentage') {
-            const rawDiscount = (calculatedSubtotal * coupon.discount_value) / 100;
-            discountAmount = coupon.max_discount_cap ? Math.min(rawDiscount, coupon.max_discount_cap) : rawDiscount;
-          } else if (coupon.offer_type === 'fixed') {
-            discountAmount = Math.min(coupon.discount_value, calculatedSubtotal);
-          } else if (coupon.offer_type === 'free_item' && coupon.free_item_name) {
-            discountAmount = 0;
-            orderItemsValidated.push({
-              id: `oi-bday-${Date.now()}`,
-              food_item_id: 'item-free-sweet',
-              item_name: `${coupon.free_item_name} (Birthday Gift 🎁)`,
-              category_name: 'Special Offers',
-              quantity: 1,
-              unit_price: 0,
-              total_price: 0,
-            });
-          }
-          appliedCoupon = coupon;
+      const promoResult = await computeAuthoritativeCouponDiscount(cleanCode, calculatedSubtotal);
+      if (promoResult.appliedCoupon) {
+        discountAmount = promoResult.discountAmount;
+        appliedCoupon = promoResult.appliedCoupon;
+        appliedCouponKind = promoResult.couponKind;
+        if (
+          appliedCouponKind === 'birthday' &&
+          appliedCoupon.offer_type === 'free_item' &&
+          appliedCoupon.free_item_name
+        ) {
+          orderItemsValidated.push({
+            id: `oi-bday-${Date.now()}`,
+            food_item_id: 'item-free-sweet',
+            item_name: `${appliedCoupon.free_item_name} (Birthday Gift 🎁)`,
+            category_name: 'Special Offers',
+            quantity: 1,
+            unit_price: 0,
+            total_price: 0,
+          });
         }
       }
     }
@@ -9684,8 +10671,7 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
     const deliveryFee = verifiedDelivery.deliveryFee;
     const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + deliveryFee;
 
-    memoryOrderCounter += 1;
-    const orderNumber = `SSM-${memoryOrderCounter}`;
+    const orderNumber = generateUniqueServerOrderNumber();
 
     const googleMapsUrl = verifiedDelivery.google_maps_url;
 
@@ -9723,14 +10709,14 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
     }
 
     const initialHistoryItem: OrderStatusHistoryItem = {
-      status: 'order_placed',
+      status: 'new',
       timestamp: new Date().toISOString(),
       label: 'Order Placed',
       note: 'Order successfully placed and sent to Sri Sathya Sai Mess kitchen.',
     };
 
     const newOrder: Order = {
-      id: `ord-${Date.now()}`,
+      id: `ord-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
       order_number: orderNumber,
       customer_id: finalCustomerId,
       auth_user_id: finalAuthUserId,
@@ -9764,7 +10750,7 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
       final_total: finalTotal,
       payment_method: payment_method || 'cash_on_delivery',
       payment_status: 'pending',
-      order_status: 'order_placed',
+      order_status: 'new',
       order_status_history: [initialHistoryItem],
       notes: notes ? notes.trim() : undefined,
       items: orderItemsValidated,
@@ -9778,37 +10764,57 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
     savePersistedOrders();
     perfMetrics.ordersCreated++;
 
-    // Mark coupon redeemed and notify owner
+    // Mark coupon redeemed/used and notify owner
     if (appliedCoupon) {
-      appliedCoupon.status = 'redeemed';
-      appliedCoupon.redeemed_at = new Date().toISOString();
-      appliedCoupon.redeemed_order_id = newOrder.id;
-      appliedCoupon.redeemed_order_number = newOrder.order_number;
+      if (appliedCouponKind === 'promo') {
+        appliedCoupon.usage_count = (appliedCoupon.usage_count || 0) + 1;
+        appliedCoupon.updated_at = new Date().toISOString();
+        appliedCoupon.status = getEffectivePromoCouponStatus(appliedCoupon);
+        savePersistedPromoCoupons();
+        syncPromoCouponToSupabase(appliedCoupon).catch(() => {});
 
-      createAdminNotification({
-        type: 'coupon_redeemed',
-        title: `🎁 Birthday Coupon Redeemed: ${appliedCoupon.code}`,
-        message: `${newOrder.customer_name} redeemed birthday coupon ${appliedCoupon.code} on Order #${newOrder.order_number} (Saved ₹${discountAmount}).`,
-        customer_name: newOrder.customer_name,
-        customer_phone: newOrder.customer_phone,
-        coupon_code: appliedCoupon.code,
-        order_number: newOrder.order_number,
-      });
+        createAdminNotification({
+          type: 'coupon_redeemed',
+          title: `🎟️ Promo Coupon Used: ${appliedCoupon.code}`,
+          message: `${newOrder.customer_name} applied coupon ${appliedCoupon.code} on Order #${newOrder.order_number} (Saved ₹${discountAmount}).`,
+          customer_name: newOrder.customer_name,
+          customer_phone: newOrder.customer_phone,
+          coupon_code: appliedCoupon.code,
+          order_number: newOrder.order_number,
+        });
+      } else {
+        appliedCoupon.status = 'redeemed';
+        appliedCoupon.redeemed_at = new Date().toISOString();
+        appliedCoupon.redeemed_order_id = newOrder.id;
+        appliedCoupon.redeemed_order_number = newOrder.order_number;
+
+        createAdminNotification({
+          type: 'coupon_redeemed',
+          title: `🎁 Birthday Coupon Redeemed: ${appliedCoupon.code}`,
+          message: `${newOrder.customer_name} redeemed birthday coupon ${appliedCoupon.code} on Order #${newOrder.order_number} (Saved ₹${discountAmount}).`,
+          customer_name: newOrder.customer_name,
+          customer_phone: newOrder.customer_phone,
+          coupon_code: appliedCoupon.code,
+          order_number: newOrder.order_number,
+        });
+      }
     }
 
     // New Order notification
     createAdminNotification({
       type: 'new_order',
       title: `🍛 New Order Received: #${newOrder.order_number} (₹${newOrder.final_total})`,
-      message: `${newOrder.customer_name} (${newOrder.customer_phone}) placed Order #${newOrder.order_number} for ₹${newOrder.final_total} via ${newOrder.payment_method.toUpperCase()}${appliedCoupon ? ` with Birthday Coupon ${appliedCoupon.code}` : ''}.`,
+      message: `${newOrder.customer_name} (${newOrder.customer_phone}) placed Order #${newOrder.order_number} for ₹${newOrder.final_total} via ${newOrder.payment_method.toUpperCase()}${appliedCoupon ? ` with Coupon ${appliedCoupon.code}` : ''}.`,
       customer_name: newOrder.customer_name,
       customer_phone: newOrder.customer_phone,
       order_number: newOrder.order_number,
     });
 
-    // Send WhatsApp notification once after order creation and record delivery status on the order
-    await sendWhatsAppNotification(newOrder);
+    // Prepare manual WhatsApp fallback URL synchronously (0ms) and dispatch Cloud API call in background worker pool
+    const precomputedWaMsg = buildOwnerWhatsAppMessage(newOrder);
+    newOrder.whatsapp_manual_url = `https://wa.me/${getFormattedOwnerWhatsAppDigits()}?text=${encodeURIComponent(precomputedWaMsg)}`;
     savePersistedOrders();
+    enqueueTask('order_notification', newOrder);
 
     // Cache order in idempotency store for 15 minutes
     idempotencyStore.set(derivedKey, {
@@ -9833,9 +10839,9 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
 });
 
 function getFormattedOwnerWhatsAppDigits(): string {
-  const digits = String(RESTAURANT_OWNER_WHATSAPP || '919701576804').replace(/\D/g, '');
+  const digits = String(RESTAURANT_OWNER_WHATSAPP || '919390876804').replace(/\D/g, '');
   if (digits.length === 10) return `91${digits}`;
-  return digits || '919701576804';
+  return digits || '919390876804';
 }
 
 function buildOwnerWhatsAppMessage(order: Order): string {
@@ -9843,51 +10849,57 @@ function buildOwnerWhatsAppMessage(order: Order): string {
     .map((i) => `• ${i.item_name} × ${i.quantity} @ ₹${i.unit_price} = ₹${i.total_price}`)
     .join('\n');
 
-  const hasCoords = order.customer_latitude !== undefined && order.customer_latitude !== null && order.customer_longitude !== undefined && order.customer_longitude !== null;
+  const hasCoords =
+    order.customer_latitude !== undefined &&
+    order.customer_latitude !== null &&
+    order.customer_longitude !== undefined &&
+    order.customer_longitude !== null &&
+    !(Number(order.customer_latitude) === 0 && Number(order.customer_longitude) === 0);
+
   const mapsLink =
     order.google_maps_url ||
     (hasCoords ? `https://www.google.com/maps?q=${order.customer_latitude},${order.customer_longitude}` : '');
 
-  const locationSummaryParts = [order.city, order.pincode].filter(Boolean);
-  const customerLocationSummary = locationSummaryParts.length > 0
-    ? locationSummaryParts.join(' - ')
-    : hasCoords
-    ? `${Number(order.customer_latitude).toFixed(6)}, ${Number(order.customer_longitude).toFixed(6)}`
-    : 'Address Provided';
-
-  const locationBlock =
+  const mapsLinkLine =
     order.location_share_consent === false
-      ? `*Customer Location:* ${customerLocationSummary}\n*Google Maps Location Link:* Customer opted out of GPS coordinate sharing`
-      : hasCoords
-      ? `*Customer Location:* ${customerLocationSummary} (${Number(order.customer_latitude).toFixed(6)}, ${Number(order.customer_longitude).toFixed(6)}${
-          order.gps_accuracy ? `, ±${Math.round(order.gps_accuracy)}m` : ''
-        })\n*Google Maps Location Link:* ${mapsLink}`
-      : `*Customer Location:* ${customerLocationSummary}\n*Google Maps Location Link:* Not captured`;
+      ? 'Customer opted out of GPS coordinate sharing'
+      : mapsLink || 'Not captured';
 
-  const orderTimeFormatted = new Date(order.created_at).toLocaleString('en-IN', {
+  const orderTimeFormatted = new Date(order.created_at || Date.now()).toLocaleString('en-IN', {
     timeZone: 'Asia/Kolkata',
     dateStyle: 'medium',
     timeStyle: 'short',
   });
 
-  const distKmNum = order.distance_km !== undefined && order.distance_km !== null ? Number(order.distance_km) : null;
-  const distMilesNum =
-    order.distance_miles !== undefined && order.distance_miles !== null
-      ? Number(order.distance_miles)
-      : distKmNum !== null
-      ? Number((distKmNum * 0.621371).toFixed(2))
+  const distKmNum =
+    order.distance_km !== undefined &&
+    order.distance_km !== null &&
+    Number.isFinite(Number(order.distance_km))
+      ? Number(order.distance_km)
       : null;
-  const rateNum = order.delivery_rate_per_km ?? 7;
-
-  const distanceText =
-    distKmNum !== null
-      ? `*Driving Distance:* ${distKmNum.toFixed(2)} km / ${(distMilesNum ?? Number((distKmNum * 0.621371).toFixed(2))).toFixed(2)} miles\n*Delivery Rate:* ₹${rateNum}/km\n`
-      : '';
+  const rateNum = Number(order.delivery_rate_per_km ?? 7) || 7;
 
   const paymentMethodLabel =
     order.payment_method === 'razorpay_online'
       ? 'ONLINE PAYMENT (RAZORPAY / UPI)'
       : 'CASH ON DELIVERY';
+
+  const cleanNotes = String(order.notes || '')
+    .replace(/\s*\|\s*Distance:\s*[\d.]+\s*KM(?:\s*\([^)]*\))?/gi, '')
+    .replace(/^Distance:\s*[\d.]+\s*KM(?:\s*\([^)]*\))?\s*\|?\s*/i, '')
+    .trim();
+
+  const noteParts: string[] = [];
+  if (distKmNum !== null && distKmNum > 0) {
+    noteParts.push(`Distance: ${distKmNum.toFixed(2)} KM`);
+  }
+  if (cleanNotes) {
+    noteParts.push(cleanNotes);
+  }
+  const notesLine = noteParts.length > 0 ? `*Order Notes:* ${noteParts.join(' | ')}\n` : '';
+
+  const deliveryFeeNum = Number(order.delivery_fee || 0);
+  const deliveryLine = `*Delivery Charges:* ₹${deliveryFeeNum} (₹${rateNum}/km)`;
 
   return `🍽️ *Sri Sathya Sai Mess – New Order*
 ----------------------------------------
@@ -9895,19 +10907,17 @@ function buildOwnerWhatsAppMessage(order: Order): string {
 *Customer Name:* ${order.customer_name}
 *Customer Mobile:* ${order.customer_phone}
 *Delivery Address:* ${order.delivery_address}
-${locationBlock}
+*Google Maps Location Link:* ${mapsLinkLine}
 ----------------------------------------
 *Ordered Items & Quantities:*
 ${itemSummary}
 ----------------------------------------
 *Food Subtotal:* ₹${order.subtotal}
-${distanceText}*Delivery Charges:* ₹${order.delivery_fee}
-${order.discount_amount ? `*Discount:* -₹${order.discount_amount}\n` : ''}*Final Order Total:* ₹${order.final_total}
+${deliveryLine}
+${order.discount_amount ? `*Discount${order.coupon_code ? ` (${order.coupon_code})` : ''}:* -₹${order.discount_amount}\n` : ''}*Final Order Total:* ₹${order.final_total}
 *Payment Method:* ${paymentMethodLabel}
-*Payment Status:* ${order.payment_status.toUpperCase()}
 ${order.razorpay_payment_id ? `*Payment ID:* ${order.razorpay_payment_id}\n` : ''}*Order Date & Time:* ${orderTimeFormatted}
-${order.notes ? `*Order Notes:* ${order.notes}\n` : ''}----------------------------------------
-_Sri Sathya Sai Mess – Veg & Non-Veg • Alair, Saigudem_`;
+${notesLine}----------------------------------------`;
 }
 
 // Helper: Send WhatsApp notification via official Meta Cloud API with status & retry logging
@@ -10141,6 +11151,89 @@ app.get('/api/customer/orders', async (req: Request, res: Response): Promise<voi
   });
 });
 
+// Public Live Order Status Overrides Lookup (O(1) per requested order — no customer PII)
+app.get('/api/orders/live-status', (req: Request, res: Response): void => {
+  res.setHeader('Cache-Control', 'no-store');
+  const idsParam = typeof req.query.ids === 'string' ? req.query.ids : '';
+  const numsParam = typeof req.query.orderNumbers === 'string' ? req.query.orderNumbers : '';
+
+  const requestedIds = idsParam
+    ? idsParam.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  const requestedNums = numsParam
+    ? numsParam.split(',').map((s) => s.trim().replace(/^#/, '').toUpperCase()).filter(Boolean)
+    : [];
+
+  if (requestedIds.length > 0 || requestedNums.length > 0) {
+    const matched = new Map<string, OrderStatusOverrideRecord>();
+    const addMatch = (rec: OrderStatusOverrideRecord) => {
+      const k = rec.id || (rec.order_number ? rec.order_number.toUpperCase() : '');
+      if (k && !matched.has(k)) matched.set(k, rec);
+    };
+
+    for (const rid of requestedIds) {
+      const ov = findOrderStatusOverride(rid, undefined);
+      if (ov) {
+        addMatch(ov);
+        continue;
+      }
+      const order = ordersById.get(rid);
+      if (order) {
+        addMatch({
+          id: order.id,
+          order_number: order.order_number,
+          order_status: order.order_status,
+          payment_status: order.payment_status,
+          updated_at: order.updated_at || order.created_at,
+        });
+      }
+    }
+
+    for (const rnum of requestedNums) {
+      const ov = findOrderStatusOverride(undefined, rnum);
+      if (ov) {
+        addMatch(ov);
+        continue;
+      }
+      const order = ordersByNumber.get(rnum.toLowerCase());
+      if (order) {
+        addMatch({
+          id: order.id,
+          order_number: order.order_number,
+          order_status: order.order_status,
+          payment_status: order.payment_status,
+          updated_at: order.updated_at || order.created_at,
+        });
+      }
+    }
+
+    res.json({ overrides: Array.from(matched.values()) });
+    return;
+  }
+
+  const byKey = new Map<string, OrderStatusOverrideRecord>();
+  for (const ov of orderStatusOverrides) {
+    const key = ov.id || (ov.order_number ? ov.order_number.toUpperCase() : '');
+    if (key) byKey.set(key, ov);
+  }
+  const recentOrders = memoryOrders.slice(0, 150);
+  for (const o of recentOrders) {
+    const existing = findOrderStatusOverride(o.id, o.order_number);
+    const record: OrderStatusOverrideRecord = existing || {
+      id: o.id,
+      order_number: o.order_number,
+      order_status: o.order_status,
+      payment_status: o.payment_status,
+      updated_at: o.updated_at || o.created_at,
+    };
+    if (!byKey.has(record.id)) {
+      byKey.set(record.id, record);
+    }
+  }
+
+  res.json({ overrides: Array.from(byKey.values()).slice(0, 150) });
+});
+
 // Get Single Order (by id or order_number - O(1) lookup)
 app.get('/api/orders/:id', (req: Request, res: Response): void => {
   const { id } = req.params;
@@ -10150,13 +11243,13 @@ app.get('/api/orders/:id', (req: Request, res: Response): void => {
     res.status(404).json({ error: 'Order not found' });
     return;
   }
-  res.json(order);
+  res.json(applyOrderStatusOverrideToOrder(order));
 });
 
 // Get All Orders (Admin with Pagination support & Array fallback)
 app.get('/api/orders', requireAdmin, (req: Request, res: Response) => {
   const { status, payment_status, search, date, page, limit } = req.query;
-  let filtered = [...memoryOrders];
+  let filtered = memoryOrders.map(applyOrderStatusOverrideToOrder);
 
   if (status && typeof status === 'string' && status !== 'all') {
     filtered = filtered.filter((o) => o.order_status === status);
@@ -10204,18 +11297,16 @@ app.get('/api/orders', requireAdmin, (req: Request, res: Response) => {
   res.json(filtered.slice(0, 100));
 });
 
-// Update Order Status (Admin)
+// Update Order Status (Admin — supports both in-memory orders and Supabase-only orders)
 app.patch('/api/orders/:id/status', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
-  const { order_status, payment_status } = req.body;
+  const cleanId = String(id || '').trim();
+  const { order_status, payment_status, order_number } = req.body || {};
 
   const validStatuses: OrderStatus[] = [
     'new',
-    'order_placed',
     'confirmed',
-    'order_confirmed',
     'preparing',
-    'ready_for_delivery',
     'out_for_delivery',
     'delivered',
     'cancelled',
@@ -10223,9 +11314,8 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req: Request, res: Resp
 
   const validPaymentStatuses = ['pending', 'paid', 'failed', 'refunded'];
 
-  const orderIndex = memoryOrders.findIndex((o) => o.id === id || o.order_number === id);
-  if (orderIndex === -1) {
-    res.status(404).json({ error: 'Order not found' });
+  if (!cleanId) {
+    res.status(400).json({ error: 'Order ID is required' });
     return;
   }
 
@@ -10239,61 +11329,115 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req: Request, res: Resp
     return;
   }
 
-  const existing = memoryOrders[orderIndex];
-
-  // Append to status timeline history
-  const history = [...(existing.order_status_history || [])];
-  if (order_status && order_status !== existing.order_status) {
-    const statusLabels: Record<string, string> = {
-      order_placed: 'Order Placed',
-      new: 'Order Placed',
-      confirmed: 'Order Confirmed',
-      order_confirmed: 'Order Confirmed',
-      preparing: 'Preparing Your Food',
-      ready_for_delivery: 'Ready for Delivery',
-      out_for_delivery: 'Out for Delivery',
-      delivered: 'Delivered',
-      cancelled: 'Cancelled',
-    };
-    history.push({
-      status: order_status,
-      timestamp: new Date().toISOString(),
-      label: statusLabels[order_status] || order_status,
-      note: req.body.note || undefined,
-    });
+  if (!order_status && !payment_status) {
+    res.status(400).json({ error: 'Either order_status or payment_status must be provided' });
+    return;
   }
 
-  const updatedOrder: Order = {
-    ...existing,
-    order_status: order_status || existing.order_status,
-    payment_status: payment_status || existing.payment_status,
-    order_status_history: history,
-    updated_at: new Date().toISOString(),
-  };
+  const nowIso = new Date().toISOString();
+  const cleanOrderNum = typeof order_number === 'string' && order_number.trim()
+    ? order_number.trim().replace(/^#/, '')
+    : undefined;
 
-  memoryOrders[orderIndex] = updatedOrder;
-  indexOrder(updatedOrder);
-  savePersistedOrders();
+  const orderIndex = memoryOrders.findIndex(
+    (o) =>
+      o.id === cleanId ||
+      o.order_number.toLowerCase() === cleanId.toLowerCase() ||
+      (cleanOrderNum && o.order_number.toLowerCase() === cleanOrderNum.toLowerCase())
+  );
 
-  if (supabase) {
+  let updatedOrder: Order | null = null;
+  if (orderIndex !== -1) {
+    const existing = memoryOrders[orderIndex];
+    const history = [...(existing.order_status_history || [])];
+    if (order_status && order_status !== existing.order_status) {
+      const statusLabels: Record<string, string> = {
+        new: 'Order Placed',
+        confirmed: 'Order Confirmed',
+        preparing: 'Preparing Your Food',
+        out_for_delivery: 'Out for Delivery',
+        delivered: 'Delivered',
+        cancelled: 'Cancelled',
+      };
+      history.push({
+        status: order_status,
+        timestamp: nowIso,
+        label: statusLabels[order_status] || order_status,
+        note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      });
+    }
+
+    updatedOrder = {
+      ...existing,
+      order_status: order_status || existing.order_status,
+      payment_status: payment_status || existing.payment_status,
+      order_status_history: history,
+      updated_at: nowIso,
+    };
+
+    memoryOrders[orderIndex] = updatedOrder;
+    indexOrder(updatedOrder);
+    savePersistedOrders();
+  }
+
+  const verifiedAt = payment_status === 'paid' ? nowIso : undefined;
+  const overrideRecord = upsertOrderStatusOverride({
+    id: updatedOrder?.id || cleanId,
+    order_number: updatedOrder?.order_number || cleanOrderNum,
+    order_status: order_status || updatedOrder?.order_status,
+    payment_status: payment_status || updatedOrder?.payment_status,
+    payment_verified_at: verifiedAt,
+    updated_at: nowIso,
+  });
+
+  // Also attempt Supabase persistence using service role or owner's verified JWT
+  const writeClient = getSupabaseWriteClient(extractBearerToken(req));
+  let supabaseSynced = false;
+  if (writeClient) {
     try {
-      await supabase
+      const supaPayload: Record<string, any> = { updated_at: nowIso };
+      if (order_status) supaPayload.order_status = order_status;
+      if (payment_status) supaPayload.payment_status = payment_status;
+      if (verifiedAt) supaPayload.payment_verified_at = verifiedAt;
+
+      let { data: supaUpdated, error: supaErr } = await writeClient
         .from('orders')
-        .update({
-          order_status: updatedOrder.order_status,
-          payment_status: updatedOrder.payment_status,
-          updated_at: updatedOrder.updated_at,
-        })
-        .eq('id', existing.id);
+        .update(supaPayload)
+        .eq('id', updatedOrder?.id || cleanId)
+        .select('id, order_status, payment_status')
+        .maybeSingle();
+
+      if (supaErr && (/updated_at|payment_verified_at/i.test(String(supaErr.message || '')))) {
+        const minimalPayload: Record<string, any> = {};
+        if (order_status) minimalPayload.order_status = order_status;
+        if (payment_status) minimalPayload.payment_status = payment_status;
+        const retry = await writeClient
+          .from('orders')
+          .update(minimalPayload)
+          .eq('id', updatedOrder?.id || cleanId)
+          .select('id, order_status, payment_status')
+          .maybeSingle();
+        supaUpdated = retry.data;
+        supaErr = retry.error;
+      }
+
+      if (!supaErr && supaUpdated) {
+        supabaseSynced = true;
+      }
     } catch (e) {
-      console.warn('Supabase status update error:', e);
+      console.warn('Supabase status update note:', e);
     }
   }
 
-  // Real-time broadcast status change to Admin Dashboard
-  broadcastOrderToAdmins(updatedOrder, 'order_status_updated');
+  if (updatedOrder) {
+    broadcastOrderToAdmins(updatedOrder, 'order_status_updated');
+  }
 
-  res.json(updatedOrder);
+  res.json({
+    success: true,
+    supabase_synced: supabaseSynced,
+    ...(updatedOrder || overrideRecord),
+  });
 });
 
 // Real-time Server-Sent Events (SSE) Stream for Admin Dashboard
@@ -10587,13 +11731,81 @@ async function resolveAuthoritativeFoodItemsMap(items: any[]): Promise<Map<strin
 async function computeAuthoritativeCouponDiscount(couponCode: unknown, subtotal: number): Promise<{
   discountAmount: number;
   appliedCoupon: any | null;
+  couponKind: 'promo' | 'birthday' | null;
 }> {
   if (!couponCode || typeof couponCode !== 'string') {
-    return { discountAmount: 0, appliedCoupon: null };
+    return { discountAmount: 0, appliedCoupon: null, couponKind: null };
   }
   const cleanCode = couponCode.trim().toUpperCase();
-  if (!cleanCode) return { discountAmount: 0, appliedCoupon: null };
+  if (!cleanCode) return { discountAmount: 0, appliedCoupon: null, couponKind: null };
 
+  // 1. Check Owner Promo Coupons
+  loadPersistedPromoCoupons();
+  let promo: PromoCoupon | undefined = memoryPromoCoupons.find(
+    (c) => c.code.toUpperCase() === cleanCode
+  );
+
+  if (!promo && supabase && isSupabaseConfigured) {
+    try {
+      const { data } = await supabase
+        .from('promo_coupons')
+        .select('*')
+        .eq('code', cleanCode)
+        .maybeSingle();
+      if (data) {
+        promo = {
+          id: String(data.id),
+          code: String(data.code).toUpperCase(),
+          offer_type: data.offer_type === 'fixed' ? 'fixed' : 'percentage',
+          discount_value: Number(data.discount_value || 0),
+          min_order_value: Number(data.min_order_value || 0),
+          max_discount_cap: Number(data.max_discount_cap || 0),
+          valid_days: Number(data.valid_days || 7),
+          valid_from: String(data.valid_from || '').slice(0, 10),
+          valid_until: String(data.valid_until || '').slice(0, 10),
+          status: data.status || 'active',
+          usage_count: Number(data.usage_count || 0),
+          max_uses: data.max_uses ?? null,
+          description: data.description || undefined,
+          created_at: data.created_at || new Date().toISOString(),
+        };
+      }
+    } catch {
+      // Ignore if table doesn't exist
+    }
+  }
+
+  if (promo) {
+    const todayIST = getTodayIST();
+    const effectiveStatus = getEffectivePromoCouponStatus(promo);
+    const withinUsageLimit =
+      !promo.max_uses || promo.max_uses <= 0 || Number(promo.usage_count || 0) < promo.max_uses;
+    if (
+      subtotal > 0 &&
+      effectiveStatus === 'active' &&
+      withinUsageLimit &&
+      (!promo.valid_from || promo.valid_from.slice(0, 10) <= todayIST) &&
+      (!promo.valid_until || promo.valid_until.slice(0, 10) >= todayIST) &&
+      subtotal >= Number(promo.min_order_value || 0)
+    ) {
+      let discountAmount = 0;
+      if (promo.offer_type === 'percentage') {
+        const raw = (subtotal * Math.max(0, promo.discount_value)) / 100;
+        const cap = Number(promo.max_discount_cap || 0);
+        discountAmount = cap > 0 ? Math.min(raw, cap) : raw;
+      } else {
+        discountAmount = Math.min(Math.max(0, promo.discount_value), subtotal);
+      }
+      return {
+        discountAmount: Math.min(subtotal, Math.round(discountAmount)),
+        appliedCoupon: promo,
+        couponKind: 'promo',
+      };
+    }
+    return { discountAmount: 0, appliedCoupon: null, couponKind: null };
+  }
+
+  // 2. Check Birthday Coupons
   let coupon: any = memoryBirthdayCoupons.find(
     (c) => c.code.toUpperCase() === cleanCode && c.status === 'active'
   );
@@ -10613,14 +11825,14 @@ async function computeAuthoritativeCouponDiscount(couponCode: unknown, subtotal:
     }
   }
 
-  if (!coupon) return { discountAmount: 0, appliedCoupon: null };
+  if (!coupon) return { discountAmount: 0, appliedCoupon: null, couponKind: null };
 
   const minOrder = Number(coupon.min_order_value ?? coupon.min_order_amount ?? 0);
   if (coupon.valid_until && new Date(coupon.valid_until).getTime() < Date.now()) {
-    return { discountAmount: 0, appliedCoupon: null };
+    return { discountAmount: 0, appliedCoupon: null, couponKind: null };
   }
   if (subtotal < minOrder) {
-    return { discountAmount: 0, appliedCoupon: null };
+    return { discountAmount: 0, appliedCoupon: null, couponKind: null };
   }
 
   let discountAmount = 0;
@@ -10637,7 +11849,7 @@ async function computeAuthoritativeCouponDiscount(couponCode: unknown, subtotal:
     discountAmount = Math.min(Math.max(0, val), subtotal);
   }
 
-  return { discountAmount: Math.round(discountAmount), appliedCoupon: coupon };
+  return { discountAmount: Math.round(discountAmount), appliedCoupon: coupon, couponKind: 'birthday' };
 }
 
 // Server-side Razorpay Order Creation
@@ -10934,7 +12146,7 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
   }
 
   const coupon_code = (order_payload as any)?.coupon_code;
-  const { discountAmount, appliedCoupon } = await computeAuthoritativeCouponDiscount(
+  const { discountAmount, appliedCoupon, couponKind } = await computeAuthoritativeCouponDiscount(
     coupon_code,
     calculatedSubtotal
   );
@@ -10969,8 +12181,7 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
   const deliveryFee = verifiedDeliveryRzp.deliveryFee;
   const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + deliveryFee;
 
-  memoryOrderCounter += 1;
-  const orderNumber = `SSM-${memoryOrderCounter}`;
+  const orderNumber = generateUniqueServerOrderNumber();
   const googleMapsUrl = verifiedDeliveryRzp.google_maps_url;
 
   // Associate authenticated customer if available; NEVER drop an HMAC-verified paid order
@@ -11017,14 +12228,14 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
   }
 
   const initialHistoryItem: OrderStatusHistoryItem = {
-    status: 'order_placed',
+    status: 'new',
     timestamp: new Date().toISOString(),
     label: 'Order Placed (Paid via Razorpay)',
     note: `Online payment verified. Food: ₹${calculatedSubtotal}, Delivery (${distanceKm} KM, ${verifiedDeliveryRzp.deliveryTierLabel}): ₹${deliveryFee}. Sent to kitchen.`,
   };
 
   const newOrder: Order = {
-    id: `ord-${Date.now()}`,
+    id: `ord-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
     order_number: orderNumber,
     customer_id: finalCustomerIdRzp,
     auth_user_id: finalAuthUserIdRzp,
@@ -11058,7 +12269,7 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     final_total: finalTotal,
     payment_method: 'razorpay_online',
     payment_status: 'paid',
-    order_status: 'order_placed',
+    order_status: 'new',
     order_status_history: [initialHistoryItem],
     notes: notes ? notes.trim() : undefined,
     items: orderItemsValidated,
@@ -11070,38 +12281,50 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
   };
 
   if (appliedCoupon) {
-    appliedCoupon.status = 'redeemed';
-    appliedCoupon.redeemed_at = new Date().toISOString();
-    appliedCoupon.redeemed_order_id = newOrder.id;
-    appliedCoupon.redeemed_order_number = newOrder.order_number;
+    if (couponKind === 'promo') {
+      appliedCoupon.usage_count = (appliedCoupon.usage_count || 0) + 1;
+      appliedCoupon.updated_at = new Date().toISOString();
+      appliedCoupon.status = getEffectivePromoCouponStatus(appliedCoupon);
+      savePersistedPromoCoupons();
+      syncPromoCouponToSupabase(appliedCoupon).catch(() => {});
+    } else {
+      appliedCoupon.status = 'redeemed';
+      appliedCoupon.redeemed_at = new Date().toISOString();
+      appliedCoupon.redeemed_order_id = newOrder.id;
+      appliedCoupon.redeemed_order_number = newOrder.order_number;
+    }
   }
 
   memoryOrders.unshift(newOrder);
   indexOrder(newOrder);
   perfMetrics.ordersCreated++;
 
-  await sendWhatsAppNotification(newOrder);
+  const precomputedWaMsgRzp = buildOwnerWhatsAppMessage(newOrder);
+  newOrder.whatsapp_manual_url = `https://wa.me/${getFormattedOwnerWhatsAppDigits()}?text=${encodeURIComponent(precomputedWaMsgRzp)}`;
   savePersistedOrders();
+  enqueueTask('order_notification', newOrder);
 
   if (supabase) {
     const supaSyncTokenRzp = await resolveVerifiedSupabaseToken(req, sessionCustomerRzp);
     enqueueTask('supabase_order_sync', { order: newOrder, items: orderItemsValidated, accessToken: supaSyncTokenRzp });
-    try {
-      await supabase.from('payment_records').insert([
-        {
-          order_id: newOrder.id,
-          payment_gateway: 'razorpay',
-          razorpay_order_id: razorpay_order_id,
-          razorpay_payment_id: razorpay_payment_id,
-          razorpay_signature: razorpay_signature,
-          amount: finalTotal,
-          currency: 'INR',
-          status: 'success',
-        },
-      ]);
-    } catch {
-      // ignore optional payment_records schema differences
-    }
+    void (async () => {
+      try {
+        await supabase.from('payment_records').insert([
+          {
+            order_id: newOrder.id,
+            payment_gateway: 'razorpay',
+            razorpay_order_id: razorpay_order_id,
+            razorpay_payment_id: razorpay_payment_id,
+            razorpay_signature: razorpay_signature,
+            amount: finalTotal,
+            currency: 'INR',
+            status: 'success',
+          },
+        ]);
+      } catch {
+        // ignore optional payment_records schema differences
+      }
+    })();
   }
 
   broadcastOrderToAdmins(newOrder, 'new_order');
@@ -11183,15 +12406,16 @@ app.post('/api/payments/razorpay-webhook', async (req: Request, res: Response): 
 // CUSTOMER REVIEWS & OWNER MODERATION
 // -----------------------------------------------------------------------------
 
-// Get approved reviews (Public)
+// Get published reviews (Public - visible to all customers)
 app.get('/api/reviews', (_req: Request, res: Response) => {
   const published = memoryReviews
-    .filter((r) => r.status === 'published')
+    .filter((r) => r.status === 'published' && !LEGACY_DEMO_REVIEW_IDS.has(r.id))
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-  
-  const avgRating = published.length > 0
-    ? (published.reduce((acc, r) => acc + r.rating, 0) / published.length).toFixed(1)
-    : '5.0';
+
+  const avgRating =
+    published.length > 0
+      ? (published.reduce((acc, r) => acc + Number(r.rating || 5), 0) / published.length).toFixed(1)
+      : '0.0';
 
   res.json({
     reviews: published,
@@ -11203,19 +12427,21 @@ app.get('/api/reviews', (_req: Request, res: Response) => {
 // Get all reviews with moderation stats (Admin)
 app.get('/api/reviews/all', requireAdmin, (req: Request, res: Response) => {
   const { status } = req.query;
-  let list = [...memoryReviews];
+  const activeReviews = memoryReviews.filter((r) => !LEGACY_DEMO_REVIEW_IDS.has(r.id));
+  let list = [...activeReviews];
 
   if (status && typeof status === 'string' && status !== 'all') {
     list = list.filter((r) => r.status === status);
   }
 
-  const total = memoryReviews.length;
-  const pending = memoryReviews.filter((r) => r.status === 'pending').length;
-  const published = memoryReviews.filter((r) => r.status === 'published').length;
-  const rejected = memoryReviews.filter((r) => r.status === 'rejected').length;
-  const avgRating = total > 0
-    ? (memoryReviews.reduce((acc, r) => acc + r.rating, 0) / total).toFixed(1)
-    : '5.0';
+  const total = activeReviews.length;
+  const pending = activeReviews.filter((r) => r.status === 'pending').length;
+  const published = activeReviews.filter((r) => r.status === 'published').length;
+  const rejected = activeReviews.filter((r) => r.status === 'rejected').length;
+  const avgRating =
+    total > 0
+      ? (activeReviews.reduce((acc, r) => acc + Number(r.rating || 5), 0) / total).toFixed(1)
+      : '0.0';
 
   res.json({
     reviews: list.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()),
@@ -11229,48 +12455,105 @@ app.get('/api/reviews/all', requireAdmin, (req: Request, res: Response) => {
   });
 });
 
-// Customer submits review for delivered order
+// Customer submits review (Order ID & ordered food items optional, automatically published for all customers)
 app.post('/api/reviews', (req: Request, res: Response): void => {
-  const { order_number, customer_name, rating, comment, food_taste_rating, delivery_rating } = req.body;
+  const {
+    id: clientId,
+    order_id,
+    order_number,
+    ordered_items,
+    customer_name,
+    rating,
+    comment,
+    food_taste_rating,
+    delivery_rating,
+  } = req.body || {};
 
-  if (!order_number || !customer_name || !rating || !comment) {
-    res.status(400).json({ error: 'Order ID, Name, Rating, and Comments are required.' });
+  const cleanName = typeof customer_name === 'string' ? customer_name.trim().slice(0, 80) : '';
+  const cleanComment = typeof comment === 'string' ? comment.trim().slice(0, 1000) : '';
+
+  if (!cleanName || !rating || !cleanComment) {
+    res.status(400).json({ error: 'Name, Rating, and Comments are required.' });
     return;
   }
 
-  const numericRating = parseInt(rating, 10);
+  const numericRating = parseInt(String(rating), 10);
   if (isNaN(numericRating) || numericRating < 1 || numericRating > 5) {
     res.status(400).json({ error: 'Rating must be an integer between 1 and 5.' });
     return;
   }
 
-  // Find corresponding order if exists
-  const matchedOrder = memoryOrders.find(
-    (o) => o.order_number.toLowerCase() === order_number.trim().toLowerCase() ||
-           o.id === order_number.trim()
-  );
+  const cleanOrderNum =
+    typeof order_number === 'string' ? order_number.trim().replace(/^#/, '').slice(0, 60) : '';
+  const cleanOrderId = typeof order_id === 'string' ? order_id.trim().slice(0, 80) : '';
+
+  const matchedOrder = cleanOrderNum
+    ? memoryOrders.find(
+        (o) =>
+          o.order_number.toLowerCase() === cleanOrderNum.toLowerCase() ||
+          o.id === cleanOrderNum ||
+          (cleanOrderId && o.id === cleanOrderId)
+      )
+    : undefined;
+
+  let normalizedOrderedItems: string[] = [];
+  if (Array.isArray(ordered_items)) {
+    normalizedOrderedItems = ordered_items
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map((item) => item.trim().slice(0, 120))
+      .slice(0, 25);
+  }
+  if (normalizedOrderedItems.length === 0 && matchedOrder?.items?.length) {
+    normalizedOrderedItems = matchedOrder.items
+      .map((i) => `${i.item_name}${Number(i.quantity) > 1 ? ` × ${i.quantity}` : ''}`)
+      .slice(0, 25);
+  }
+
+  const sanitizedId =
+    typeof clientId === 'string' &&
+    /^rev-[a-zA-Z0-9_-]{4,60}$/.test(clientId.trim()) &&
+    !LEGACY_DEMO_REVIEW_IDS.has(clientId.trim())
+      ? clientId.trim()
+      : `rev-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+  const existingIdx = memoryReviews.findIndex((r) => r.id === sanitizedId);
+  if (existingIdx !== -1) {
+    res.status(200).json({ success: true, review: memoryReviews[existingIdx] });
+    return;
+  }
+
+  const parsedFoodTaste =
+    food_taste_rating !== undefined && food_taste_rating !== null && food_taste_rating !== ''
+      ? parseInt(String(food_taste_rating), 10)
+      : NaN;
+  const parsedDelivery =
+    delivery_rating !== undefined && delivery_rating !== null && delivery_rating !== ''
+      ? parseInt(String(delivery_rating), 10)
+      : NaN;
 
   const newReview: OrderReview = {
-    id: `rev-${Date.now()}`,
-    order_id: matchedOrder ? matchedOrder.id : `ord-ref-${order_number.trim()}`,
-    order_number: matchedOrder ? matchedOrder.order_number : order_number.trim(),
-    customer_name: customer_name.trim(),
+    id: sanitizedId,
+    order_id: matchedOrder ? matchedOrder.id : cleanOrderId || (cleanOrderNum ? `ord-ref-${cleanOrderNum}` : undefined),
+    order_number: matchedOrder ? matchedOrder.order_number : cleanOrderNum || undefined,
+    ordered_items: normalizedOrderedItems.length > 0 ? normalizedOrderedItems : undefined,
+    customer_name: cleanName,
     rating: numericRating,
-    comment: comment.trim(),
-    food_taste_rating: food_taste_rating ? Math.min(5, Math.max(1, parseInt(food_taste_rating, 10))) : undefined,
-    delivery_rating: delivery_rating ? Math.min(5, Math.max(1, parseInt(delivery_rating, 10))) : undefined,
-    status: 'published', // Automatically published for customer convenience, owner can moderate/reject in dashboard
+    comment: cleanComment,
+    food_taste_rating: !isNaN(parsedFoodTaste) ? Math.min(5, Math.max(1, parsedFoodTaste)) : undefined,
+    delivery_rating: !isNaN(parsedDelivery) ? Math.min(5, Math.max(1, parsedDelivery)) : undefined,
+    status: 'published',
     created_at: new Date().toISOString(),
   };
 
   memoryReviews.unshift(newReview);
+  savePersistedReviews();
   res.status(201).json({ success: true, review: newReview });
 });
 
 // Owner moderates review status (Publish, Reject, or mark Pending)
 app.patch('/api/reviews/:id/status', requireAdmin, (req: Request, res: Response): void => {
   const { id } = req.params;
-  const { status } = req.body;
+  const { status } = req.body || {};
 
   if (!status || !['published', 'rejected', 'pending'].includes(status)) {
     res.status(400).json({ error: 'Status must be published, rejected, or pending' });
@@ -11284,13 +12567,14 @@ app.patch('/api/reviews/:id/status', requireAdmin, (req: Request, res: Response)
   }
 
   review.status = status;
+  savePersistedReviews();
   res.json({ success: true, review });
 });
 
 // Owner reply to a customer review
 app.post('/api/reviews/:id/reply', requireAdmin, (req: Request, res: Response): void => {
   const { id } = req.params;
-  const { reply } = req.body;
+  const { reply } = req.body || {};
 
   if (!reply || typeof reply !== 'string' || !reply.trim()) {
     res.status(400).json({ error: 'Reply text cannot be empty' });
@@ -11303,8 +12587,9 @@ app.post('/api/reviews/:id/reply', requireAdmin, (req: Request, res: Response): 
     return;
   }
 
-  review.owner_reply = reply.trim();
+  review.owner_reply = reply.trim().slice(0, 1000);
   review.owner_replied_at = new Date().toISOString();
+  savePersistedReviews();
   res.json({ success: true, review });
 });
 
@@ -11318,7 +12603,15 @@ app.delete('/api/reviews/:id', requireAdmin, (req: Request, res: Response): void
   }
 
   memoryReviews.splice(index, 1);
+  savePersistedReviews();
   res.json({ success: true, message: 'Review deleted successfully' });
+});
+
+// Owner clears all reviews
+app.delete('/api/reviews', requireAdmin, (_req: Request, res: Response): void => {
+  memoryReviews = [];
+  savePersistedReviews();
+  res.json({ success: true, message: 'All reviews cleared' });
 });
 
 // =============================================================================
@@ -11395,6 +12688,13 @@ app.post('/api/admin/api-settings', requireAdmin, async (req: Request, res: Resp
         updatedCredentials[k] = trimmed;
       }
     }
+  }
+
+  if (provider === 'smtp' && updatedCredentials.smtp_host && !isValidSmtpHost(updatedCredentials.smtp_host)) {
+    res.status(400).json({
+      error: 'Invalid SMTP Host. Enter a valid mail server hostname (for example: smtp.gmail.com), not an App Password.',
+    });
+    return;
   }
 
   apiVaultState[provider] = {
@@ -11501,12 +12801,19 @@ app.post('/api/admin/api-settings/test', requireAdmin, async (req: Request, res:
       }
 
       case 'smtp': {
-        const host = creds.smtp_host;
+        const host = (creds.smtp_host || '').trim();
         const port = parseInt(creds.smtp_port || '587', 10);
-        const user = creds.smtp_user;
-        const pass = creds.smtp_pass;
+        const user = (creds.smtp_user || '').trim();
+        const pass = (creds.smtp_pass || '').trim();
         if (!host || !user) {
           result = { success: false, message: 'SMTP Host and User are required to test.' };
+          break;
+        }
+        if (!isValidSmtpHost(host)) {
+          result = {
+            success: false,
+            message: 'Invalid SMTP Host. Enter a valid hostname (e.g. smtp.gmail.com) rather than an App Password.',
+          };
           break;
         }
         const testMailer = nodemailer.createTransport({
@@ -11625,7 +12932,16 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     const distIndex = path.join(distDir, 'index.html');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
       if (fs.existsSync(distIndex)) {
         res.sendFile(distIndex);
@@ -11640,6 +12956,9 @@ async function startServer() {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Sri Sathya Sai Mess server running at http://0.0.0.0:${activePort} (${isProductionMode ? 'production' : 'development'})`);
   });
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.maxRequestsPerSocket = 1000;
 
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE' && activePort !== fallbackPort) {
@@ -11653,6 +12972,7 @@ async function startServer() {
   });
 
   const gracefulShutdown = () => {
+    flushAllPendingDiskSavesSync();
     server.close(() => {
       process.exit(0);
     });

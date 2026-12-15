@@ -31,6 +31,15 @@ export function validateEmailAddress(email: string): { valid: boolean; value: st
   return { valid: true, value: clean };
 }
 
+export function makePhonePlaceholderEmail(phone: string): string {
+  const clean10 = normalizePhone10(phone);
+  return `${clean10}@phone.srisathyasaimess.in`;
+}
+
+export function isSyntheticPhoneEmail(email?: string | null): boolean {
+  return /@phone\.srisathyasaimess\.in$/i.test(String(email || '').trim());
+}
+
 export function validateDateOfBirth(dob: string): { valid: boolean; value: string; error?: string } {
   const clean = String(dob || '').trim().slice(0, 10);
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
@@ -54,20 +63,11 @@ export function validateDateOfBirth(dob: string): { valid: boolean; value: strin
 
   const today = new Date();
   const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  if (parsed >= todayStart) {
-    return { valid: false, value: clean, error: 'Date of Birth must be a valid date in the past.' };
+  if (parsed > todayStart) {
+    return { valid: false, value: clean, error: 'Date of Birth cannot be in the future.' };
   }
 
-  let age = todayStart.getFullYear() - parsed.getFullYear();
-  const monthDiff = todayStart.getMonth() - parsed.getMonth();
-  if (monthDiff < 0 || (monthDiff === 0 && todayStart.getDate() < parsed.getDate())) {
-    age -= 1;
-  }
-
-  if (age < 10) {
-    return { valid: false, value: clean, error: 'You must be at least 10 years old to create an account.' };
-  }
-
+  const age = todayStart.getFullYear() - parsed.getFullYear();
   if (age > 120) {
     return { valid: false, value: clean, error: 'Please enter a valid Date of Birth.' };
   }
@@ -75,9 +75,11 @@ export function validateDateOfBirth(dob: string): { valid: boolean; value: strin
   return { valid: true, value: clean };
 }
 
-export function getMaxDobForMinAge(minYears: number = 10): string {
+export function getMaxDobForMinAge(minYears: number = 0): string {
   const d = new Date();
-  d.setFullYear(d.getFullYear() - minYears);
+  if (minYears > 0) {
+    d.setFullYear(d.getFullYear() - minYears);
+  }
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');

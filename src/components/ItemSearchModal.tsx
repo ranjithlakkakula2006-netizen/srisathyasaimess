@@ -1,9 +1,11 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Search, X, Plus, Check, ShoppingBag, Sparkles, ArrowRight } from 'lucide-react';
+import { Search, X, Plus, Minus, ShoppingBag, Sparkles, ArrowRight } from 'lucide-react';
 import { FoodItem, FoodCategory } from '../types/restaurant';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
+import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { handleImgError, resolveFoodImageUrl } from '../utils/imageUrl';
+import { triggerFlyToCartAnimation } from '../utils/flyToCart';
 
 interface ItemSearchModalProps {
   isOpen: boolean;
@@ -20,13 +22,14 @@ export const ItemSearchModal: React.FC<ItemSearchModalProps> = ({
   categories,
   onScrollToMenu,
 }) => {
-  const { addToCart, setIsCartOpen } = useCart();
+  const { cart, addToCart, decrementQuantity, setIsCartOpen } = useCart();
   const { canOrder, isLocationEnabled, t, notifyOrderBlocked } = useLocation();
+  const { isClosedToday } = useRestaurantStatus();
   const blockedTooltip = isLocationEnabled ? t.outsideRadiusShort : t.turnOnToOrder;
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedVegFilter, setSelectedVegFilter] = useState<'all' | 'veg' | 'non-veg'>('all');
-  const [addedItemIds, setAddedItemIds] = useState<Set<string>>(new Set());
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemThumbRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const POPULAR_SEARCHES = [
     'Biryani',
@@ -65,21 +68,23 @@ export const ItemSearchModal: React.FC<ItemSearchModalProps> = ({
       }
 
       return true;
+    }).sort((a, b) => {
+      const priceDiff = (Number(b.price) || 0) - (Number(a.price) || 0);
+      if (priceDiff !== 0) return priceDiff;
+      return (a.display_order || 0) - (b.display_order || 0);
     });
   }, [foodItems, searchTerm, selectedVegFilter]);
 
   if (!isOpen) return null;
 
   const handleAddItem = (item: FoodItem) => {
+    if (!canOrder || item.is_available === false || isClosedToday) return;
+    triggerFlyToCartAnimation({
+      sourceEl: itemThumbRefs.current[item.id] || null,
+      imageUrl: resolveFoodImageUrl(item.image_url, item.name, item.category_name),
+      itemName: item.name,
+    });
     addToCart(item);
-    setAddedItemIds((prev) => new Set(prev).add(item.id));
-    setTimeout(() => {
-      setAddedItemIds((prev) => {
-        const next = new Set(prev);
-        next.delete(item.id);
-        return next;
-      });
-    }, 1500);
   };
 
   return (
@@ -209,14 +214,20 @@ export const ItemSearchModal: React.FC<ItemSearchModalProps> = ({
           {filteredItems.length > 0 ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               {filteredItems.map((item) => {
-                const isAdded = addedItemIds.has(item.id);
+                const cartItem = cart.find((ci) => ci.food_item.id === item.id);
+                const quantity = cartItem ? cartItem.quantity : 0;
                 return (
                   <div
                     key={item.id}
                     className="p-3 bg-white rounded-xl border border-stone-200 hover:border-amber-400 hover:shadow-md transition-all flex items-start gap-3 relative group"
                   >
                     {/* Thumbnail */}
-                    <div className="w-18 h-18 rounded-lg overflow-hidden bg-stone-100 shrink-0 border border-stone-200 relative">
+                    <div
+                      ref={(el) => {
+                        itemThumbRefs.current[item.id] = el;
+                      }}
+                      className="w-18 h-18 rounded-lg overflow-hidden bg-stone-100 shrink-0 border border-stone-200 relative"
+                    >
                       <img
                         src={resolveFoodImageUrl(item.image_url, item.name, item.category_name)}
                         alt={item.name}
@@ -263,39 +274,74 @@ export const ItemSearchModal: React.FC<ItemSearchModalProps> = ({
                           ₹{item.price}
                         </span>
 
-                        <span
-                          onClick={item.is_available && !canOrder ? () => notifyOrderBlocked(true) : undefined}
-                          title={item.is_available && !canOrder ? blockedTooltip : undefined}
-                          className={item.is_available && !canOrder ? 'inline-flex cursor-not-allowed' : 'inline-flex'}
-                        >
+                        {isClosedToday ? (
                           <button
                             type="button"
-                            disabled={!item.is_available || !canOrder}
-                            onClick={() => handleAddItem(item)}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 ${
-                              !item.is_available || !canOrder
-                                ? 'bg-stone-200 text-stone-400 cursor-not-allowed pointer-events-none'
-                                : isAdded
-                                ? 'bg-emerald-600 text-white cursor-pointer active:scale-95'
-                                : 'bg-amber-500 hover:bg-amber-400 text-stone-950 shadow-xs cursor-pointer active:scale-95'
-                            }`}
-                            title={item.is_available && !canOrder ? blockedTooltip : undefined}
+                            disabled
+                            className="px-3 py-1.5 rounded-lg text-xs font-bold bg-red-50 border border-red-200 text-red-700 cursor-not-allowed whitespace-nowrap"
+                            title="Restaurant is closed today"
                           >
-                            {isAdded ? (
-                              <>
-                                <Check className="w-3.5 h-3.5" />
-                                <span>Added</span>
-                              </>
-                            ) : !item.is_available ? (
-                              <span>Sold Out</span>
-                            ) : (
-                              <>
-                                <Plus className="w-3.5 h-3.5" />
-                                <span>Order</span>
-                              </>
-                            )}
+                            Closed Today
                           </button>
-                        </span>
+                        ) : !item.is_available ? (
+                          <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-red-50 border border-red-200 text-red-700 whitespace-nowrap">
+                            Sold Out
+                          </span>
+                        ) : quantity > 0 ? (
+                          <div className="flex items-center bg-[#5B4632] text-white rounded-lg p-0.5 shadow-xs border border-[#F4D9A0]/30 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => decrementQuantity(item.id)}
+                              className="hover:text-[#F4D9A0] transition-colors cursor-pointer h-7 w-7 flex items-center justify-center rounded-md active:bg-[#3F3021]"
+                              aria-label="Decrease quantity"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <span className="text-xs font-bold px-1.5 tabular-nums min-w-[1.25rem] text-center text-[#F4D9A0]">
+                              {quantity}
+                            </span>
+                            <span
+                              onClick={!canOrder ? () => notifyOrderBlocked(true) : undefined}
+                              title={!canOrder ? blockedTooltip : undefined}
+                              className={!canOrder ? 'inline-flex cursor-not-allowed' : 'inline-flex'}
+                            >
+                              <button
+                                type="button"
+                                disabled={!canOrder}
+                                onClick={() => handleAddItem(item)}
+                                className={`transition-colors h-7 w-7 flex items-center justify-center rounded-md ${
+                                  !canOrder
+                                    ? 'opacity-45 cursor-not-allowed pointer-events-none'
+                                    : 'hover:text-[#F4D9A0] cursor-pointer active:bg-[#3F3021]'
+                                }`}
+                                aria-label="Increase quantity"
+                                title={!canOrder ? blockedTooltip : 'Increase quantity'}
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </span>
+                          </div>
+                        ) : (
+                          <span
+                            onClick={!canOrder ? () => notifyOrderBlocked(true) : undefined}
+                            title={!canOrder ? blockedTooltip : undefined}
+                            className={!canOrder ? 'inline-flex cursor-not-allowed' : 'inline-flex'}
+                          >
+                            <button
+                              type="button"
+                              disabled={!canOrder}
+                              onClick={() => handleAddItem(item)}
+                              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center ${
+                                !canOrder
+                                  ? 'bg-stone-200 text-stone-400 cursor-not-allowed pointer-events-none'
+                                  : 'bg-[#C8792C] hover:bg-[#B46A21] text-white shadow-xs cursor-pointer active:scale-95'
+                              }`}
+                              title={!canOrder ? blockedTooltip : `Order ${item.name}`}
+                            >
+                              <span>Order</span>
+                            </button>
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>

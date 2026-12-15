@@ -1,8 +1,7 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { handleImgError, PLACEHOLDER_IMAGE, resolveFoodImageUrl } from '../utils/imageUrl';
 import {
   ShieldCheck,
-  LogOut,
   RefreshCw,
   Volume2,
   VolumeX,
@@ -25,7 +24,6 @@ import {
   MessageCircle,
   Database,
   KeyRound,
-  FileCode,
   Check,
   Star,
   MessageSquare,
@@ -33,7 +31,6 @@ import {
   CornerDownRight,
   Utensils,
   CreditCard,
-  Banknote,
   Bell,
   BellRing,
   Gift,
@@ -43,7 +40,6 @@ import {
   CheckCheck,
   Tag,
   Power,
-  Download,
   AlertTriangle,
   Lock,
   EyeOff,
@@ -56,13 +52,17 @@ import {
   Mail,
   Navigation,
   Loader2,
+  Ticket,
+  Copy,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { supabase } from '../supabaseClient';
 import { getOwnerSupabaseClient, isSupabaseConfigured } from '../lib/supabaseClient';
 import {
-  updateOrderStatus,
+  updateOrderStatusDetailed,
+  updateOrderPaymentStatusDetailed,
+  applyServerOrderStatusOverrides,
   deleteFoodItem,
   updateFoodItem,
   createFoodItem,
@@ -72,10 +72,13 @@ import {
 } from '../services/supabaseService';
 import { buildOwnerWhatsAppOrderUrl } from '../utils/whatsappOrder';
 import {
+  AdminOrderStats,
   computeAdminOrderStats,
   formatISTDateYYYYMMDD,
   isOrderCountableInRevenue,
+  isOrderFromSalesStart,
 } from '../utils/orderStats';
+import { isSyntheticPhoneEmail } from '../utils/validation';
 import { GoogleDeliveryMap } from './GoogleDeliveryMap';
 
 function formatISTDate(iso?: string | null): string {
@@ -142,16 +145,92 @@ function formatDobDDMMYYYY(dob?: string | null): string {
   return `${match[3]}-${match[2]}-${match[1]}`;
 }
 
-function escapeCsvCell(value: unknown): string {
-  let str = String(value ?? '');
-  if (/^[=+\-@\t\r]/.test(str)) {
-    str = `'${str}`;
+function computeCustomerBirthdayStatus(dobStr?: string | null) {
+  if (!dobStr) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dobStr).trim().slice(0, 10));
+  if (!match) return null;
+
+  const birthMonth = Number(match[2]);
+  const birthDay = Number(match[3]);
+  const istStr = formatISTDateYYYYMMDD(new Date().toISOString());
+  if (!istStr) return null;
+  const [curYear, curMonth, curDay] = istStr.split('-').map(Number);
+  const todayUtc = Date.UTC(curYear, curMonth - 1, curDay);
+
+  let targetYear = curYear;
+  let bdayThisYear = Date.UTC(curYear, birthMonth - 1, birthDay);
+  let diffDays = Math.round((bdayThisYear - todayUtc) / 86400000);
+  if (diffDays < -7) {
+    targetYear = curYear + 1;
+    bdayThisYear = Date.UTC(targetYear, birthMonth - 1, birthDay);
+    diffDays = Math.round((bdayThisYear - todayUtc) / 86400000);
   }
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
+
+  return {
+    isToday: diffDays === 0,
+    isUpcoming3Days: diffDays > 0 && diffDays <= 3,
+    isWithinValidity: diffDays <= 3 && diffDays >= -7,
+    daysUntilBirthday: diffDays,
+    birthdayThisYear: `${targetYear}-${String(birthMonth).padStart(2, '0')}-${String(birthDay).padStart(2, '0')}`,
+    formattedDOB: `${match[3]}/${match[2]}/${match[1]}`,
+  };
 }
+
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+function addDaysToYYYYMMDD(dateStr: string, days: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim());
+  if (!m) return dateStr;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day + Math.max(0, Math.round(days))));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function parseDateBreakdown(dateStr?: string | null) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim().slice(0, 10));
+  if (!m) {
+    return {
+      day: '—',
+      monthNumber: '—',
+      monthName: '—',
+      year: '—',
+      fullFormatted: '—',
+      ddmmyyyy: '—',
+    };
+  }
+  const year = m[1];
+  const monthNumber = m[2];
+  const day = m[3];
+  const monthIdx = Math.max(0, Math.min(11, Number(monthNumber) - 1));
+  const monthName = MONTH_NAMES[monthIdx] || monthNumber;
+  return {
+    day,
+    monthNumber,
+    monthName,
+    year,
+    fullFormatted: `${day} ${monthName} ${year}`,
+    ddmmyyyy: `${day}/${monthNumber}/${year}`,
+  };
+}
+
 import {
   FoodCategory,
   FoodItem,
@@ -160,6 +239,7 @@ import {
   OrderReview,
   BirthdayOfferConfig,
   BirthdayCoupon,
+  PromoCoupon,
   AdminNotification,
   ApiProviderKey,
   MaskedApiConfig,
@@ -189,7 +269,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onRefreshMenu,
 }) => {
   const {
-    logout,
     token,
     isAuthenticated,
     user,
@@ -208,6 +287,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Active Tab
   const [activeTab, setActiveTab] = useState<
     | 'orders'
+    | 'coupons'
     | 'delivery-settings'
     | 'birthday-reminders'
     | 'customers'
@@ -268,6 +348,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [deleteConfirmItem, setDeleteConfirmItem] = useState<FoodItem | null>(null);
   const [isDeletingItem, setIsDeletingItem] = useState(false);
 
+  // Owner Promo Coupons Generator & Management State
+  const [promoCoupons, setPromoCoupons] = useState<PromoCoupon[]>([]);
+  const [loadingPromoCoupons, setLoadingPromoCoupons] = useState(false);
+  const [isCreateCouponModalOpen, setIsCreateCouponModalOpen] = useState(false);
+  const [creatingCoupon, setCreatingCoupon] = useState(false);
+  const [couponModalError, setCouponModalError] = useState<string | null>(null);
+  const [couponActionToast, setCouponActionToast] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [deletingCouponConfirm, setDeletingCouponConfirm] = useState<PromoCoupon | null>(null);
+  const [isDeletingCoupon, setIsDeletingCoupon] = useState(false);
+  const [copiedCouponCode, setCopiedCouponCode] = useState<string | null>(null);
+  const [couponForm, setCouponForm] = useState<{
+    code: string;
+    offer_type: 'percentage' | 'fixed';
+    offer_amount: string;
+    valid_days: number;
+    valid_from: string;
+    min_order_value: string;
+    max_discount_cap: string;
+    max_uses: string;
+    description: string;
+  }>(() => ({
+    code: 'SAIMESS20',
+    offer_type: 'percentage',
+    offer_amount: '',
+    valid_days: 7,
+    valid_from: formatISTDateYYYYMMDD(new Date().toISOString()),
+    min_order_value: '',
+    max_discount_cap: '',
+    max_uses: '',
+    description: '',
+  }));
+
   // Customer Reviews Moderation State
   const [reviews, setReviews] = useState<OrderReview[]>([]);
   const [reviewsStats, setReviewsStats] = useState({
@@ -285,6 +400,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Orders State
   const [orders, setOrders] = useState<Order[]>([]);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [isUpdatingOrderStatus, setIsUpdatingOrderStatus] = useState(false);
+  const [orderStatusFeedback, setOrderStatusFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const [isLoadingOrders, setIsLoadingOrders] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [paymentStatusFilter, setPaymentStatusFilter] = useState<string>('all');
@@ -301,9 +421,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [closureActionError, setClosureActionError] = useState<string | null>(null);
   const [closureActionSuccess, setClosureActionSuccess] = useState<string | null>(null);
 
-  // Financial CSV Export State (Last 30 Days)
-  const [isExportingCSV, setIsExportingCSV] = useState(false);
-  const [csvExportError, setCsvExportError] = useState<string | null>(null);
+  // Sales & Stats View State (Today first, Calendar date picker, Month Sales picker)
+  const [salesViewMode, setSalesViewMode] = useState<'today' | 'date' | 'month'>('today');
+  const [selectedSalesDate, setSelectedSalesDate] = useState<string>(() =>
+    formatISTDateYYYYMMDD(new Date().toISOString())
+  );
+  const [selectedSalesMonth, setSelectedSalesMonth] = useState<string>(() =>
+    formatISTDateYYYYMMDD(new Date().toISOString()).slice(0, 7)
+  );
+  const salesDateInputRef = useRef<HTMLInputElement | null>(null);
+  const salesMonthInputRef = useRef<HTMLInputElement | null>(null);
 
   // Configurable Delivery Pricing Slabs, Fixed Restaurant Origin & Customer Locations State
   const [deliveryPricing, setDeliveryPricing] = useState<DeliveryPricingConfig | null>(null);
@@ -329,7 +456,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [whatsappRetryToast, setWhatsappRetryToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Dashboard Stats State
-  const [stats, setStats] = useState({
+  const [stats, setStats] = useState<AdminOrderStats>({
     total_orders: 0,
     new_orders: 0,
     pending_orders: 0,
@@ -340,7 +467,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     cancelled_orders: 0,
     total_sales: 0,
     today_orders_count: 0,
+    today_total_orders: 0,
+    today_pending_orders: 0,
+    today_cancelled_orders: 0,
+    today_delivered_orders: 0,
     today_sales: 0,
+    month_orders_count: 0,
+    month_sales: 0,
     online_orders_count: 0,
     online_sales: 0,
     cod_orders_count: 0,
@@ -366,13 +499,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [isAddItemModalOpen, setIsAddItemModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<FoodItem | null>(null);
   const [isAddCategoryModalOpen, setIsAddCategoryModalOpen] = useState(false);
-  const [isSchemaModalOpen, setIsSchemaModalOpen] = useState(false);
-  const [copiedSchema, setCopiedSchema] = useState(false);
 
   // Handler: Process a newly arrived customer order (plays kitchen bell sound & displays visual toast)
   const handleNewOrderAlert = useCallback(
     (newOrder: Order) => {
       if (!newOrder || !newOrder.id) return;
+      if (!isOrderFromSalesStart(newOrder.created_at)) return;
 
       // Idempotency: skip if already alerted
       if (knownOrderIdsRef.current.has(newOrder.id)) return;
@@ -398,7 +530,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return [newOrder, ...prev];
       });
 
-      // 4. Recompute / increment order counters accurately
+      // 4. Recompute / increment order counters accurately (from SALES_COUNT_START_ISO onwards only)
+      if (!isOrderFromSalesStart(newOrder.created_at)) {
+        return;
+      }
       const countable = isOrderCountableInRevenue(newOrder);
       const isOnline =
         newOrder.payment_method === 'razorpay_online' || newOrder.payment_method === 'upi';
@@ -407,6 +542,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const isFailed =
         newOrder.payment_status === 'failed' || newOrder.payment_status === 'refunded';
       const total = Number(newOrder.final_total || 0);
+
+      const orderIstDate = formatISTDateYYYYMMDD(newOrder.created_at);
+      const nowIstDate = formatISTDateYYYYMMDD(new Date().toISOString());
+      const isTodayNew = orderIstDate === nowIstDate;
+      const isCurrentMonthNew = orderIstDate.slice(0, 7) === nowIstDate.slice(0, 7);
 
       setStats((prev) => ({
         ...prev,
@@ -418,10 +558,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             : prev.pending_orders || 0,
         total_sales: (prev.total_sales || 0) + (countable ? total : 0),
         today_orders_count:
-          !isCancelled && !isFailed
+          isTodayNew && !isCancelled && !isFailed
             ? (prev.today_orders_count || 0) + 1
             : prev.today_orders_count || 0,
-        today_sales: (prev.today_sales || 0) + (countable ? total : 0),
+        today_total_orders: isTodayNew
+          ? (prev.today_total_orders || 0) + 1
+          : prev.today_total_orders || 0,
+        today_pending_orders:
+          isTodayNew && newOrder.order_status !== 'delivered' && !isCancelled
+            ? (prev.today_pending_orders || 0) + 1
+            : prev.today_pending_orders || 0,
+        today_cancelled_orders:
+          isTodayNew && isCancelled
+            ? (prev.today_cancelled_orders || 0) + 1
+            : prev.today_cancelled_orders || 0,
+        today_delivered_orders:
+          isTodayNew && newOrder.order_status === 'delivered'
+            ? (prev.today_delivered_orders || 0) + 1
+            : prev.today_delivered_orders || 0,
+        today_sales: (prev.today_sales || 0) + (isTodayNew && countable ? total : 0),
+        month_orders_count:
+          isCurrentMonthNew && !isCancelled && !isFailed
+            ? (prev.month_orders_count || 0) + 1
+            : prev.month_orders_count || 0,
+        month_sales: (prev.month_sales || 0) + (isCurrentMonthNew && countable ? total : 0),
         online_orders_count: isOnline
           ? (prev.online_orders_count || 0) + 1
           : prev.online_orders_count || 0,
@@ -453,8 +613,96 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, []);
 
   const computeDashboardStats = useCallback((ordersList: Order[]) => {
-    return computeAdminOrderStats(ordersList);
+    return computeAdminOrderStats(ordersList.filter((o) => isOrderFromSalesStart(o.created_at)));
   }, []);
+
+  const todayIstYYYYMMDD = formatISTDateYYYYMMDD(new Date().toISOString());
+  const salesOrdersFromNow = useMemo(
+    () => orders.filter((o) => isOrderFromSalesStart(o.created_at)),
+    [orders]
+  );
+
+  const liveSalesStats = useMemo(
+    () => computeAdminOrderStats(salesOrdersFromNow),
+    [salesOrdersFromNow]
+  );
+
+  const activeSalesOrders = useMemo(() => {
+    const targetDate = salesViewMode === 'today' ? todayIstYYYYMMDD : selectedSalesDate;
+    return salesOrdersFromNow.filter((o) => {
+      const orderDate = formatISTDateYYYYMMDD(o.created_at);
+      if (!orderDate) return false;
+      if (salesViewMode === 'month') {
+        return orderDate.slice(0, 7) === selectedSalesMonth;
+      }
+      return orderDate === targetDate;
+    });
+  }, [salesOrdersFromNow, salesViewMode, todayIstYYYYMMDD, selectedSalesDate, selectedSalesMonth]);
+
+  const activeSalesSummary = useMemo(() => {
+    let revenue = 0;
+    let pending = 0;
+    let delivered = 0;
+    let cancelled = 0;
+
+    for (const o of activeSalesOrders) {
+      if (o.order_status === 'delivered') delivered++;
+      else if (o.order_status === 'cancelled') cancelled++;
+      else pending++;
+
+      if (isOrderCountableInRevenue(o)) {
+        revenue += Number(o.final_total || 0);
+      }
+    }
+
+    return {
+      total: activeSalesOrders.length,
+      pending,
+      delivered,
+      cancelled,
+      revenue,
+    };
+  }, [activeSalesOrders]);
+
+  const todayIstLabel = useMemo(
+    () =>
+      new Date().toLocaleDateString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      }),
+    []
+  );
+
+  const selectedDateLabel = useMemo(() => {
+    if (!selectedSalesDate) return todayIstLabel;
+    const d = new Date(`${selectedSalesDate}T00:00:00+05:30`);
+    if (isNaN(d.getTime())) return selectedSalesDate;
+    return d.toLocaleDateString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  }, [selectedSalesDate, todayIstLabel]);
+
+  const selectedMonthLabel = useMemo(() => {
+    if (!selectedSalesMonth) {
+      return new Date().toLocaleDateString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        month: 'long',
+        year: 'numeric',
+      });
+    }
+    const d = new Date(`${selectedSalesMonth}-01T00:00:00+05:30`);
+    if (isNaN(d.getTime())) return selectedSalesMonth;
+    return d.toLocaleDateString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      month: 'long',
+      year: 'numeric',
+    });
+  }, [selectedSalesMonth]);
 
   // Fetch Orders and Stats directly from Supabase
   const fetchDashboardData = async (showLoading = false) => {
@@ -469,10 +717,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         .order('created_at', { ascending: false });
 
       if (!ordersErr && Array.isArray(ordersDataRaw)) {
-        const ordersData = ordersDataRaw.map(normalizeOrderRecord);
+        const normalizedOrders = ordersDataRaw
+          .map(normalizeOrderRecord)
+          .filter((o) => isOrderFromSalesStart(o.created_at));
+        const ordersData = await applyServerOrderStatusOverrides(normalizedOrders);
 
         setOrders(ordersData);
         setStats(computeDashboardStats(ordersData));
+        setSelectedOrder((prev) => {
+          if (!prev) return prev;
+          const refreshed = ordersData.find((o) => o.id === prev.id);
+          return refreshed || prev;
+        });
 
         if (isInitialFetchRef.current) {
           ordersData.forEach((o) => knownOrderIdsRef.current.add(o.id));
@@ -577,33 +833,64 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const fetchReviews = async () => {
     setIsLoadingReviews(true);
     try {
-      const db = await getAdminDb();
-      if (!db) return;
-      const { data, error } = await db
-        .from('reviews')
-        .select('*')
-        .order('created_at', { ascending: false });
+      const merged = new Map<string, OrderReview>();
 
-      if (!error && Array.isArray(data)) {
-        const list = data as OrderReview[];
-        setReviews(list);
-        const published = list.filter((r) => r.status === 'published').length;
-        const pending = list.filter((r) => r.status === 'pending').length;
-        const rejected = list.filter((r) => r.status === 'rejected').length;
-        const avg =
-          list.length > 0
-            ? Number(
-                (list.reduce((s, r) => s + Number(r.rating || 5), 0) / list.length).toFixed(1)
-              )
-            : 5.0;
-        setReviewsStats({
-          total: list.length,
-          pending,
-          published,
-          rejected,
-          average_rating: avg,
-        });
+      // 1. Fetch from Express backend /api/reviews/all
+      if (token) {
+        try {
+          const resp = await fetch('/api/reviews/all', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (resp.ok) {
+            const json = await resp.json();
+            if (Array.isArray(json?.reviews)) {
+              for (const r of json.reviews as OrderReview[]) {
+                if (r?.id) merged.set(r.id, r);
+              }
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
       }
+
+      // 2. Also merge from Supabase reviews table if present
+      const db = await getAdminDb();
+      if (db) {
+        const { data, error } = await db
+          .from('reviews')
+          .select('*')
+          .order('created_at', { ascending: false });
+
+        if (!error && Array.isArray(data)) {
+          for (const r of data as OrderReview[]) {
+            if (r?.id && !merged.has(r.id)) {
+              merged.set(r.id, r);
+            }
+          }
+        }
+      }
+
+      const list = Array.from(merged.values()).sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+      setReviews(list);
+      const published = list.filter((r) => r.status === 'published').length;
+      const pending = list.filter((r) => r.status === 'pending').length;
+      const rejected = list.filter((r) => r.status === 'rejected').length;
+      const avg =
+        list.length > 0
+          ? Number(
+              (list.reduce((s, r) => s + Number(r.rating || 5), 0) / list.length).toFixed(1)
+            )
+          : 0;
+      setReviewsStats({
+        total: list.length,
+        pending,
+        published,
+        rejected,
+        average_rating: avg,
+      });
     } catch (e) {
       console.warn('Failed to fetch reviews', e);
     } finally {
@@ -613,15 +900,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleUpdateReviewStatus = async (reviewId: string, newStatus: 'published' | 'rejected' | 'pending') => {
     try {
-      const db = await getAdminDb();
-      if (!db) return;
-      const { error } = await db
-        .from('reviews')
-        .update({ status: newStatus })
-        .eq('id', reviewId);
-      if (!error) {
-        fetchReviews();
+      if (token) {
+        await fetch(`/api/reviews/${encodeURIComponent(reviewId)}/status`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ status: newStatus }),
+        }).catch(() => {});
       }
+      const db = await getAdminDb();
+      if (db) {
+        await db.from('reviews').update({ status: newStatus }).eq('id', reviewId);
+      }
+      fetchReviews();
     } catch (e) {
       console.error('Failed to update review status', e);
     }
@@ -630,34 +923,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleSendOwnerReply = async (reviewId: string) => {
     if (!replyText.trim()) return;
     try {
-      const db = await getAdminDb();
-      if (!db) return;
-      const { error } = await db
-        .from('reviews')
-        .update({
-          owner_reply: replyText.trim(),
-          owner_replied_at: new Date().toISOString(),
-        })
-        .eq('id', reviewId);
-      if (!error) {
-        setReplyingReviewId(null);
-        setReplyText('');
-        fetchReviews();
+      if (token) {
+        await fetch(`/api/reviews/${encodeURIComponent(reviewId)}/reply`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ reply: replyText.trim() }),
+        }).catch(() => {});
       }
+      const db = await getAdminDb();
+      if (db) {
+        await db
+          .from('reviews')
+          .update({
+            owner_reply: replyText.trim(),
+            owner_replied_at: new Date().toISOString(),
+          })
+          .eq('id', reviewId);
+      }
+      setReplyingReviewId(null);
+      setReplyText('');
+      fetchReviews();
     } catch (e) {
       console.error('Failed to send reply', e);
     }
   };
 
   const handleDeleteReview = async (reviewId: string) => {
-    if (!window.confirm('Delete this customer review permanently?')) return;
     try {
-      const db = await getAdminDb();
-      if (!db) return;
-      const { error } = await db.from('reviews').delete().eq('id', reviewId);
-      if (!error) {
-        fetchReviews();
+      if (token) {
+        await fetch(`/api/reviews/${encodeURIComponent(reviewId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => {});
       }
+      const db = await getAdminDb();
+      if (db) {
+        await db.from('reviews').delete().eq('id', reviewId);
+      }
+      fetchReviews();
     } catch (e) {
       console.error('Failed to delete review', e);
     }
@@ -755,51 +1061,181 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const fetchCustomers = async () => {
     try {
       const db = await getAdminDb();
-      if (!db) return;
 
-      const [{ data: custRows }, { data: profRows }, { data: ordRows }] = await Promise.all([
-        db.from('customers').select('*').order('created_at', { ascending: false }),
-        db.from('customer_profiles').select('*').order('created_at', { ascending: false }),
-        db.from('orders').select('id, customer_email, customer_phone, final_total, order_status'),
+      const [custRes, profRes, ordRes, apiRes] = await Promise.allSettled([
+        db ? db.from('customers').select('*').order('created_at', { ascending: false }) : Promise.resolve({ data: [] }),
+        db ? db.from('customer_profiles').select('*').order('created_at', { ascending: false }) : Promise.resolve({ data: [] }),
+        db
+          ? db
+              .from('orders')
+              .select('id, customer_id, customer_name, customer_email, customer_phone, final_total, order_status, created_at')
+          : Promise.resolve({ data: [] }),
+        token
+          ? fetch('/api/admin/customers', {
+              headers: { Authorization: `Bearer ${token}` },
+            }).then((r) => (r.ok ? r.json() : []))
+          : Promise.resolve([]),
       ]);
 
-      const mergedMap = new Map<string, any>();
-      for (const row of [...(profRows || []), ...(custRows || [])]) {
-        const key = (row.email || row.id || '').toLowerCase().trim();
-        if (!key) continue;
-        const prev = mergedMap.get(key) || {};
-        mergedMap.set(key, {
+      const custRows = custRes.status === 'fulfilled' && Array.isArray(custRes.value?.data) ? custRes.value.data : [];
+      const profRows = profRes.status === 'fulfilled' && Array.isArray(profRes.value?.data) ? profRes.value.data : [];
+      const ordRows = ordRes.status === 'fulfilled' && Array.isArray(ordRes.value?.data) ? ordRes.value.data : [];
+      const apiRows = apiRes.status === 'fulfilled' && Array.isArray(apiRes.value) ? apiRes.value : [];
+
+      const mergedList: any[] = [];
+      const indexByKey = new Map<string, number>();
+
+      const pickNonEmpty = (nextVal: any, prevVal: any) => {
+        if (nextVal !== undefined && nextVal !== null && String(nextVal).trim() !== '') {
+          return nextVal;
+        }
+        return prevVal;
+      };
+
+      const pickBetterName = (nextName: any, prevName: any) => {
+        const n = String(nextName || '').trim();
+        const p = String(prevName || '').trim();
+        if (n && n !== 'Customer') return n;
+        if (p) return p;
+        return n || 'Customer';
+      };
+
+      const pickBetterEmail = (nextEmail: any, prevEmail: any) => {
+        const n = String(nextEmail || '').trim().toLowerCase();
+        const p = String(prevEmail || '').trim().toLowerCase();
+        if (n && !isSyntheticPhoneEmail(n)) return n;
+        if (p && !isSyntheticPhoneEmail(p)) return p;
+        return n || p;
+      };
+
+      const upsertMergedRow = (rawRow: any) => {
+        const cleanEmail = String(rawRow.email || '').trim().toLowerCase();
+        const cleanPhone = String(rawRow.phone || rawRow.whatsapp_number || rawRow.phone_number || '')
+          .replace(/\D/g, '')
+          .slice(-10);
+        const rawId = String(rawRow.id || '').trim();
+        const rawAuthId = String(rawRow.auth_user_id || rawRow.user_id || '').trim();
+
+        const candidateKeys: string[] = [];
+        if (rawId) candidateKeys.push(`id:${rawId}`);
+        if (rawAuthId) candidateKeys.push(`auth:${rawAuthId}`);
+        if (cleanPhone.length === 10) candidateKeys.push(`phone:${cleanPhone}`);
+        if (cleanEmail) candidateKeys.push(`email:${cleanEmail}`);
+        if (candidateKeys.length === 0) return;
+
+        let targetIdx: number | undefined;
+        for (const k of candidateKeys) {
+          if (indexByKey.has(k)) {
+            targetIdx = indexByKey.get(k);
+            break;
+          }
+        }
+
+        const prev = targetIdx !== undefined ? mergedList[targetIdx] : {};
+        const prevLastLoginMs = new Date(prev.last_login || prev.last_login_at || 0).getTime();
+        const nextLastLogin = rawRow.last_login || rawRow.last_login_at || rawRow.updated_at;
+        const nextLastLoginMs = new Date(nextLastLogin || 0).getTime();
+        const bestLastLogin =
+          nextLastLoginMs >= prevLastLoginMs
+            ? nextLastLogin || prev.last_login || prev.last_login_at
+            : prev.last_login || prev.last_login_at;
+
+        const mergedRecord = {
           ...prev,
-          ...row,
-          phone: row.phone || row.whatsapp_number || row.phone_number || prev.phone || '',
-          whatsapp_number: row.whatsapp_number || row.phone || row.phone_number || prev.whatsapp_number || '',
+          ...rawRow,
+          id: rawId || prev.id || rawAuthId || `cust_${cleanPhone || Date.now()}`,
+          auth_user_id: pickNonEmpty(rawRow.auth_user_id || rawRow.user_id, prev.auth_user_id),
+          full_name: pickBetterName(rawRow.full_name || rawRow.first_name, prev.full_name),
+          email: pickBetterEmail(cleanEmail, prev.email),
+          phone: cleanPhone || prev.phone || '',
+          whatsapp_number: cleanPhone || prev.whatsapp_number || '',
+          date_of_birth: pickNonEmpty(rawRow.date_of_birth, prev.date_of_birth) || '',
+          avatar_url: pickNonEmpty(rawRow.avatar_url || rawRow.profile_picture, prev.avatar_url),
+          account_status: (rawRow.account_status || prev.account_status || 'active') === 'inactive' ? 'inactive' : 'active',
+          registration_date: pickNonEmpty(prev.registration_date, rawRow.registration_date || rawRow.created_at),
+          created_at: pickNonEmpty(prev.created_at, rawRow.created_at || rawRow.registration_date),
+          last_login: bestLastLogin || pickNonEmpty(rawRow.created_at, prev.created_at),
+          last_login_at: bestLastLogin || pickNonEmpty(rawRow.created_at, prev.created_at),
+        };
+
+        if (targetIdx === undefined) {
+          targetIdx = mergedList.length;
+          mergedList.push(mergedRecord);
+        } else {
+          mergedList[targetIdx] = mergedRecord;
+        }
+
+        for (const k of candidateKeys) {
+          indexByKey.set(k, targetIdx);
+        }
+        if (mergedRecord.id) indexByKey.set(`id:${mergedRecord.id}`, targetIdx);
+        if (mergedRecord.auth_user_id) indexByKey.set(`auth:${mergedRecord.auth_user_id}`, targetIdx);
+        if (mergedRecord.email) indexByKey.set(`email:${String(mergedRecord.email).toLowerCase()}`, targetIdx);
+        const finalPhone = String(mergedRecord.phone || '').replace(/\D/g, '').slice(-10);
+        if (finalPhone.length === 10) indexByKey.set(`phone:${finalPhone}`, targetIdx);
+      };
+
+      for (const row of [...apiRows, ...profRows, ...custRows]) {
+        upsertMergedRow(row);
+      }
+
+      const ordersList = ordRows.length > 0 ? ordRows : orders;
+      for (const o of ordersList) {
+        const oEmail = (o.customer_email || '').toLowerCase().trim();
+        const oPhone = String(o.customer_phone || '').replace(/\D/g, '').slice(-10);
+        const hasEmail = oEmail && indexByKey.has(`email:${oEmail}`);
+        const hasPhone = oPhone.length === 10 && indexByKey.has(`phone:${oPhone}`);
+        const hasId = o.customer_id && indexByKey.has(`id:${o.customer_id}`);
+        if (hasEmail || hasPhone || hasId || (!oEmail && oPhone.length !== 10)) continue;
+        upsertMergedRow({
+          id: o.customer_id || `order_cust_${o.id}`,
+          full_name: o.customer_name || 'Customer',
+          email: oEmail,
+          phone: oPhone,
+          whatsapp_number: oPhone,
+          account_status: 'active',
+          registration_date: o.created_at,
+          created_at: o.created_at,
+          last_login: o.created_at,
+          last_login_at: o.created_at,
         });
       }
 
-      const ordersList = Array.isArray(ordRows) ? ordRows : [];
-      const enriched = Array.from(mergedMap.values()).map((c) => {
-        const cEmail = (c.email || '').toLowerCase().trim();
-        const cPhone = String(c.phone || c.whatsapp_number || '').replace(/\D/g, '').slice(-10);
-        const matchingOrders = ordersList.filter((o: any) => {
-          if (o.customer_id && o.customer_id === c.id) return true;
-          if (cEmail && o.customer_email && o.customer_email.toLowerCase().trim() === cEmail) return true;
-          if (cPhone && o.customer_phone && String(o.customer_phone).replace(/\D/g, '').slice(-10) === cPhone) {
-            return true;
-          }
-          return false;
+      const enriched = mergedList
+        .map((c) => {
+          const cEmail = (c.email || '').toLowerCase().trim();
+          const cPhone = String(c.phone || c.whatsapp_number || '').replace(/\D/g, '').slice(-10);
+          const matchingOrders = ordersList.filter((o: any) => {
+            if (o.customer_id && (o.customer_id === c.id || (c.auth_user_id && o.customer_id === c.auth_user_id))) {
+              return true;
+            }
+            if (cEmail && !isSyntheticPhoneEmail(cEmail) && o.customer_email && o.customer_email.toLowerCase().trim() === cEmail) {
+              return true;
+            }
+            if (cPhone.length === 10 && o.customer_phone && String(o.customer_phone).replace(/\D/g, '').slice(-10) === cPhone) {
+              return true;
+            }
+            return false;
+          });
+          const validOrders = matchingOrders.filter((o: any) => o.order_status !== 'cancelled');
+          const totalSpent = validOrders.reduce((sum: number, o: any) => sum + Number(o.final_total || 0), 0);
+          const bdayStatus = computeCustomerBirthdayStatus(c.date_of_birth) || c.birthday_status || null;
+          const daysUntil = bdayStatus?.daysUntilBirthday ?? computeDaysUntilNextBirthday(c.date_of_birth);
+          return {
+            ...c,
+            total_orders: Math.max(matchingOrders.length, Number(c.total_orders || 0)),
+            total_spent: matchingOrders.length > 0 ? totalSpent : Number(c.total_spent || 0),
+            birthday_status: bdayStatus,
+            days_until_birthday: daysUntil,
+            is_birthday_today: bdayStatus?.isToday ?? daysUntil === 0,
+            is_birthday_upcoming: bdayStatus?.isUpcoming3Days ?? (daysUntil !== null && daysUntil > 0 && daysUntil <= 3),
+          };
+        })
+        .sort((a, b) => {
+          const tA = new Date(a.registration_date || a.created_at || a.last_login || 0).getTime();
+          const tB = new Date(b.registration_date || b.created_at || b.last_login || 0).getTime();
+          return tB - tA;
         });
-        const validOrders = matchingOrders.filter((o: any) => o.order_status !== 'cancelled');
-        const totalSpent = validOrders.reduce((sum: number, o: any) => sum + Number(o.final_total || 0), 0);
-        const daysUntil = computeDaysUntilNextBirthday(c.date_of_birth);
-        return {
-          ...c,
-          total_orders: matchingOrders.length,
-          total_spent: totalSpent,
-          days_until_birthday: daysUntil,
-          is_birthday_today: daysUntil === 0,
-          is_birthday_upcoming: daysUntil !== null && daysUntil > 0 && daysUntil <= 7,
-        };
-      });
 
       setAdminCustomers(enriched);
 
@@ -835,7 +1271,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const couponList = Array.isArray(coupons) ? (coupons as BirthdayCoupon[]) : [];
       setBirthdayCoupons(couponList);
 
-      const allCusts = Array.isArray(custs) ? custs : [];
+      const allCusts = Array.isArray(custs) && custs.length > 0 ? custs : adminCustomers;
       let todaysBirthdays = 0;
       let upcomingBirthdays7d = 0;
       for (const c of allCusts) {
@@ -847,6 +1283,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setBirthdayStats({
         total_customers: allCusts.length,
         todays_birthdays: todaysBirthdays,
+        birthdays_today_count: todaysBirthdays,
         upcoming_birthdays_7d: upcomingBirthdays7d,
         active_coupons: couponList.filter((cp) => cp.status === 'active').length,
         redeemed_coupons: couponList.filter((cp) => cp.status === 'redeemed').length,
@@ -859,17 +1296,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const fetchNotifications = async () => {
     try {
       const db = await getAdminDb();
-      if (!db) return;
-      const { data, error } = await db
-        .from('customer_notifications')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(50);
+      const [supaRes, apiRes] = await Promise.allSettled([
+        db
+          ? db
+              .from('customer_notifications')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(50)
+          : Promise.resolve({ data: [] }),
+        token
+          ? fetch('/api/admin/notifications', {
+              headers: { Authorization: `Bearer ${token}` },
+            }).then((r) => (r.ok ? r.json() : { notifications: [] }))
+          : Promise.resolve({ notifications: [] }),
+      ]);
 
-      if (!error && Array.isArray(data)) {
-        setNotifications(data as AdminNotification[]);
-        setUnreadNotifCount(data.filter((n: any) => !n.is_read).length);
+      const supaList = supaRes.status === 'fulfilled' && Array.isArray(supaRes.value?.data) ? supaRes.value.data : [];
+      const apiList =
+        apiRes.status === 'fulfilled' && Array.isArray(apiRes.value?.notifications)
+          ? apiRes.value.notifications
+          : [];
+
+      const byId = new Map<string, AdminNotification>();
+      for (const n of [...apiList, ...supaList]) {
+        if (!n?.id) continue;
+        const prev = byId.get(n.id);
+        byId.set(n.id, prev ? { ...prev, ...n, is_read: Boolean(prev.is_read || n.is_read) } : (n as AdminNotification));
       }
+
+      const merged = Array.from(byId.values())
+        .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
+        .slice(0, 50);
+
+      setNotifications(merged);
+      setUnreadNotifCount(merged.filter((n) => !n.is_read).length);
     } catch (e) {
       console.warn('Failed to fetch notifications:', e);
     }
@@ -913,10 +1373,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const db = await getAdminDb();
       if (!db) throw new Error('Supabase is not configured.');
 
-      const { data: custs, error: custErr } = await db
+      const { data: custRows, error: custErr } = await db
         .from('customers')
-        .select('id, full_name, email, whatsapp_number, phone, date_of_birth');
-      if (custErr) throw new Error(custErr.message);
+        .select('*');
+      const custs = custErr ? adminCustomers.filter((c) => Boolean(c.date_of_birth)) : (custRows || []);
 
       const todayIso = formatISTDateYYYYMMDD(new Date().toISOString());
       const currentYear = Number(todayIso.slice(0, 4)) || new Date().getFullYear();
@@ -1081,21 +1541,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const targetCustomer = adminCustomers.find((c) => c.id === customerId) || { id: customerId };
       const db = await getAdminDb();
-      if (!db) return;
-      const { data: ordRows } = await db
-        .from('orders')
-        .select('*, items:order_items(*)')
-        .order('created_at', { ascending: false });
+      let ordRows: any[] = [];
+      if (db) {
+        const { data } = await db
+          .from('orders')
+          .select('*, items:order_items(*)')
+          .order('created_at', { ascending: false });
+        if (Array.isArray(data)) ordRows = data;
+      }
+      const sourceOrders = ordRows.length > 0 ? ordRows.map(normalizeOrderRecord) : orders;
 
       const cEmail = (targetCustomer.email || '').toLowerCase().trim();
       const cPhone = String(targetCustomer.phone || targetCustomer.whatsapp_number || '')
         .replace(/\D/g, '')
         .slice(-10);
 
-      const matched = (ordRows || []).filter((o: any) => {
-        if (o.customer_id && o.customer_id === customerId) return true;
-        if (cEmail && o.customer_email && o.customer_email.toLowerCase().trim() === cEmail) return true;
-        if (cPhone && o.customer_phone && String(o.customer_phone).replace(/\D/g, '').slice(-10) === cPhone) {
+      const matched = sourceOrders.filter((o: any) => {
+        if (o.customer_id && (o.customer_id === customerId || (targetCustomer.auth_user_id && o.customer_id === targetCustomer.auth_user_id))) {
+          return true;
+        }
+        if (cEmail && !isSyntheticPhoneEmail(cEmail) && o.customer_email && o.customer_email.toLowerCase().trim() === cEmail) {
+          return true;
+        }
+        if (cPhone.length === 10 && o.customer_phone && String(o.customer_phone).replace(/\D/g, '').slice(-10) === cPhone) {
           return true;
         }
         return false;
@@ -1103,7 +1571,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       setSelectedCustomerOrdersModal({
         customer: targetCustomer,
-        orders: matched.map(normalizeOrderRecord),
+        orders: matched,
       });
     } catch (e) {
       console.warn('Failed to fetch customer orders:', e);
@@ -1116,11 +1584,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setTogglingStatusForId(customerId);
     try {
       const db = await getAdminDb();
-      if (!db) return;
-      await Promise.all([
-        db.from('customers').update({ account_status: nextStatus }).eq('id', customerId),
-        db.from('customer_profiles').update({ account_status: nextStatus }).eq('id', customerId),
-      ]);
+      const target = adminCustomers.find((c) => c.id === customerId);
+      const ops: PromiseLike<any>[] = [];
+      if (db) {
+        ops.push(db.from('customers').update({ account_status: nextStatus }).eq('id', customerId));
+        ops.push(db.from('customer_profiles').update({ account_status: nextStatus }).eq('id', customerId));
+        if (target?.email) {
+          ops.push(db.from('customers').update({ account_status: nextStatus }).eq('email', target.email));
+          ops.push(db.from('customer_profiles').update({ account_status: nextStatus }).eq('email', target.email));
+        }
+      }
+      if (token) {
+        ops.push(
+          fetch(`/api/admin/customers/${encodeURIComponent(customerId)}/status`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ account_status: nextStatus }),
+          }).catch(() => {})
+        );
+      }
+      await Promise.allSettled(ops);
       setOfferSuccessToast(`Customer account marked ${nextStatus}.`);
       fetchCustomers();
       if (selectedCustomerOrdersModal?.customer?.id === customerId) {
@@ -1141,12 +1627,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsDeletingCustomer(true);
     try {
       const targetId = deleteCustomerConfirm.id;
+      const targetEmail = deleteCustomerConfirm.email;
       const db = await getAdminDb();
-      if (!db) return;
-      await Promise.all([
-        db.from('customers').delete().eq('id', targetId),
-        db.from('customer_profiles').delete().eq('id', targetId),
-      ]);
+      const ops: PromiseLike<any>[] = [];
+      if (db) {
+        ops.push(db.from('customers').delete().eq('id', targetId));
+        ops.push(db.from('customer_profiles').delete().eq('id', targetId));
+        if (targetEmail) {
+          ops.push(db.from('customers').delete().eq('email', targetEmail));
+          ops.push(db.from('customer_profiles').delete().eq('email', targetEmail));
+        }
+      }
+      if (token) {
+        ops.push(
+          fetch(`/api/admin/customers/${encodeURIComponent(targetId)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          }).catch(() => {})
+        );
+      }
+      await Promise.allSettled(ops);
       setOfferSuccessToast('Customer permanently deleted.');
       setDeleteCustomerConfirm(null);
       if (selectedCustomerOrdersModal?.customer?.id === targetId) {
@@ -1159,54 +1659,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } finally {
       setIsDeletingCustomer(false);
     }
-  };
-
-  const handleExportCustomersCSV = (customersList: any[]) => {
-    const headers = [
-      'Customer ID',
-      'Customer Name',
-      'Mobile Number',
-      'Date of Birth',
-      'Email Address',
-      'Registration Date',
-      'Registration Time',
-      'Last Login',
-      'Account Status',
-      'Total Orders',
-      'Total Spent (INR)',
-    ];
-
-    const rows = customersList.map((c) => {
-      const regTs = c.registration_date || c.created_at;
-      const lastTs = c.last_login || c.last_login_at;
-      const cleanPhone = String(c.phone || c.whatsapp_number || '').replace(/\D/g, '').slice(-10);
-      return [
-        c.auth_user_id || c.id || '',
-        c.full_name || '',
-        cleanPhone ? `+91 ${cleanPhone}` : '',
-        formatDobDDMMYYYY(c.date_of_birth),
-        c.email || '',
-        formatISTDateDDMMYYYY(regTs),
-        formatISTTime(regTs),
-        formatISTDateTime(lastTs),
-        (c.account_status || 'active') === 'inactive' ? 'Inactive' : 'Active',
-        c.total_orders || 0,
-        c.total_spent || 0,
-      ]
-        .map(escapeCsvCell)
-        .join(',');
-    });
-
-    const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `sri-sathya-sai-mess-customers-${formatISTDateYYYYMMDD(new Date().toISOString()) || 'export'}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
   };
 
   const handleSendManualBirthdayOffer = async (customerId: string) => {
@@ -1638,11 +2090,214 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  // Owner Promo Coupons: Fetch, Generate, Create, Toggle Status, Delete
+  const fetchPromoCoupons = async (showLoading = false) => {
+    if (showLoading) setLoadingPromoCoupons(true);
+    try {
+      if (token) {
+        const res = await fetch('/api/admin/promo-coupons', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data)) {
+            setPromoCoupons(data);
+            return;
+          }
+        }
+      }
+      const db = await getAdminDb();
+      if (db) {
+        const { data } = await db
+          .from('promo_coupons')
+          .select('*')
+          .order('created_at', { ascending: false });
+        if (Array.isArray(data)) {
+          setPromoCoupons(data as PromoCoupon[]);
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to fetch promo coupons:', err);
+    } finally {
+      if (showLoading) setLoadingPromoCoupons(false);
+    }
+  };
+
+  const openCreateCouponModal = () => {
+    const todayIst = formatISTDateYYYYMMDD(new Date().toISOString());
+    setCouponModalError(null);
+    setCouponForm({
+      code: '',
+      offer_type: 'percentage',
+      offer_amount: '',
+      valid_days: 7,
+      valid_from: todayIst,
+      min_order_value: '',
+      max_discount_cap: '',
+      max_uses: '',
+      description: '',
+    });
+    setIsCreateCouponModalOpen(true);
+  };
+
+  const calculatedExpiryYYYYMMDD = useMemo(
+    () => addDaysToYYYYMMDD(couponForm.valid_from, Math.max(1, Number(couponForm.valid_days) || 1)),
+    [couponForm.valid_from, couponForm.valid_days]
+  );
+
+  const calculatedStartBreakdown = useMemo(
+    () => parseDateBreakdown(couponForm.valid_from),
+    [couponForm.valid_from]
+  );
+
+  const calculatedExpiryBreakdown = useMemo(
+    () => parseDateBreakdown(calculatedExpiryYYYYMMDD),
+    [calculatedExpiryYYYYMMDD]
+  );
+
+  const handleCreatePromoCoupon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCouponModalError(null);
+
+    const cleanCode = couponForm.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (cleanCode.length < 2) {
+      setCouponModalError('Please enter a coupon code (at least 2 letters or numbers).');
+      return;
+    }
+
+    const parsedOffer = Number(couponForm.offer_amount);
+    if (!couponForm.offer_amount.trim() || !Number.isFinite(parsedOffer) || parsedOffer <= 0) {
+      setCouponModalError('Please enter how much offer to give in the offer blank.');
+      return;
+    }
+    if (couponForm.offer_type === 'percentage' && parsedOffer > 100) {
+      setCouponModalError('Percentage offer cannot exceed 100%.');
+      return;
+    }
+
+    const parsedDays = Math.round(Number(couponForm.valid_days));
+    if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 3650) {
+      setCouponModalError('Please select validity between 1 and 3650 days.');
+      return;
+    }
+
+    setCreatingCoupon(true);
+    try {
+      const res = await fetch('/api/admin/promo-coupons', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          code: cleanCode,
+          offer_type: couponForm.offer_type,
+          discount_value: parsedOffer,
+          valid_days: parsedDays,
+          valid_from: couponForm.valid_from,
+          min_order_value: couponForm.min_order_value ? Number(couponForm.min_order_value) : 0,
+          max_discount_cap:
+            couponForm.offer_type === 'percentage' && couponForm.max_discount_cap
+              ? Number(couponForm.max_discount_cap)
+              : 0,
+          max_uses: couponForm.max_uses ? Number(couponForm.max_uses) : null,
+          description: couponForm.description.trim(),
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        setCouponModalError(data?.error || 'Could not create coupon.');
+        return;
+      }
+
+      if (data?.coupon) {
+        setPromoCoupons((prev) => [data.coupon, ...prev.filter((c) => c.id !== data.coupon.id)]);
+      } else {
+        await fetchPromoCoupons(false);
+      }
+
+      setIsCreateCouponModalOpen(false);
+      setActiveTab('coupons');
+      setCouponActionToast({
+        type: 'success',
+        message: `Coupon ${cleanCode} created! Valid for ${parsedDays} days until ${calculatedExpiryBreakdown.fullFormatted}.`,
+      });
+      setTimeout(() => setCouponActionToast(null), 5000);
+    } catch (err: any) {
+      setCouponModalError(err?.message || 'Failed to create coupon.');
+    } finally {
+      setCreatingCoupon(false);
+    }
+  };
+
+  const handleTogglePromoCouponStatus = async (coupon: PromoCoupon) => {
+    const nextStatus = coupon.status === 'active' ? 'inactive' : 'active';
+    try {
+      const res = await fetch(`/api/admin/promo-coupons/${encodeURIComponent(coupon.id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.coupon) {
+        setPromoCoupons((prev) => prev.map((c) => (c.id === coupon.id ? data.coupon : c)));
+        setCouponActionToast({
+          type: 'success',
+          message: `Coupon ${coupon.code} marked ${data.coupon.status}.`,
+        });
+        setTimeout(() => setCouponActionToast(null), 3500);
+      }
+    } catch (err) {
+      console.warn('Failed to toggle coupon status:', err);
+    }
+  };
+
+  const handleConfirmDeleteCoupon = async () => {
+    if (!deletingCouponConfirm) return;
+    setIsDeletingCoupon(true);
+    try {
+      const res = await fetch(
+        `/api/admin/promo-coupons/${encodeURIComponent(deletingCouponConfirm.id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (res.ok) {
+        const deletedCode = deletingCouponConfirm.code;
+        setPromoCoupons((prev) => prev.filter((c) => c.id !== deletingCouponConfirm.id));
+        setDeletingCouponConfirm(null);
+        setCouponActionToast({
+          type: 'success',
+          message: `Coupon ${deletedCode} deleted permanently.`,
+        });
+        setTimeout(() => setCouponActionToast(null), 4000);
+      }
+    } catch (err) {
+      console.warn('Failed to delete coupon:', err);
+    } finally {
+      setIsDeletingCoupon(false);
+    }
+  };
+
+  const handleCopyCouponCode = (code: string) => {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(code);
+      setCopiedCouponCode(code);
+      setTimeout(() => setCopiedCouponCode(null), 2000);
+    }
+  };
+
   useEffect(() => {
     fetchDashboardData(true);
     fetchReviews();
     fetchCustomers();
     fetchBirthdayData();
+    fetchPromoCoupons(true);
     fetchBirthdayReminders();
     fetchNotifications();
     fetchApiSettings();
@@ -1660,6 +2315,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       fetchReviews();
       fetchCustomers();
       fetchBirthdayData();
+      fetchPromoCoupons(false);
       fetchBirthdayReminders();
       fetchNotifications();
     }, 15000);
@@ -1668,55 +2324,82 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Supabase Realtime listener on customer_profiles, customers & customer_notifications
   useEffect(() => {
-    if (!token || !supabase) return;
-    try {
-      const channel = supabase
-        .channel('admin-customer-management-realtime')
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'customer_profiles' },
-          () => {
-            fetchCustomersRef.current();
-          }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'customers' },
-          () => {
-            fetchCustomersRef.current();
-          }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'customer_notifications' },
-          (payload: any) => {
-            fetchNotificationsRef.current?.();
-            if (payload?.eventType === 'INSERT' && payload?.new?.type === 'new_customer') {
-              setNewCustomerAlert({
-                customerId: payload.new.customer_id || '',
-                fullName: payload.new.customer_name || 'New Customer',
-                email: payload.new.customer_email || '',
-                phone: payload.new.customer_phone || '',
-                registrationDate: payload.new.registration_date || payload.new.created_at,
-              });
+    if (!token) return;
+    let isMounted = true;
+    let channel: any = null;
+
+    const setupCustomerRealtime = async () => {
+      const db = await getAdminDb();
+      if (!db || !isMounted) return;
+      try {
+        channel = db
+          .channel('admin-customer-management-realtime')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'customer_profiles' },
+            () => {
+              fetchCustomersRef.current();
             }
-          }
-        )
-        .subscribe();
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'customers' },
+            () => {
+              fetchCustomersRef.current();
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'customer_notifications' },
+            (payload: any) => {
+              fetchNotificationsRef.current?.();
+              if (payload?.eventType === 'INSERT' && payload?.new?.type === 'new_customer') {
+                setNewCustomerAlert({
+                  customerId: payload.new.customer_id || '',
+                  fullName: payload.new.customer_name || 'New Customer',
+                  email: payload.new.customer_email || '',
+                  phone: payload.new.customer_phone || '',
+                  registrationDate: payload.new.registration_date || payload.new.created_at,
+                });
+              }
+            }
+          )
+          .subscribe();
+      } catch {
+        // ignore realtime note
+      }
+    };
 
-      return () => {
-        if (supabase) supabase.removeChannel(channel);
-      };
-    } catch {
-      return undefined;
-    }
-  }, [token]);
+    setupCustomerRealtime();
 
-  // Update Order Status Handler (Direct Supabase update)
+    return () => {
+      isMounted = false;
+      if (channel) {
+        getAdminDb().then((db) => {
+          if (db && channel) db.removeChannel(channel);
+        });
+      }
+    };
+  }, [token, getAdminDb]);
+
+  useEffect(() => {
+    setOrderStatusFeedback(null);
+  }, [selectedOrder?.id]);
+
+  // Update Order Status Handler (Verified hybrid Supabase + server persistence)
   const handleUpdateOrderStatus = async (orderId: string, newStatus: OrderStatus) => {
+    setIsUpdatingOrderStatus(true);
+    setOrderStatusFeedback(null);
     try {
-      const ok = await updateOrderStatus(orderId, newStatus);
-      if (ok) {
+      const targetOrder =
+        orders.find((o) => o.id === orderId) ||
+        (selectedOrder?.id === orderId ? selectedOrder : null);
+      const res = await updateOrderStatusDetailed(
+        orderId,
+        newStatus,
+        targetOrder?.order_number
+      );
+      if (res.ok) {
         const now = new Date().toISOString();
         setOrders((prev) =>
           prev.map((o) =>
@@ -1728,10 +2411,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             prev ? { ...prev, order_status: newStatus, updated_at: now } : prev
           );
         }
+        setOrderStatusFeedback({
+          type: 'success',
+          message: `Order status updated to "${newStatus.replace(/_/g, ' ')}" — customer view synced.`,
+        });
         fetchDashboardData(false);
+      } else {
+        setOrderStatusFeedback({
+          type: 'error',
+          message: res.error || 'Could not update order status in database.',
+        });
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to update status', e);
+      setOrderStatusFeedback({
+        type: 'error',
+        message: e?.message || 'Failed to update order status.',
+      });
+    } finally {
+      setIsUpdatingOrderStatus(false);
     }
   };
 
@@ -1741,24 +2439,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     newPaymentStatus: 'pending' | 'paid' | 'failed' | 'refunded'
   ) => {
     try {
-      const db = await getAdminDb();
-      if (!db) return;
-      const now = new Date().toISOString();
-      const verifiedAt = newPaymentStatus === 'paid' ? now : undefined;
-      const updatePayload: Record<string, any> = {
-        payment_status: newPaymentStatus,
-        updated_at: now,
-        ...(verifiedAt ? { payment_verified_at: verifiedAt } : {}),
-      };
+      const targetOrder =
+        orders.find((o) => o.id === orderId) ||
+        (selectedOrder?.id === orderId ? selectedOrder : null);
+      const res = await updateOrderPaymentStatusDetailed(
+        orderId,
+        newPaymentStatus,
+        targetOrder?.order_number
+      );
 
-      let { error } = await db.from('orders').update(updatePayload).eq('id', orderId);
-      if (error && /payment_verified_at/i.test(String(error.message || ''))) {
-        delete updatePayload.payment_verified_at;
-        const retry = await db.from('orders').update(updatePayload).eq('id', orderId);
-        error = retry.error;
-      }
-
-      if (!error) {
+      if (res.ok) {
+        const now = new Date().toISOString();
+        const verifiedAt = newPaymentStatus === 'paid' ? now : undefined;
         setOrders((prev) =>
           prev.map((o) =>
             o.id === orderId
@@ -1881,79 +2573,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // Financial Record-keeping: Download Last 30 Days Orders as CSV client-side
-  const handleExportOrdersCSV = async () => {
-    setIsExportingCSV(true);
-    setCsvExportError(null);
-    try {
-      const thirtyDaysAgo = Date.now() - 30 * 86400000;
-      const recentOrders = orders.filter((o) => {
-        const ts = Date.parse(o.created_at || '');
-        return Number.isFinite(ts) ? ts >= thirtyDaysAgo : true;
-      });
-
-      const headers = [
-        'Order Number',
-        'Date (IST)',
-        'Time (IST)',
-        'Customer Name',
-        'Phone',
-        'Email',
-        'Delivery Address',
-        'Distance (KM)',
-        'Items',
-        'Subtotal (INR)',
-        'Delivery Fee (INR)',
-        'Discount (INR)',
-        'Final Total (INR)',
-        'Payment Method',
-        'Payment Status',
-        'Razorpay Payment ID',
-        'Razorpay Order ID',
-        'Order Status',
-      ];
-
-      const rows = recentOrders.map((o) => [
-        o.order_number,
-        formatISTDateDDMMYYYY(o.created_at),
-        formatISTTime(o.created_at),
-        o.customer_name,
-        o.customer_phone,
-        o.customer_email || '',
-        o.delivery_address,
-        o.distance_km ?? '',
-        (o.items || []).map((i) => `${i.item_name} x${i.quantity}`).join('; '),
-        o.subtotal,
-        o.delivery_fee,
-        o.discount_amount ?? 0,
-        o.final_total,
-        o.payment_method,
-        o.payment_status,
-        o.razorpay_payment_id || '',
-        o.razorpay_order_id || '',
-        o.order_status,
-      ].map(escapeCsvCell).join(','));
-
-      const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `sri-sathya-sai-mess-orders-last-30-days-${statusData?.today_ist || formatISTDateYYYYMMDD(new Date().toISOString()) || 'export'}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.URL.revokeObjectURL(url);
-    } catch (err: any) {
-      setCsvExportError(err.message || 'Failed to download CSV');
-      setTimeout(() => setCsvExportError(null), 4000);
-    } finally {
-      setIsExportingCSV(false);
-    }
-  };
-
-  // Filtered Orders
+  // Filtered Orders (new orders from now onwards only)
   const filteredOrders = orders.filter((o) => {
+    if (!isOrderFromSalesStart(o.created_at)) return false;
     if (statusFilter !== 'all' && o.order_status !== statusFilter) return false;
     if (paymentStatusFilter !== 'all' && o.payment_status !== paymentStatusFilter) return false;
     if (paymentMethodFilter !== 'all' && o.payment_method !== paymentMethodFilter) return false;
@@ -2091,7 +2713,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <div className="mt-1.5 space-y-0.5 text-[11px] text-stone-200 bg-stone-950/70 border border-stone-800 rounded-lg p-2">
                             <div><span className="text-stone-400">Customer Name:</span> <strong className="text-white">{notif.customer_name || '—'}</strong></div>
                             <div><span className="text-stone-400">Mobile Number:</span> <span className="font-mono">{notif.customer_phone || '—'}</span></div>
-                            <div><span className="text-stone-400">Email:</span> <span className="font-mono text-emerald-300 break-all">{notif.customer_email || '—'}</span></div>
                             <div><span className="text-stone-400">Registration Date:</span> <span className="font-mono">{formatISTDateDDMMYYYY(notif.registration_date || notif.created_at)}</span></div>
                             <div><span className="text-stone-400">Registration Time:</span> <span className="font-mono">{formatISTTime(notif.registration_date || notif.created_at)}</span></div>
                           </div>
@@ -2168,18 +2789,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
 
-          {/* Download Last 30 Days Orders CSV */}
-          <button
-            onClick={handleExportOrdersCSV}
-            disabled={isExportingCSV}
-            className="p-1.5 sm:px-3 sm:py-2 rounded-lg bg-stone-800 hover:bg-stone-700 active:scale-95 border border-stone-700 text-stone-200 text-[11px] sm:text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-            title="Download financial orders report for last 30 days as CSV"
-          >
-            <Download className={`w-3.5 h-3.5 shrink-0 ${isExportingCSV ? 'animate-bounce text-amber-400' : ''}`} />
-            <span className="hidden sm:inline">{isExportingCSV ? 'Exporting...' : 'Download CSV'}</span>
-          </button>
-
-          {/* Exit to Website (Right next to Download button) */}
+          {/* Exit to Website */}
           <button
             onClick={onClose}
             className="px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] active:scale-95 text-white text-[11px] sm:text-xs font-bold transition-all cursor-pointer shadow-xs shrink-0 whitespace-nowrap flex items-center gap-1"
@@ -2203,9 +2813,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           >
             <Package className="w-4 h-4 text-[#F4D9A0]" />
             <span>Kitchen Orders</span>
-            {stats.new_orders > 0 && (
+            {liveSalesStats.new_orders > 0 && (
               <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-red-600 text-white animate-pulse">
-                {stats.new_orders} NEW
+                {liveSalesStats.new_orders} NEW
               </span>
             )}
           </button>
@@ -2241,9 +2851,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           >
             <Users className="w-4 h-4 text-[#F4D9A0]" />
             <span>Customer Management ({adminCustomers.length})</span>
-            {birthdayStats?.birthdays_today_count > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#C8792C] text-white animate-bounce">
-                🎂 {birthdayStats.birthdays_today_count} Today
+            {(() => {
+              const todayCount =
+                adminCustomers.filter((c) => c.birthday_status?.isToday).length ||
+                birthdayStats?.birthdays_today_count ||
+                0;
+              return todayCount > 0 ? (
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#C8792C] text-white animate-bounce">
+                  🎂 {todayCount} Today
+                </span>
+              ) : null;
+            })()}
+          </button>
+
+          <button
+            onClick={() => setActiveTab('coupons')}
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap ${
+              activeTab === 'coupons'
+                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
+                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+            }`}
+          >
+            <Ticket className="w-4 h-4 text-[#F4D9A0]" />
+            <span>Coupons</span>
+            {promoCoupons.filter((c) => c.status === 'active').length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-emerald-600 text-white">
+                {promoCoupons.filter((c) => c.status === 'active').length}
               </span>
             )}
           </button>
@@ -2276,7 +2909,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </button>
 
           <button
-            onClick={() => setActiveTab('stats')}
+            onClick={() => {
+              const todayStr = formatISTDateYYYYMMDD(new Date().toISOString());
+              setSalesViewMode('today');
+              setSelectedSalesDate(todayStr);
+              setSelectedSalesMonth(todayStr.slice(0, 7));
+              setActiveTab('stats');
+            }}
             className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
               activeTab === 'stats'
                 ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
@@ -2285,52 +2924,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           >
             <TrendingUp className="w-4 h-4 text-[#F4D9A0]" />
             <span>Sales & Stats</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('reviews')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
-              activeTab === 'reviews'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
-            }`}
-          >
-            <Star className="w-4 h-4 text-[#F4D9A0]" />
-            <span>Customer Reviews ({reviews.length})</span>
-            {reviewsStats.pending > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#C8792C] text-white">
-                {reviewsStats.pending}
-              </span>
-            )}
-          </button>
-
-          <button
-            onClick={() => {
-              setActiveTab('delivery-settings');
-              fetchAdminLocations();
-              fetchDeliveryPricing();
-              fetchRestaurantOriginConfig();
-            }}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap ${
-              activeTab === 'delivery-settings'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
-            }`}
-          >
-            <MapPin className="w-4 h-4 text-[#F4D9A0]" />
-            <span>Delivery Settings</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('api-settings')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
-              activeTab === 'api-settings'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
-            }`}
-          >
-            <KeyRound className="w-4 h-4 text-[#F4D9A0]" />
-            <span>API Settings</span>
           </button>
 
           <button
@@ -2371,17 +2964,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {systemConfig?.razorpay_configured ? 'Razorpay Live' : 'Razorpay Sandbox'}
             </span>
           </div>
-          <button
-            onClick={async () => {
-              await logout();
-              onClose();
-            }}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-stone-900 border border-stone-700 hover:border-red-600/60 text-stone-300 hover:text-red-400 text-xs font-semibold transition-colors cursor-pointer ml-1"
-            title="Log Out of Owner Portal"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Logout</span>
-          </button>
         </div>
       </div>
 
@@ -2400,7 +2982,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-0.5 text-emerald-100">
                   <div><span className="text-emerald-300/80">Customer Name:</span> <strong className="text-white">{newCustomerAlert.fullName}</strong></div>
                   <div><span className="text-emerald-300/80">Mobile Number:</span> <span className="font-mono">{newCustomerAlert.phone || '—'}</span></div>
-                  <div><span className="text-emerald-300/80">Email:</span> <span className="font-mono break-all">{newCustomerAlert.email}</span></div>
                   <div>
                     <span className="text-emerald-300/80">Registration Date:</span>{' '}
                     <span className="font-mono">{formatISTDateDDMMYYYY(newCustomerAlert.registrationDate)}</span>
@@ -2451,7 +3032,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <h3 className="font-bold text-sm text-white">Restaurant Closed for Today ({statusData?.today_ist || 'IST'})</h3>
                 </div>
                 <p className="text-xs text-red-200 mt-0.5">
-                  Online ordering is currently suspended across the customer website. The restaurant will automatically reset and reopen tomorrow at 00:00 IST.
+                  Online ordering is currently suspended across the customer website. It will stay closed until you click "Reopen Today".
                 </p>
               </div>
             </div>
@@ -2488,46 +3069,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {csvExportError && (
-          <div className="p-3 bg-red-950/80 border border-red-600 rounded-xl text-xs text-red-200 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-              <span>{csvExportError}</span>
-            </div>
-            <button onClick={() => setCsvExportError(null)} className="text-red-400 hover:text-white cursor-pointer">✕</button>
-          </div>
-        )}
-
         {/* KPI Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           <div className="p-3.5 bg-stone-950 rounded-xl border border-stone-800">
             <span className="text-[10px] uppercase font-bold text-stone-400 block">Total Orders</span>
-            <span className="text-xl font-bold text-white tabular-nums">{stats.total_orders}</span>
+            <span className="text-xl font-bold text-white tabular-nums">{liveSalesStats.total_orders}</span>
           </div>
 
           <div className="p-3.5 bg-red-950/40 rounded-xl border border-red-800/60">
             <span className="text-[10px] uppercase font-bold text-red-400 block">New Orders</span>
-            <span className="text-xl font-bold text-red-200 tabular-nums">{stats.new_orders}</span>
+            <span className="text-xl font-bold text-red-200 tabular-nums">{liveSalesStats.new_orders}</span>
           </div>
 
           <div className="p-3.5 bg-amber-950/40 rounded-xl border border-amber-800/60">
             <span className="text-[10px] uppercase font-bold text-amber-400 block">Preparing</span>
-            <span className="text-xl font-bold text-amber-200 tabular-nums">{stats.preparing_orders}</span>
+            <span className="text-xl font-bold text-amber-200 tabular-nums">{liveSalesStats.preparing_orders}</span>
           </div>
 
           <div className="p-3.5 bg-blue-950/40 rounded-xl border border-blue-800/60">
             <span className="text-[10px] uppercase font-bold text-blue-400 block">Out for Delivery</span>
-            <span className="text-xl font-bold text-blue-200 tabular-nums">{stats.out_for_delivery_orders}</span>
+            <span className="text-xl font-bold text-blue-200 tabular-nums">{liveSalesStats.out_for_delivery_orders}</span>
           </div>
 
           <div className="p-3.5 bg-emerald-950/40 rounded-xl border border-emerald-800/60">
             <span className="text-[10px] uppercase font-bold text-emerald-400 block">Delivered</span>
-            <span className="text-xl font-bold text-emerald-200 tabular-nums">{stats.completed_orders}</span>
+            <span className="text-xl font-bold text-emerald-200 tabular-nums">{liveSalesStats.completed_orders}</span>
           </div>
 
           <div className="p-3.5 bg-stone-950 rounded-xl border border-stone-800">
             <span className="text-[10px] uppercase font-bold text-amber-400 block">Total Sales</span>
-            <span className="text-xl font-bold text-amber-300 tabular-nums">₹{stats.total_sales}</span>
+            <span className="text-xl font-bold text-amber-300 tabular-nums">₹{liveSalesStats.total_sales}</span>
           </div>
         </div>
 
@@ -2640,15 +3211,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   >
                     <MapPin className="w-3.5 h-3.5" />
                     <span>Delivery Pricing Slabs</span>
-                  </button>
-                  <button
-                    onClick={handleExportOrdersCSV}
-                    disabled={isExportingCSV}
-                    className="px-3 py-1 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-200 border border-stone-700 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
-                    title="Download financial orders report for last 30 days as CSV"
-                  >
-                    <Download className={`w-3.5 h-3.5 ${isExportingCSV ? 'animate-bounce text-amber-400' : ''}`} />
-                    <span>{isExportingCSV ? 'Generating CSV...' : 'Export Last 30 Days (CSV)'}</span>
                   </button>
                 </div>
               </div>
@@ -2961,7 +3523,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <table className="w-full text-left text-xs text-stone-300">
                   <thead className="bg-stone-900 border-b border-stone-800 text-[11px] uppercase tracking-wider text-stone-400">
                     <tr>
-                      <th className="py-3 px-4 font-semibold">Order ID</th>
+                      <th className="py-3 px-4 font-semibold">Order ID &amp; Date / Time</th>
                       <th className="py-3 px-4 font-semibold">Customer</th>
                       <th className="py-3 px-4 font-semibold">Delivery GPS &amp; Distance</th>
                       <th className="py-3 px-4 font-semibold">Ordered Items</th>
@@ -2986,15 +3548,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             ord.order_status === 'new' ? 'bg-red-950/20' : ''
                           }`}
                         >
-                          <td className="py-3.5 px-4 font-mono font-bold text-amber-400 whitespace-nowrap">
-                            #{ord.order_number}
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <span className="font-mono font-bold text-amber-400 block">
+                              #{ord.order_number}
+                            </span>
+                            <span className="text-[11px] text-stone-300 font-medium block mt-0.5 tabular-nums">
+                              {formatISTDate(ord.created_at)} ({formatISTDateDDMMYYYY(ord.created_at)})
+                            </span>
+                            <span className="text-[11px] text-amber-200/90 font-mono block tabular-nums">
+                              {formatISTTime(ord.created_at)}
+                            </span>
                           </td>
                           <td className="py-3.5 px-4">
                             <span className="font-bold text-white block">{ord.customer_name}</span>
                             <span className="text-stone-400 text-[11px] tabular-nums block">
                               {ord.customer_phone}
                             </span>
-                            {ord.customer_email && (
+                            {ord.customer_email && !isSyntheticPhoneEmail(ord.customer_email) && (
                               <span className="text-stone-500 text-[10px] font-mono block truncate max-w-[180px]" title={ord.customer_email}>
                                 {ord.customer_email}
                               </span>
@@ -3112,12 +3682,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase tracking-wider ${
                                 ord.order_status === 'new'
                                   ? 'bg-red-500/20 text-red-400 border border-red-500/30'
+                                  : ord.order_status === 'confirmed'
+                                  ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
                                   : ord.order_status === 'preparing'
                                   ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
                                   : ord.order_status === 'out_for_delivery'
                                   ? 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
                                   : ord.order_status === 'delivered'
                                   ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                  : ord.order_status === 'cancelled'
+                                  ? 'bg-red-950/60 text-red-300 border border-red-800'
                                   : 'bg-stone-800 text-stone-400'
                               }`}
                             >
@@ -3173,38 +3747,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             )}
-
-            {/* Supabase Permanent Database Connection Strip */}
-            <div className="p-3.5 bg-stone-950 rounded-xl border border-amber-500/30 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs shadow-xs">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 shrink-0">
-                  <Database className="w-4 h-4" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-white text-xs">Supabase Cloud Database</span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-700 flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                      Live Synchronization Active
-                    </span>
-                  </div>
-                  <span className="text-[11px] text-stone-400">
-                    Project: <code className="text-amber-400 font-mono font-semibold">VITE_SUPABASE_URL</code> · Table: <code className="text-stone-300 font-mono font-semibold">food_items</code> ({foodItems.length} dishes permanently saved)
-                  </span>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsSchemaModalOpen(true)}
-                  className="px-3 py-1.5 bg-stone-900 hover:bg-stone-850 text-amber-400 hover:text-amber-300 rounded-lg border border-stone-800 text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer"
-                  title="View the ideal Supabase SQL code, schema, and RLS policies"
-                >
-                  <FileCode className="w-3.5 h-3.5" />
-                  <span>Supabase SQL & RLS Schema</span>
-                </button>
-              </div>
-            </div>
 
             <div className="p-4 bg-stone-950 rounded-xl border border-stone-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div>
@@ -3332,125 +3874,307 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* ------------------------------------------------------------- */}
         {activeTab === 'stats' && (
           <div className="space-y-6">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-2">
-                <span className="text-xs uppercase font-bold text-stone-400">Today's Revenue</span>
-                <span className="text-3xl font-bold text-amber-400 tabular-nums block">
-                  ₹{stats.today_sales}
-                </span>
-                <span className="text-xs text-stone-500">
-                  From {stats.today_orders_count} orders placed today
-                </span>
-              </div>
+            {/* Sales View Toolbar: Today's Sales (First), Calendar Date Picker, Month Sales */}
+            <div className="p-4 sm:p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-sm sm:text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                    <TrendingUp className="w-4 h-4 text-amber-400" />
+                    <span>
+                      {salesViewMode === 'today'
+                        ? `Today's Sales (${todayIstLabel})`
+                        : salesViewMode === 'date'
+                        ? `Sales on ${selectedDateLabel}`
+                        : `Month Sales (${selectedMonthLabel})`}
+                    </span>
+                  </h4>
+                  <p className="text-[11px] text-stone-400 mt-0.5">
+                    Counting new orders from now onwards only (IST)
+                  </p>
+                </div>
 
-              <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-2">
-                <span className="text-xs uppercase font-bold text-stone-400">All-Time Revenue</span>
-                <span className="text-3xl font-bold text-white tabular-nums block">
-                  ₹{stats.total_sales}
-                </span>
-                <span className="text-xs text-stone-500">Across {stats.total_orders} total orders</span>
-              </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Today's Sales Button */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSalesViewMode('today');
+                      setSelectedSalesDate(todayIstYYYYMMDD);
+                    }}
+                    className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      salesViewMode === 'today'
+                        ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
+                        : 'bg-stone-900 hover:bg-stone-800 text-stone-300 border border-stone-700'
+                    }`}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Today&apos;s Sales</span>
+                  </button>
 
-              <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-2">
-                <span className="text-xs uppercase font-bold text-stone-400">Fulfillment Rate</span>
-                <span className="text-3xl font-bold text-emerald-400 tabular-nums block">
-                  {stats.total_orders > 0
-                    ? `${Math.round((stats.completed_orders / stats.total_orders) * 100)}%`
-                    : '100%'}
-                </span>
-                <span className="text-xs text-stone-500">
-                  {stats.completed_orders} orders delivered successfully
-                </span>
-              </div>
-            </div>
-
-            {/* Quick breakdown list */}
-            <div className="p-6 bg-stone-950 rounded-xl border border-stone-800 space-y-4">
-              <h4 className="text-sm font-bold text-white uppercase tracking-wider">
-                Order Lifecycle Distribution
-              </h4>
-              <div className="space-y-3 text-xs">
-                {[
-                  { label: 'New Unconfirmed Orders', count: stats.new_orders, color: 'bg-red-500' },
-                  { label: 'Confirmed by Kitchen', count: stats.confirmed_orders, color: 'bg-amber-500' },
-                  { label: 'Currently Preparing', count: stats.preparing_orders, color: 'bg-amber-400' },
-                  { label: 'Out for Delivery', count: stats.out_for_delivery_orders, color: 'bg-blue-500' },
-                  { label: 'Completed & Delivered', count: stats.completed_orders, color: 'bg-emerald-500' },
-                  { label: 'Cancelled / Rejected', count: stats.cancelled_orders, color: 'bg-stone-500' },
-                ].map((row, idx) => (
-                  <div key={idx} className="space-y-1">
-                    <div className="flex justify-between text-stone-300">
-                      <span>{row.label}</span>
-                      <span className="font-bold tabular-nums text-white">{row.count} orders</span>
-                    </div>
-                    <div className="h-2 w-full bg-stone-800 rounded-full overflow-hidden">
-                      <div
-                        className={`h-full ${row.color}`}
-                        style={{
-                          width: `${
-                            stats.total_orders > 0
-                              ? Math.max(4, (row.count / stats.total_orders) * 100)
-                              : 0
-                          }%`,
-                        }}
-                      />
-                    </div>
+                  {/* Calendar Date Picker Button */}
+                  <div
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-2 transition-colors border ${
+                      salesViewMode === 'date'
+                        ? 'bg-[#C8792C] text-white border-[#F4D9A0]/50 shadow-sm'
+                        : 'bg-stone-900 hover:bg-stone-800 text-stone-200 border-stone-700'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSalesViewMode('date');
+                        try {
+                          (salesDateInputRef.current as any)?.showPicker?.();
+                        } catch {
+                          // fallback focus
+                        }
+                        salesDateInputRef.current?.focus();
+                      }}
+                      className="flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Calendar className="w-3.5 h-3.5 text-[#F4D9A0]" />
+                      <span>Calendar</span>
+                    </button>
+                    <input
+                      ref={salesDateInputRef}
+                      type="date"
+                      value={selectedSalesDate}
+                      max={todayIstYYYYMMDD}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setSelectedSalesDate(e.target.value);
+                          setSalesViewMode('date');
+                        }
+                      }}
+                      aria-label="Choose date to view orders"
+                      className="bg-stone-950/70 text-white text-[11px] font-semibold px-2 py-1 rounded border border-stone-700/80 focus:outline-none focus:border-amber-400 cursor-pointer [color-scheme:dark]"
+                    />
                   </div>
-                ))}
+
+                  {/* Month Sales Button & Month Picker */}
+                  <div
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-2 transition-colors border ${
+                      salesViewMode === 'month'
+                        ? 'bg-[#C8792C] text-white border-[#F4D9A0]/50 shadow-sm'
+                        : 'bg-stone-900 hover:bg-stone-800 text-stone-200 border-stone-700'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSalesViewMode('month');
+                        try {
+                          (salesMonthInputRef.current as any)?.showPicker?.();
+                        } catch {
+                          // fallback focus
+                        }
+                        salesMonthInputRef.current?.focus();
+                      }}
+                      className="flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <TrendingUp className="w-3.5 h-3.5 text-[#F4D9A0]" />
+                      <span>Month Sales</span>
+                    </button>
+                    <input
+                      ref={salesMonthInputRef}
+                      type="month"
+                      value={selectedSalesMonth}
+                      max={todayIstYYYYMMDD.slice(0, 7)}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setSelectedSalesMonth(e.target.value);
+                          setSalesViewMode('month');
+                        }
+                      }}
+                      aria-label="Choose month to view sales orders"
+                      className="bg-stone-950/70 text-white text-[11px] font-semibold px-2 py-1 rounded border border-stone-700/80 focus:outline-none focus:border-amber-400 cursor-pointer [color-scheme:dark]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Active Selection KPI Cards (Revenue, Total Orders, Pending, Delivered, Cancelled) */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                <div className="col-span-2 sm:col-span-1 p-4 bg-gradient-to-br from-amber-950/60 to-stone-900 rounded-xl border border-amber-600/60 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-amber-300 block">
+                    {salesViewMode === 'month'
+                      ? 'Month Sales'
+                      : salesViewMode === 'date'
+                      ? 'Date Sales'
+                      : "Today's Sales"}
+                  </span>
+                  <span className="text-2xl font-bold text-amber-300 tabular-nums block">
+                    ₹{activeSalesSummary.revenue}
+                  </span>
+                  <span className="text-[11px] text-amber-200/70 block">
+                    {salesViewMode === 'month'
+                      ? selectedMonthLabel
+                      : salesViewMode === 'date'
+                      ? selectedDateLabel
+                      : todayIstLabel}
+                  </span>
+                </div>
+
+                <div className="p-4 bg-stone-900 rounded-xl border border-stone-700/80 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-stone-400 block">
+                    {salesViewMode === 'today' ? 'Today Total Orders' : 'Total Orders'}
+                  </span>
+                  <span className="text-2xl font-bold text-white tabular-nums block">
+                    {activeSalesSummary.total}
+                  </span>
+                  <span className="text-[11px] text-stone-400 block">
+                    {salesViewMode === 'month'
+                      ? `Month orders (${liveSalesStats.month_orders_count} countable)`
+                      : 'Orders placed'}
+                  </span>
+                </div>
+
+                <div className="p-4 bg-amber-950/35 rounded-xl border border-amber-700/50 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-amber-300 block">
+                    Pending
+                  </span>
+                  <span className="text-2xl font-bold text-amber-200 tabular-nums block">
+                    {activeSalesSummary.pending}
+                  </span>
+                  <span className="text-[11px] text-amber-300/70 block">
+                    Active / in progress
+                  </span>
+                </div>
+
+                <div className="p-4 bg-emerald-950/35 rounded-xl border border-emerald-700/50 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-emerald-300 block">
+                    Delivered
+                  </span>
+                  <span className="text-2xl font-bold text-emerald-200 tabular-nums block">
+                    {activeSalesSummary.delivered}
+                  </span>
+                  <span className="text-[11px] text-emerald-300/70 block">
+                    Completed orders
+                  </span>
+                </div>
+
+                <div className="p-4 bg-red-950/35 rounded-xl border border-red-700/50 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-red-300 block">
+                    Cancelled
+                  </span>
+                  <span className="text-2xl font-bold text-red-200 tabular-nums block">
+                    {activeSalesSummary.cancelled}
+                  </span>
+                  <span className="text-[11px] text-red-300/70 block">
+                    Cancelled orders
+                  </span>
+                </div>
               </div>
             </div>
 
-            {/* Payment & Revenue Method Analysis */}
-            <div className="p-6 bg-stone-950 rounded-xl border border-stone-800 space-y-4">
-              <div className="flex items-center justify-between">
+            {/* Orders List for Selected Today / Calendar Date / Month */}
+            <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                  <CreditCard className="w-4 h-4 text-amber-400" />
-                  <span>Payment Gateway & Collection Breakdown</span>
+                  <Package className="w-4 h-4 text-amber-400" />
+                  <span>
+                    {salesViewMode === 'today'
+                      ? `Today's Orders (${todayIstLabel})`
+                      : salesViewMode === 'date'
+                      ? `All Orders on ${selectedDateLabel}`
+                      : `All Sales Orders in ${selectedMonthLabel}`}
+                  </span>
                 </h4>
-                <span className="text-[11px] text-stone-400">
-                  {stats.paid_orders_count} Paid / {stats.pending_payment_orders_count} Pending
+                <span className="px-2.5 py-1 rounded-full bg-stone-900 border border-stone-700 text-xs font-bold text-amber-300 tabular-nums">
+                  {activeSalesOrders.length} {activeSalesOrders.length === 1 ? 'order' : 'orders'}
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Razorpay Online */}
-                <div className="p-4 bg-stone-900 rounded-xl border border-blue-900/40 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-blue-300 text-xs flex items-center gap-1.5">
-                      <CreditCard className="w-3.5 h-3.5 text-blue-400" />
-                      Razorpay Online (UPI / Cards / NetBanking)
-                    </span>
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-800">
-                      HMAC-SHA256
-                    </span>
-                  </div>
-                  <span className="text-2xl font-bold text-white font-mono block">
-                    ₹{stats.online_sales}
-                  </span>
-                  <p className="text-[11px] text-stone-400">
-                    {stats.online_orders_count} orders paid digitally via Razorpay Standard Checkout
+              {activeSalesOrders.length === 0 ? (
+                <div className="py-10 text-center space-y-2 border border-dashed border-stone-800 rounded-xl bg-stone-900/40">
+                  <Calendar className="w-8 h-8 text-stone-600 mx-auto" />
+                  <p className="text-sm font-semibold text-stone-300">
+                    No new orders found for{' '}
+                    {salesViewMode === 'month'
+                      ? selectedMonthLabel
+                      : salesViewMode === 'date'
+                      ? selectedDateLabel
+                      : `Today (${todayIstLabel})`}
+                    .
+                  </p>
+                  <p className="text-xs text-stone-500">
+                    Only new orders placed from now onwards are counted and listed here.
                   </p>
                 </div>
-
-                {/* Cash on Delivery */}
-                <div className="p-4 bg-stone-900 rounded-xl border border-amber-900/40 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-amber-300 text-xs flex items-center gap-1.5">
-                      <Banknote className="w-3.5 h-3.5 text-amber-400" />
-                      Cash on Delivery (Doorstep Collection)
-                    </span>
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-800">
-                      COD
-                    </span>
-                  </div>
-                  <span className="text-2xl font-bold text-white font-mono block">
-                    ₹{stats.cod_sales}
-                  </span>
-                  <p className="text-[11px] text-stone-400">
-                    {stats.cod_orders_count} orders payable in cash upon food delivery
-                  </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-stone-800 text-[11px] uppercase text-stone-400">
+                        <th className="py-2.5 pr-3">Order #</th>
+                        <th className="py-2.5 pr-3">Date &amp; Time (IST)</th>
+                        <th className="py-2.5 pr-3">Customer</th>
+                        <th className="py-2.5 pr-3">Items</th>
+                        <th className="py-2.5 pr-3">Payment</th>
+                        <th className="py-2.5 pr-3">Status</th>
+                        <th className="py-2.5 text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-800/70">
+                      {activeSalesOrders.map((order) => (
+                        <tr
+                          key={order.id}
+                          onClick={() => setSelectedOrder(order)}
+                          className="hover:bg-stone-900/70 transition-colors cursor-pointer"
+                        >
+                          <td className="py-3 pr-3 font-mono font-bold text-amber-300 whitespace-nowrap">
+                            {order.order_number}
+                          </td>
+                          <td className="py-3 pr-3 text-stone-300 whitespace-nowrap">
+                            {formatISTDateDDMMYYYY(order.created_at)} · {formatISTTime(order.created_at)}
+                          </td>
+                          <td className="py-3 pr-3">
+                            <div className="font-semibold text-white">{order.customer_name}</div>
+                            <div className="text-[11px] text-stone-400">{order.customer_phone}</div>
+                          </td>
+                          <td className="py-3 pr-3 text-stone-300 max-w-xs truncate">
+                            {(order.items || [])
+                              .map((i) => `${i.item_name} x${i.quantity}`)
+                              .join(', ') || '—'}
+                          </td>
+                          <td className="py-3 pr-3 whitespace-nowrap">
+                            <span className="text-[11px] font-semibold text-stone-200 uppercase">
+                              {order.payment_method === 'cash_on_delivery' ? 'COD' : 'Online'}
+                            </span>
+                            <span
+                              className={`ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                order.payment_status === 'paid'
+                                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
+                                  : order.payment_status === 'failed' || order.payment_status === 'refunded'
+                                  ? 'bg-red-950 text-red-300 border border-red-700/60'
+                                  : 'bg-amber-950 text-amber-300 border border-amber-700/60'
+                              }`}
+                            >
+                              {order.payment_status}
+                            </span>
+                          </td>
+                          <td className="py-3 pr-3 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                order.order_status === 'delivered'
+                                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
+                                  : order.order_status === 'cancelled'
+                                  ? 'bg-red-950 text-red-300 border border-red-700/60'
+                                  : 'bg-amber-950 text-amber-300 border border-amber-700/60'
+                              }`}
+                            >
+                              {order.order_status.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="py-3 text-right font-mono font-bold text-white whitespace-nowrap">
+                            ₹{Number(order.final_total || 0)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
-              </div>
+              )}
             </div>
           </div>
         )}
@@ -3555,7 +4279,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               {rev.customer_name}
                             </span>
                             <span className="text-[11px] text-amber-400 font-mono">
-                              Verified Order #{rev.order_number}
+                              {rev.order_number ? `Verified Order #${rev.order_number}` : 'Verified Customer'}
                             </span>
                           </div>
                         </div>
@@ -3584,6 +4308,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </span>
                         </div>
                       </div>
+
+                      {/* Ordered Food Items */}
+                      {Array.isArray(rev.ordered_items) && rev.ordered_items.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {rev.ordered_items.map((dish, dIdx) => (
+                            <span
+                              key={dIdx}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-stone-900 border border-stone-700 text-[10px] font-semibold text-amber-300"
+                            >
+                              <Utensils className="w-2.5 h-2.5 text-amber-400" />
+                              <span>{dish}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
 
                       {/* Comment text */}
                       <p className="text-xs text-stone-200 leading-relaxed italic">
@@ -4080,9 +4819,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   {isToday && <span className="animate-bounce">🎂</span>}
                                   {is3DaysBefore && <span title="Birthday in 3 days">⏳</span>}
                                 </div>
-                                <span className="text-[11px] text-stone-400 block font-mono">
-                                  {rem.customer_email}
-                                </span>
                               </td>
 
                               {/* WhatsApp Number */}
@@ -4245,16 +4981,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => handleExportCustomersCSV(filteredAdminCustomers)}
-                  disabled={filteredAdminCustomers.length === 0}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer transition-colors"
-                  title="Export customer records as Excel-compatible CSV"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Export CSV / Excel</span>
-                </button>
-                <button
-                  type="button"
                   onClick={() => fetchCustomers()}
                   className="px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-xs font-semibold text-[#F4D9A0] flex items-center gap-1.5 cursor-pointer"
                 >
@@ -4398,7 +5124,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
                   <input
                     type="text"
-                    placeholder="Search name, mobile, email..."
+                    placeholder="Search name, mobile, ID..."
                     value={customerSearchQuery}
                     onChange={(e) => setCustomerSearchQuery(e.target.value)}
                     className="w-full pl-9 pr-3 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-xs text-white placeholder-stone-500 focus:outline-hidden focus:border-amber-500"
@@ -4417,7 +5143,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-3 px-4 whitespace-nowrap">Customer Name</th>
                       <th className="py-3 px-4 whitespace-nowrap">Mobile Number</th>
                       <th className="py-3 px-4 whitespace-nowrap">Date of Birth</th>
-                      <th className="py-3 px-4 whitespace-nowrap">Email Address</th>
                       <th className="py-3 px-4 whitespace-nowrap">Registration Date</th>
                       <th className="py-3 px-4 whitespace-nowrap">Registration Time</th>
                       <th className="py-3 px-4 whitespace-nowrap">Last Login</th>
@@ -4431,7 +5156,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <tbody className="divide-y divide-stone-850">
                     {filteredAdminCustomers.length === 0 ? (
                       <tr>
-                        <td colSpan={13} className="py-10 text-center text-stone-500">
+                        <td colSpan={12} className="py-10 text-center text-stone-500">
                           No matching customer records found for the current filters.
                         </td>
                       </tr>
@@ -4505,13 +5230,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <span className="flex items-center gap-1.5 text-stone-200 font-semibold">
                                 <Calendar className="w-3.5 h-3.5 text-amber-400" />
                                 {formatDobDDMMYYYY(customer.date_of_birth)}
-                              </span>
-                            </td>
-
-                            <td className="py-3.5 px-4 font-mono text-[11px] text-stone-300 whitespace-nowrap">
-                              <span className="inline-flex items-center gap-1.5">
-                                <Mail className="w-3 h-3 text-emerald-400 shrink-0" />
-                                <span>{customer.email}</span>
                               </span>
                             </td>
 
@@ -5204,7 +5922,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {
                     key: 'recipient_phone',
                     label: 'Restaurant Owner Alert Phone Number',
-                    placeholder: 'e.g. 919701576804 (with country code)',
+                    placeholder: 'e.g. 919390876804 (with country code)',
                     isSecret: false,
                     help: 'The owner WhatsApp number where incoming orders will be sent.',
                   },
@@ -6146,6 +6864,248 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
         )}
+
+        {/* ------------------------------------------------------------- */}
+        {/* TAB: OWNER COUPON GENERATOR & PROMO OFFERS                    */}
+        {/* ------------------------------------------------------------- */}
+        {activeTab === 'coupons' && (
+          <div className="space-y-6">
+            {/* Top Banner & Action */}
+            <div className="p-5 sm:p-6 bg-stone-950 rounded-2xl border border-stone-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
+                  <Ticket className="w-5 h-5 text-amber-400" />
+                  <span>Owner Coupon Generator &amp; Discount Offers</span>
+                </h3>
+                <p className="text-xs text-stone-400 mt-1">
+                  Create discount coupons valid for selected days with exact Date, Month &amp; Year calculation. Customers enter the coupon code in the coupon blank while ordering.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => fetchPromoCoupons(true)}
+                  disabled={loadingPromoCoupons}
+                  className="px-3 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingPromoCoupons ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openCreateCouponModal}
+                  className="px-4 py-2 rounded-lg bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-stone-950 text-xs font-extrabold flex items-center gap-1.5 shadow-md cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>New Coupon</span>
+                </button>
+              </div>
+            </div>
+
+            {couponActionToast && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs flex items-center gap-2.5 ${
+                  couponActionToast.type === 'success'
+                    ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-200'
+                    : 'bg-red-950/70 border-red-500/40 text-red-200'
+                }`}
+              >
+                {couponActionToast.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                )}
+                <span>{couponActionToast.message}</span>
+              </div>
+            )}
+
+            {/* KPI Summary */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
+                <span className="text-[11px] uppercase tracking-wider text-stone-400 font-semibold block">
+                  Active Coupons
+                </span>
+                <span className="text-2xl font-bold text-emerald-400 font-mono mt-1 block">
+                  {promoCoupons.filter((c) => c.status === 'active').length}
+                </span>
+              </div>
+              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
+                <span className="text-[11px] uppercase tracking-wider text-stone-400 font-semibold block">
+                  Total Customer Uses
+                </span>
+                <span className="text-2xl font-bold text-amber-400 font-mono mt-1 block">
+                  {promoCoupons.reduce((acc, c) => acc + Number(c.usage_count || 0), 0)}
+                </span>
+              </div>
+              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
+                <span className="text-[11px] uppercase tracking-wider text-stone-400 font-semibold block">
+                  Paused / Expired
+                </span>
+                <span className="text-2xl font-bold text-stone-300 font-mono mt-1 block">
+                  {promoCoupons.filter((c) => c.status !== 'active').length}
+                </span>
+              </div>
+            </div>
+
+            {/* Coupons List Table */}
+            <div className="bg-stone-950 rounded-2xl border border-stone-800 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-stone-800 flex items-center justify-between">
+                <span className="text-xs font-bold text-white uppercase tracking-wider">
+                  Generated Coupons ({promoCoupons.length})
+                </span>
+                <span className="text-[11px] text-stone-400">
+                  Only the Owner can create, pause, or delete coupons
+                </span>
+              </div>
+
+              {loadingPromoCoupons && promoCoupons.length === 0 ? (
+                <div className="p-10 text-center text-stone-400 text-xs flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Loading coupons...</span>
+                </div>
+              ) : promoCoupons.length === 0 ? (
+                <div className="p-10 text-center space-y-3">
+                  <Ticket className="w-10 h-10 text-stone-600 mx-auto" />
+                  <div>
+                    <p className="text-sm font-bold text-white">No Coupons Created Yet</p>
+                    <p className="text-xs text-stone-400 mt-1">
+                      Click <strong className="text-amber-300">New Coupon</strong> to create an offer coupon with validity days and Date/Month/Year expiry calculation.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openCreateCouponModal}
+                    className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Create First Coupon</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-stone-900/90 text-stone-400 border-b border-stone-800 uppercase text-[10px] tracking-wider">
+                      <tr>
+                        <th className="py-3 px-4">Coupon Code</th>
+                        <th className="py-3 px-4">Offer</th>
+                        <th className="py-3 px-4">Valid Days &amp; Date / Month / Year</th>
+                        <th className="py-3 px-4">Uses</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-800/80">
+                      {promoCoupons.map((cp) => {
+                        const startInfo = parseDateBreakdown(cp.valid_from);
+                        const endInfo = parseDateBreakdown(cp.valid_until);
+                        return (
+                          <tr key={cp.id} className="hover:bg-stone-900/50 transition-colors">
+                            <td className="py-3.5 px-4">
+                              <div className="flex items-center gap-2">
+                                <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 font-mono font-bold tracking-wider">
+                                  {cp.code}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyCouponCode(cp.code)}
+                                  className="p-1.5 rounded-md bg-stone-800 hover:bg-stone-700 text-stone-300 cursor-pointer"
+                                  title="Copy coupon code"
+                                >
+                                  {copiedCouponCode === cp.code ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                              {cp.description && (
+                                <p className="text-[11px] text-stone-400 mt-1">{cp.description}</p>
+                              )}
+                            </td>
+
+                            <td className="py-3.5 px-4">
+                              <span className="font-bold text-white text-sm">
+                                {cp.offer_type === 'percentage'
+                                  ? `${cp.discount_value}% OFF`
+                                  : `₹${cp.discount_value} OFF`}
+                              </span>
+                              <div className="text-[11px] text-stone-400 space-y-0.5 mt-0.5">
+                                {Number(cp.min_order_value || 0) > 0 && (
+                                  <div>Min Order: ₹{cp.min_order_value}</div>
+                                )}
+                                {cp.offer_type === 'percentage' && Number(cp.max_discount_cap || 0) > 0 && (
+                                  <div>Max Cap: ₹{cp.max_discount_cap}</div>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-3.5 px-4">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-stone-800 text-amber-300 font-bold text-[11px] mb-1">
+                                <Calendar className="w-3 h-3" />
+                                <span>{cp.valid_days} {cp.valid_days === 1 ? 'Day' : 'Days'}</span>
+                              </span>
+                              <div className="text-[11px] text-stone-300">
+                                <span className="text-stone-500">From:</span> {startInfo.fullFormatted}
+                              </div>
+                              <div className="text-[11px] text-emerald-300 font-semibold">
+                                <span className="text-stone-500 font-normal">Until:</span> {endInfo.fullFormatted} ({endInfo.ddmmyyyy})
+                              </div>
+                            </td>
+
+                            <td className="py-3.5 px-4 font-mono text-stone-200">
+                              {cp.usage_count || 0}
+                              {cp.max_uses ? ` / ${cp.max_uses}` : ' uses'}
+                            </td>
+
+                            <td className="py-3.5 px-4">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
+                                  cp.status === 'active'
+                                    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700'
+                                    : cp.status === 'expired'
+                                    ? 'bg-red-950/70 text-red-300 border-red-800'
+                                    : 'bg-amber-950/70 text-amber-300 border-amber-700'
+                                }`}
+                              >
+                                {cp.status}
+                              </span>
+                            </td>
+
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="inline-flex items-center gap-2">
+                                {cp.status !== 'expired' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleTogglePromoCouponStatus(cp)}
+                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+                                      cp.status === 'active'
+                                        ? 'bg-stone-800 hover:bg-stone-700 border-stone-700 text-amber-300'
+                                        : 'bg-emerald-950 hover:bg-emerald-900 border-emerald-700 text-emerald-300'
+                                    }`}
+                                  >
+                                    {cp.status === 'active' ? 'Pause' : 'Activate'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setDeletingCouponConfirm(cp)}
+                                  className="p-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 border border-red-800/60 text-red-300 cursor-pointer"
+                                  title="Delete coupon"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* ------------------------------------------------------------- */}
@@ -6168,6 +7128,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <h3 className="text-lg font-bold font-mono text-white">
                     #{selectedOrder.order_number}
                   </h3>
+                  <span className="text-[11px] text-stone-300 font-mono block mt-0.5">
+                    {formatISTDate(selectedOrder.created_at)} ({formatISTDateDDMMYYYY(selectedOrder.created_at)}) &bull; {formatISTTime(selectedOrder.created_at)}
+                  </span>
                 </div>
                 <button
                   onClick={() => setSelectedOrder(null)}
@@ -6186,9 +7149,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </span>
                   <div className="grid grid-cols-2 gap-2">
                     <button
+                      disabled={isUpdatingOrderStatus}
                       onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'confirmed')}
-                      className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer ${
-                        selectedOrder.order_status === 'confirmed' || selectedOrder.order_status === 'order_confirmed'
+                      className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                        selectedOrder.order_status === 'confirmed'
                           ? 'bg-amber-500 text-stone-950 font-black'
                           : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
                       }`}
@@ -6196,8 +7160,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       Confirm Order
                     </button>
                     <button
+                      disabled={isUpdatingOrderStatus}
                       onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'preparing')}
-                      className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer ${
+                      className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
                         selectedOrder.order_status === 'preparing'
                           ? 'bg-amber-500 text-stone-950 font-black'
                           : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
@@ -6206,18 +7171,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       Mark Preparing
                     </button>
                     <button
-                      onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'ready_for_delivery')}
-                      className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer ${
-                        selectedOrder.order_status === 'ready_for_delivery'
-                          ? 'bg-indigo-600 text-white font-black'
-                          : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
-                      }`}
-                    >
-                      Ready for Delivery
-                    </button>
-                    <button
+                      disabled={isUpdatingOrderStatus}
                       onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'out_for_delivery')}
-                      className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer ${
+                      className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
                         selectedOrder.order_status === 'out_for_delivery'
                           ? 'bg-blue-500 text-white font-black'
                           : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
@@ -6226,8 +7182,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       Out for Delivery
                     </button>
                     <button
+                      disabled={isUpdatingOrderStatus}
                       onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'delivered')}
-                      className={`col-span-2 p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer ${
+                      className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
                         selectedOrder.order_status === 'delivered'
                           ? 'bg-emerald-600 text-white font-black'
                           : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
@@ -6237,11 +7194,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </button>
                   </div>
                   <button
+                    disabled={isUpdatingOrderStatus}
                     onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'cancelled')}
-                    className="w-full mt-1 py-1.5 text-center text-red-400 hover:text-red-300 text-xs font-semibold hover:bg-red-950/20 rounded cursor-pointer transition-colors"
+                    className="w-full mt-1 py-1.5 text-center text-red-400 hover:text-red-300 text-xs font-semibold hover:bg-red-950/20 rounded cursor-pointer transition-colors disabled:opacity-50"
                   >
                     Reject / Cancel Order
                   </button>
+                  {orderStatusFeedback && (
+                    <div
+                      className={`mt-2 p-2 rounded-lg text-[11px] font-semibold border ${
+                        orderStatusFeedback.type === 'success'
+                          ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
+                          : 'bg-red-950/70 border-red-700 text-red-300'
+                      }`}
+                    >
+                      {orderStatusFeedback.message}
+                    </div>
+                  )}
                 </div>
 
                 {/* Customer Contact */}
@@ -6404,11 +7373,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </button>
                     )}
 
-                    {selectedOrder.whatsapp_manual_url && selectedOrder.location_share_consent !== false && (
+                    {selectedOrder.location_share_consent !== false && (
                       <a
-                        href={selectedOrder.whatsapp_manual_url}
+                        href={buildOwnerWhatsAppOrderUrl(selectedOrder)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="px-3 py-1.5 rounded-lg bg-emerald-950 hover:bg-emerald-900 border border-emerald-700 text-emerald-300 font-bold text-[11px] flex items-center gap-1.5"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
@@ -6617,7 +7586,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     <div class="label">Customer Details</div>
     <div><strong>Name:</strong> ${selectedOrder.customer_name}</div>
     <div><strong>Phone:</strong> ${selectedOrder.customer_phone}</div>
-    ${selectedOrder.customer_email ? `<div><strong>Email:</strong> ${selectedOrder.customer_email}</div>` : ''}
+    ${selectedOrder.customer_email && !isSyntheticPhoneEmail(selectedOrder.customer_email) ? `<div><strong>Email:</strong> ${selectedOrder.customer_email}</div>` : ''}
     <div><strong>Address:</strong> ${selectedOrder.delivery_address}</div>
     ${selectedOrder.distance_km !== null && selectedOrder.distance_km !== undefined ? `<div><strong>Distance:</strong> ${Number(selectedOrder.distance_km).toFixed(1)} KM (${selectedOrder.delivery_tier_label || 'Distance Based'})</div>` : ''}
     ${mapsPin ? `<div><strong>GPS Map:</strong> ${mapsPin}</div>` : ''}
@@ -6768,12 +7737,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Full Name</span>
                   <span className="text-sm font-bold text-white mt-0.5 block">
                     {selectedCustomerOrdersModal.customer.full_name}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Gmail ID</span>
-                  <span className="text-xs font-mono text-emerald-300 mt-0.5 block break-all">
-                    {selectedCustomerOrdersModal.customer.email}
                   </span>
                 </div>
                 <div>
@@ -6943,7 +7906,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div>
                 <h3 className="text-base font-bold text-white">Delete Customer Permanently?</h3>
                 <p className="text-xs text-stone-400 mt-0.5">
-                  This removes <strong>{deleteCustomerConfirm.fullName}</strong> ({deleteCustomerConfirm.email}) from permanent storage and revokes active sessions.
+                  This removes <strong>{deleteCustomerConfirm.fullName}</strong> from permanent storage and revokes active sessions.
                 </p>
               </div>
             </div>
@@ -6995,9 +7958,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <ul className="text-xs text-stone-300 space-y-1.5 list-disc list-inside">
                 <li>Immediately displays <strong className="text-amber-300">"Restaurant Will Be Closed Today"</strong> announcement across homepage, menu, and checkout.</li>
                 <li>Disables "Add to Cart" and "Place Order" buttons for all customers.</li>
-                <li>Prevents coupon redemption and payment checkouts.</li>
-                <li>Past order history and customer account access remain active.</li>
-                <li>Automatically resets and reopens tomorrow at 00:00 IST.</li>
+                <li>Shows "Closed Today" in place of the Order button on all menu items.</li>
+                <li>Stays closed until you manually click "Reopen Today" in the Admin Dashboard.</li>
               </ul>
             </div>
 
@@ -7234,191 +8196,326 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       )}
 
       {/* ------------------------------------------------------------- */}
-      {/* MODAL: SUPABASE SQL SCHEMA & RLS POLICIES */}
+      {/* MODAL: CREATE NEW COUPON (OWNER ONLY)                         */}
       {/* ------------------------------------------------------------- */}
-      {isSchemaModalOpen && (
-        <div className="fixed inset-0 z-70 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-stone-800 rounded-2xl w-full max-w-3xl max-h-[85vh] flex flex-col text-stone-100 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-4 bg-stone-950 border-b border-stone-800 flex items-center justify-between">
+      {isCreateCouponModalOpen && (
+        <div className="fixed inset-0 z-80 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-stone-900 border border-amber-500/40 rounded-2xl w-full max-w-xl text-stone-100 shadow-2xl overflow-hidden my-auto animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-4 sm:p-5 bg-stone-950 border-b border-stone-800 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/30">
-                  <FileCode className="w-5 h-5" />
+                <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-400">
+                  <Ticket className="w-5 h-5" />
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-white font-serif">
-                    Supabase Database SQL Schema & RLS Policies
+                    Create New Coupon
                   </h3>
-                  <span className="text-[11px] text-stone-400">
-                    Project: <code className="text-amber-400 font-mono">Configured via VITE_SUPABASE_URL</code> · Ready to run in Supabase SQL Editor
-                  </span>
+                  <p className="text-[11px] text-amber-300/90">
+                    Owner Only · Set validity days &amp; offer for customers
+                  </p>
                 </div>
               </div>
               <button
-                onClick={() => setIsSchemaModalOpen(false)}
+                type="button"
+                onClick={() => setIsCreateCouponModalOpen(false)}
                 className="p-1.5 text-stone-400 hover:text-white rounded-lg hover:bg-stone-800 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="p-4 bg-stone-950/60 border-b border-stone-850 flex items-center justify-between gap-3 text-xs">
-              <p className="text-stone-300">
-                Run this SQL in your <strong className="text-white">Supabase Dashboard → SQL Editor → New Query</strong> to set up <code className="text-amber-400">food_items</code>, <code className="text-amber-400">food_categories</code>, Storage bucket, and RLS policies.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  const sql = `-- Supabase SQL Schema for Sri Sathya Sai Mess
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+            <form onSubmit={handleCreatePromoCoupon} className="p-4 sm:p-5 space-y-4 max-h-[80vh] overflow-y-auto text-xs">
+              {couponModalError && (
+                <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{couponModalError}</span>
+                </div>
+              )}
 
--- 1. Direct Menu Items Table
-CREATE TABLE IF NOT EXISTS public.menu_items (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    description TEXT,
-    price NUMERIC(10, 2) NOT NULL CHECK (price >= 0),
-    image_url TEXT,
-    category TEXT NOT NULL DEFAULT 'Special Dishes',
-    available BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
-);
-
--- 2. Food Categories Table
-CREATE TABLE IF NOT EXISTS public.food_categories (
-    id TEXT PRIMARY KEY,
-    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE DEFAULT auth.uid(),
-    name TEXT NOT NULL UNIQUE,
-    description TEXT,
-    display_order INT NOT NULL DEFAULT 0,
-    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
-);
-
--- 3. Food Items Table
-CREATE TABLE IF NOT EXISTS public.food_items (
-    id TEXT PRIMARY KEY,
-    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE DEFAULT auth.uid(),
-    category_id TEXT REFERENCES public.food_categories(id) ON DELETE SET NULL,
-    category_name TEXT NOT NULL,
-    name TEXT NOT NULL,
-    description TEXT,
-    price NUMERIC(10, 2) NOT NULL CHECK (price >= 0),
-    image_url TEXT,
-    is_available BOOLEAN NOT NULL DEFAULT TRUE,
-    is_veg BOOLEAN NOT NULL DEFAULT FALSE,
-    display_order INT NOT NULL DEFAULT 0,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
-);
-
-ALTER TABLE public.menu_items ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.food_categories ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.food_items ENABLE ROW LEVEL SECURITY;
-
-CREATE POLICY "Public can view menu items" ON public.menu_items FOR SELECT USING (TRUE);
-CREATE POLICY "Owner can insert menu items" ON public.menu_items FOR INSERT WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can update menu items" ON public.menu_items FOR UPDATE USING (public.is_admin_user()) WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can delete menu items" ON public.menu_items FOR DELETE USING (public.is_admin_user());
-
-CREATE POLICY "Public can view active categories" ON public.food_categories FOR SELECT USING (TRUE);
-CREATE POLICY "Owner can insert categories" ON public.food_categories FOR INSERT WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can update categories" ON public.food_categories FOR UPDATE USING (public.is_admin_user()) WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can delete categories" ON public.food_categories FOR DELETE USING (public.is_admin_user());
-
-CREATE POLICY "Public can view food items" ON public.food_items FOR SELECT USING (TRUE);
-CREATE POLICY "Owner can insert food items" ON public.food_items FOR INSERT WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can update food items" ON public.food_items FOR UPDATE USING (public.is_admin_user()) WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can delete food items" ON public.food_items FOR DELETE USING (public.is_admin_user());`;
-                  if (navigator.clipboard) {
-                    navigator.clipboard.writeText(sql);
-                    setCopiedSchema(true);
-                    setTimeout(() => setCopiedSchema(false), 2500);
+              {/* Coupon Code Blank */}
+              <div className="space-y-1.5">
+                <label className="block font-bold text-stone-300 uppercase tracking-wider text-[11px]">
+                  Coupon Code
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={couponForm.code}
+                  onChange={(e) =>
+                    setCouponForm((prev) => ({
+                      ...prev,
+                      code: e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
+                    }))
                   }
-                }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 shrink-0 cursor-pointer ${
-                  copiedSchema
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-amber-500 hover:bg-amber-400 text-stone-950'
-                }`}
-              >
-                {copiedSchema ? <Check className="w-3.5 h-3.5" /> : <Database className="w-3.5 h-3.5" />}
-                <span>{copiedSchema ? 'Copied to Clipboard!' : 'Copy SQL Script'}</span>
-              </button>
+                  placeholder="e.g. SAIMESS20"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-stone-950 border border-stone-700 text-amber-300 font-mono font-bold tracking-wider text-sm focus:border-amber-500 outline-none uppercase"
+                />
+              </div>
+
+              {/* Offer Selection & Offer Blank */}
+              <div className="p-4 rounded-xl bg-stone-950 border border-stone-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-bold text-amber-300 uppercase tracking-wider text-[11px]">
+                    Select Offer &amp; Enter Offer Amount
+                  </label>
+                  <div className="inline-flex rounded-lg bg-stone-900 p-0.5 border border-stone-800">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCouponForm((prev) => ({ ...prev, offer_type: 'percentage' }))
+                      }
+                      className={`px-3 py-1 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
+                        couponForm.offer_type === 'percentage'
+                          ? 'bg-amber-500 text-stone-950'
+                          : 'text-stone-400 hover:text-white'
+                      }`}
+                    >
+                      % Percentage Off
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCouponForm((prev) => ({ ...prev, offer_type: 'fixed' }))
+                      }
+                      className={`px-3 py-1 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
+                        couponForm.offer_type === 'fixed'
+                          ? 'bg-amber-500 text-stone-950'
+                          : 'text-stone-400 hover:text-white'
+                      }`}
+                    >
+                      ₹ Flat Off
+                    </button>
+                  </div>
+                </div>
+
+                {/* Offer Blank Input */}
+                <div className="relative">
+                  <input
+                    type="number"
+                    min={1}
+                    max={couponForm.offer_type === 'percentage' ? 100 : 10000}
+                    step="1"
+                    required
+                    value={couponForm.offer_amount}
+                    onChange={(e) =>
+                      setCouponForm((prev) => ({ ...prev, offer_amount: e.target.value }))
+                    }
+                    placeholder={
+                      couponForm.offer_type === 'percentage'
+                        ? 'Enter percentage offer (e.g. 20)'
+                        : 'Enter flat discount amount in ₹ (e.g. 50)'
+                    }
+                    className="w-full pl-4 pr-14 py-2.5 rounded-xl bg-stone-900 border border-stone-700 text-white font-bold text-sm focus:border-amber-500 outline-none"
+                  />
+                  <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-extrabold text-amber-400">
+                    {couponForm.offer_type === 'percentage' ? '% OFF' : '₹ OFF'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                  <div>
+                    <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                      Min Order (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={couponForm.min_order_value}
+                      onChange={(e) =>
+                        setCouponForm((prev) => ({ ...prev, min_order_value: e.target.value }))
+                      }
+                      placeholder="0 (No min)"
+                      className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-800 text-white text-xs focus:border-amber-500 outline-none"
+                    />
+                  </div>
+                  {couponForm.offer_type === 'percentage' && (
+                    <div>
+                      <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                        Max Discount Cap (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={couponForm.max_discount_cap}
+                        onChange={(e) =>
+                          setCouponForm((prev) => ({ ...prev, max_discount_cap: e.target.value }))
+                        }
+                        placeholder="No cap"
+                        className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-800 text-white text-xs focus:border-amber-500 outline-none"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                      Max Uses (Optional)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={couponForm.max_uses}
+                      onChange={(e) =>
+                        setCouponForm((prev) => ({ ...prev, max_uses: e.target.value }))
+                      }
+                      placeholder="Unlimited"
+                      className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-800 text-white text-xs focus:border-amber-500 outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Select Valid Days + Live Date, Month & Year Calculation */}
+              <div className="p-4 rounded-xl bg-stone-950 border border-stone-800 space-y-3">
+                <label className="block font-bold text-amber-300 uppercase tracking-wider text-[11px]">
+                  Select How Many Days Valid (Auto-Calculates Date, Month &amp; Year)
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                      Validity Days
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={3650}
+                      required
+                      value={couponForm.valid_days}
+                      onChange={(e) =>
+                        setCouponForm((prev) => ({
+                          ...prev,
+                          valid_days: Math.max(1, Number(e.target.value) || 1),
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-700 text-white font-bold text-xs focus:border-amber-500 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                      Start Date
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={couponForm.valid_from}
+                      onChange={(e) =>
+                        setCouponForm((prev) => ({ ...prev, valid_from: e.target.value }))
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-700 text-white font-mono text-xs focus:border-amber-500 outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Live Calculated Date, Month & Year Display */}
+                <div className="p-3.5 rounded-xl bg-emerald-950/30 border border-emerald-700/50 space-y-2.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-emerald-300 font-bold uppercase tracking-wider flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>Calculated Coupon Expiry</span>
+                    </span>
+                    <span className="text-stone-300">
+                      Duration: <strong className="text-white">{couponForm.valid_days} {couponForm.valid_days === 1 ? 'Day' : 'Days'}</strong>
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="p-2 rounded-lg bg-stone-900/90 border border-stone-800">
+                      <span className="text-[10px] text-stone-400 uppercase block">Date</span>
+                      <span className="text-sm font-extrabold text-white font-mono">
+                        {calculatedExpiryBreakdown.day}
+                      </span>
+                    </div>
+                    <div className="p-2 rounded-lg bg-stone-900/90 border border-stone-800">
+                      <span className="text-[10px] text-stone-400 uppercase block">Month</span>
+                      <span className="text-sm font-extrabold text-amber-300">
+                        {calculatedExpiryBreakdown.monthName} ({calculatedExpiryBreakdown.monthNumber})
+                      </span>
+                    </div>
+                    <div className="p-2 rounded-lg bg-stone-900/90 border border-stone-800">
+                      <span className="text-[10px] text-stone-400 uppercase block">Year</span>
+                      <span className="text-sm font-extrabold text-emerald-300 font-mono">
+                        {calculatedExpiryBreakdown.year}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-stone-300 border-t border-emerald-800/40">
+                    <span>
+                      Starts: <strong className="text-white">{calculatedStartBreakdown.fullFormatted}</strong>
+                    </span>
+                    <span>
+                      Expires On: <strong className="text-emerald-300">{calculatedExpiryBreakdown.fullFormatted} ({calculatedExpiryBreakdown.ddmmyyyy})</strong>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsCreateCouponModalOpen(false)}
+                  disabled={creatingCoupon}
+                  className="px-4 py-2 rounded-xl bg-stone-800 hover:bg-stone-700 text-stone-300 font-semibold text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingCoupon}
+                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-stone-950 font-extrabold text-xs shadow-md flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {creatingCoupon ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Creating Coupon...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>Create Coupon</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ------------------------------------------------------------- */}
+      {/* MODAL: DELETE PROMO COUPON CONFIRMATION                       */}
+      {/* ------------------------------------------------------------- */}
+      {deletingCouponConfirm && (
+        <div className="fixed inset-0 z-80 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-stone-900 border border-red-700/80 rounded-2xl w-full max-w-md p-6 text-stone-100 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-xl bg-red-600/20 border border-red-600/40 text-red-400 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  Delete Coupon "{deletingCouponConfirm.code}"?
+                </h3>
+                <p className="text-xs text-stone-400 mt-0.5">
+                  Customers will no longer be able to apply this coupon code during checkout.
+                </p>
+              </div>
             </div>
-
-            <div className="p-4 overflow-y-auto flex-1 font-mono text-[11px] bg-stone-950 text-stone-300 leading-relaxed space-y-3">
-              <pre className="bg-stone-900/90 p-4 rounded-xl border border-stone-800 overflow-x-auto text-amber-200">
-{`-- 1. Direct Menu Items Table (Supports menu_items schema)
-CREATE TABLE IF NOT EXISTS public.menu_items (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    description TEXT,
-    price NUMERIC(10, 2) NOT NULL CHECK (price >= 0),
-    image_url TEXT,
-    category TEXT NOT NULL DEFAULT 'Special Dishes',
-    available BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
-);
-
--- 2. Food Categories Table
-CREATE TABLE IF NOT EXISTS public.food_categories (
-    id TEXT PRIMARY KEY,
-    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE DEFAULT auth.uid(),
-    name TEXT NOT NULL UNIQUE,
-    description TEXT,
-    display_order INT NOT NULL DEFAULT 0,
-    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
-);
-
--- 3. Food Items Table
-CREATE TABLE IF NOT EXISTS public.food_items (
-    id TEXT PRIMARY KEY,
-    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE DEFAULT auth.uid(),
-    category_id TEXT REFERENCES public.food_categories(id) ON DELETE SET NULL,
-    category_name TEXT NOT NULL,
-    name TEXT NOT NULL,
-    description TEXT,
-    price NUMERIC(10, 2) NOT NULL CHECK (price >= 0),
-    image_url TEXT,
-    is_available BOOLEAN NOT NULL DEFAULT TRUE,
-    is_veg BOOLEAN NOT NULL DEFAULT FALSE,
-    display_order INT NOT NULL DEFAULT 0,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
-);
-
--- Row Level Security (RLS) Policies
-ALTER TABLE public.menu_items ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.food_categories ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.food_items ENABLE ROW LEVEL SECURITY;
-
-CREATE POLICY "Public can view menu items" ON public.menu_items FOR SELECT USING (TRUE);
-CREATE POLICY "Owner can insert menu items" ON public.menu_items FOR INSERT WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can update menu items" ON public.menu_items FOR UPDATE USING (public.is_admin_user()) WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can delete menu items" ON public.menu_items FOR DELETE USING (public.is_admin_user());
-
-CREATE POLICY "Public can view active categories" ON public.food_categories FOR SELECT USING (TRUE);
-CREATE POLICY "Owner can insert categories" ON public.food_categories FOR INSERT WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can update categories" ON public.food_categories FOR UPDATE USING (public.is_admin_user()) WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can delete categories" ON public.food_categories FOR DELETE USING (public.is_admin_user());
-
-CREATE POLICY "Public can view food items" ON public.food_items FOR SELECT USING (TRUE);
-CREATE POLICY "Owner can insert food items" ON public.food_items FOR INSERT WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can update food items" ON public.food_items FOR UPDATE USING (public.is_admin_user()) WITH CHECK (public.is_admin_user());
-CREATE POLICY "Owner can delete food items" ON public.food_items FOR DELETE USING (public.is_admin_user());`}
-              </pre>
-            </div>
-
-            <div className="p-3.5 bg-stone-950 border-t border-stone-800 flex justify-end">
+            <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setIsSchemaModalOpen(false)}
-                className="px-4 py-2 bg-stone-800 hover:bg-stone-700 text-stone-200 text-xs font-semibold rounded-lg transition cursor-pointer"
+                disabled={isDeletingCoupon}
+                onClick={() => setDeletingCouponConfirm(null)}
+                className="px-4 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-xs font-semibold text-stone-200 cursor-pointer"
               >
-                Close
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingCoupon}
+                onClick={handleConfirmDeleteCoupon}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+              >
+                {isDeletingCoupon ? 'Deleting...' : 'Delete Coupon'}
               </button>
             </div>
           </div>
