@@ -69,7 +69,18 @@ export interface AppliedCouponInfo {
 interface CartContextType {
   cart: CartItem[];
   addToCart: (item: FoodItem) => void;
-  reorderItems: (items: Array<{ food_item_id: string; item_name: string; unit_price: number; quantity: number }>) => void;
+  reorderItems: (
+    items: Array<{
+      food_item_id: string;
+      item_name: string;
+      unit_price: number;
+      quantity: number;
+      image_url?: string;
+      category_name?: string;
+      is_veg?: boolean;
+      is_available?: boolean;
+    }>
+  ) => void;
   removeFromCart: (itemId: string) => void;
   decrementQuantity: (itemId: string) => void;
   removeSoldOutItems: () => void;
@@ -258,16 +269,12 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   });
 
-  const refreshRestaurantOrigin = useCallback(async () => {
+  const refreshRestaurantOrigin = useCallback(async (forceRefresh = false) => {
     try {
-      const { getSyncCustomerSupabaseClient } = await import('../lib/supabaseClient');
-      const supabase = getSyncCustomerSupabaseClient();
-      if (!supabase) return;
-
-      const [{ data: restData }, { data: priceData }] = await Promise.all([
-        supabase.from('restaurants').select('*').limit(1).maybeSingle(),
-        supabase.from('delivery_pricing_config').select('*').eq('id', 'default').maybeSingle(),
-      ]);
+      const { loadRestaurantAndPricingConfig } = await import('../services/supabaseService');
+      const { restaurant: restData, pricingConfig: priceData } = await loadRestaurantAndPricingConfig({
+        forceRefresh,
+      });
 
       if (restData) {
         const rLat = Number(restData.latitude);
@@ -297,13 +304,16 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const refreshDeliveryPricing = useCallback(async () => {
-    await refreshRestaurantOrigin();
+    await refreshRestaurantOrigin(true);
   }, [refreshRestaurantOrigin]);
 
   useEffect(() => {
-    refreshRestaurantOrigin();
+    refreshRestaurantOrigin(false);
     const handleConfigUpdated = () => {
-      refreshRestaurantOrigin();
+      import('../services/supabaseService').then(({ invalidateRestaurantConfigCache }) => {
+        invalidateRestaurantConfigCache();
+        refreshRestaurantOrigin(true);
+      });
       lastSyncedGateCoordsRef.current = null;
     };
     window.addEventListener('sai_mess_delivery_config_updated', handleConfigUpdated);
@@ -862,16 +872,6 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isClosedToday) return;
     if (item.is_available === false) return;
 
-    if (!canOrder) {
-      notifyOrderBlocked(true);
-      return;
-    }
-
-    if (!isLocationVerified && !isGateLocationEnabled) {
-      setIsLocationModalOpen(true);
-      return;
-    }
-
     setCart((prev) => {
       const existing = prev.find((i) => i.food_item.id === item.id);
       if (existing) {
@@ -920,23 +920,29 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCart((prev) => prev.filter((i) => i.food_item.is_available !== false));
   }, []);
 
-  const reorderItems = (items: Array<{ food_item_id: string; item_name: string; unit_price: number; quantity: number }>) => {
+  const reorderItems = (
+    items: Array<{
+      food_item_id: string;
+      item_name: string;
+      unit_price: number;
+      quantity: number;
+      image_url?: string;
+      category_name?: string;
+      is_veg?: boolean;
+      is_available?: boolean;
+    }>
+  ) => {
     if (isClosedToday) return;
-
-    if (!canOrder) {
-      notifyOrderBlocked(true);
-      return;
-    }
-
-    if (!isLocationVerified && !isGateLocationEnabled) {
-      setIsLocationModalOpen(true);
-      return;
-    }
 
     setCart((prev) => {
       let updated = [...prev];
       for (const item of items) {
-        const existingIdx = updated.findIndex((i) => i.food_item.id === item.food_item_id);
+        if (item.is_available === false) continue;
+        const existingIdx = updated.findIndex(
+          (i) =>
+            i.food_item.id === item.food_item_id ||
+            i.food_item.name.trim().toLowerCase() === item.item_name.trim().toLowerCase()
+        );
         if (existingIdx !== -1) {
           updated[existingIdx] = {
             ...updated[existingIdx],
@@ -947,12 +953,19 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
             id: item.food_item_id,
             name: item.item_name,
             category_id: 'reorder',
-            category_name: 'Main Menu',
+            category_name: item.category_name || 'Main Menu',
             description: 'Sri Sathya Sai Mess Special Recipe',
             price: item.unit_price,
-            image_url: '/images/south-indian-meals.jpg',
+            image_url: item.image_url || '/images/south-indian-meals.jpg',
             is_available: true,
-            is_veg: !item.item_name.toLowerCase().includes('chicken') && !item.item_name.toLowerCase().includes('mutton') && !item.item_name.toLowerCase().includes('fish'),
+            is_veg:
+              typeof item.is_veg === 'boolean'
+                ? item.is_veg
+                : !item.item_name.toLowerCase().includes('chicken') &&
+                  !item.item_name.toLowerCase().includes('mutton') &&
+                  !item.item_name.toLowerCase().includes('fish') &&
+                  !item.item_name.toLowerCase().includes('egg') &&
+                  !item.item_name.toLowerCase().includes('prawn'),
             display_order: 99,
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
@@ -1084,7 +1097,7 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (client) {
         const { data: promoRow } = await client
           .from('promo_coupons')
-          .select('*')
+          .select('id, code, description, offer_type, discount_value, min_order_value, max_discount_cap, valid_until, status, max_uses, usage_count')
           .eq('code', cleanCode)
           .maybeSingle();
 

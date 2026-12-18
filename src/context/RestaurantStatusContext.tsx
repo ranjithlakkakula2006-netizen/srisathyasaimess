@@ -133,12 +133,6 @@ export const RestaurantStatusProvider: React.FC<{ children: React.ReactNode }> =
   useEffect(() => {
     fetchStatus(true);
 
-    const jitteredIntervalMs = 60000 + Math.floor(Math.random() * 15000);
-    const interval = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      fetchStatus(false);
-    }, jitteredIntervalMs);
-
     const supabase = getSyncCustomerSupabaseClient();
     let channel: any = null;
     if (supabase) {
@@ -159,14 +153,13 @@ export const RestaurantStatusProvider: React.FC<{ children: React.ReactNode }> =
     }
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchedAtRef.current >= 120000) {
         fetchStatus(false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
-      clearInterval(interval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (supabase && channel) {
         supabase.removeChannel(channel);

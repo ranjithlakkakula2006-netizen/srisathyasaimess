@@ -152,6 +152,14 @@ const DEFAULT_BIRTHDAY_CONFIG: BirthdayOfferConfig = {
   description: '20% OFF (up to ₹150) on orders ₹300+',
 };
 
+const CUSTOMERS_SELECT_COLS =
+  'id, auth_user_id, full_name, email, phone, whatsapp_number, date_of_birth, avatar_url, profile_completed, account_status, registration_date, last_login, last_login_at, created_at, updated_at';
+const CUSTOMER_PROFILES_SELECT_COLS =
+  'id, user_id, google_user_id, full_name, email, phone_number, date_of_birth, profile_picture, avatar_url, profile_completed, account_status, registration_date, last_login, last_login_at, created_at, updated_at';
+const BIRTHDAY_CONFIG_SELECT_COLS =
+  'id, is_active, offer_type, discount_percentage, fixed_discount_amount, min_order_value, max_discount_cap, validity_days_before, validity_days_after, description';
+let cachedBirthdayConfig: { data: BirthdayOfferConfig; expiresAt: number } | null = null;
+
 function extractMissingColumnName(err: any): string | null {
   if (!err) return null;
   const msg = String(err.message || err.details || '');
@@ -207,7 +215,7 @@ async function findCustomerRowByAuthOrEmail(
   if (authUserId) {
     const { data: byAuthId, error: byAuthErr } = await supabase
       .from('customers')
-      .select('*')
+      .select(CUSTOMERS_SELECT_COLS)
       .eq('auth_user_id', authUserId)
       .limit(1)
       .maybeSingle();
@@ -227,7 +235,7 @@ async function findCustomerRowByAuthOrEmail(
   if (cleanPhone.length === 10) {
     const { data: byPhoneRows, error: byPhoneErr } = await supabase
       .from('customers')
-      .select('*')
+      .select(CUSTOMERS_SELECT_COLS)
       .or(`whatsapp_number.ilike.%${cleanPhone}%,phone.ilike.%${cleanPhone}%`)
       .limit(5);
 
@@ -241,7 +249,7 @@ async function findCustomerRowByAuthOrEmail(
     } else if (byPhoneErr && isMissingColumnError(byPhoneErr)) {
       const { data: byWaRows, error: byWaErr } = await supabase
         .from('customers')
-        .select('*')
+        .select('id, auth_user_id, full_name, email, whatsapp_number, date_of_birth, avatar_url, account_status, created_at, updated_at')
         .ilike('whatsapp_number', `%${cleanPhone}%`)
         .limit(5);
       if (!byWaErr && Array.isArray(byWaRows)) {
@@ -255,7 +263,7 @@ async function findCustomerRowByAuthOrEmail(
   if (cleanEmail) {
     const { data: byEmail, error: byEmailErr } = await supabase
       .from('customers')
-      .select('*')
+      .select(CUSTOMERS_SELECT_COLS)
       .ilike('email', cleanEmail)
       .limit(1)
       .maybeSingle();
@@ -281,12 +289,18 @@ async function writeTableRowWithSchemaAdaptation(
 ): Promise<{ data: any; error: any }> {
   const workingPayload: Record<string, any> = { ...payload };
   const strippedColumns = new Set<string>();
+  const selectCols =
+    table === 'customers'
+      ? CUSTOMERS_SELECT_COLS
+      : table === 'customer_profiles'
+      ? CUSTOMER_PROFILES_SELECT_COLS
+      : 'id';
 
   for (let attempt = 0; attempt < 20; attempt++) {
     if (mode === 'update' && Object.keys(workingPayload).length === 0) {
       const { data: currentRow, error: fetchErr } = await supabase
         .from(table)
-        .select('*')
+        .select(selectCols)
         .eq('id', matchId)
         .limit(1)
         .maybeSingle();
@@ -295,8 +309,8 @@ async function writeTableRowWithSchemaAdaptation(
 
     const query =
       mode === 'update'
-        ? supabase.from(table).update(workingPayload).eq('id', matchId).select().maybeSingle()
-        : supabase.from(table).insert(workingPayload).select().maybeSingle();
+        ? supabase.from(table).update(workingPayload).eq('id', matchId).select(selectCols).maybeSingle()
+        : supabase.from(table).insert(workingPayload).select(selectCols).maybeSingle();
 
     const { data, error } = await query;
     if (!error) {
@@ -373,7 +387,7 @@ async function syncCustomerProfileMirrorInSupabase(
     if (cleanPhone.length === 10) {
       const { data: byPh } = await supabase
         .from('customer_profiles')
-        .select('*')
+        .select(CUSTOMER_PROFILES_SELECT_COLS)
         .ilike('phone_number', `%${cleanPhone}%`)
         .limit(5);
       if (Array.isArray(byPh)) {
@@ -383,7 +397,7 @@ async function syncCustomerProfileMirrorInSupabase(
     if (!existing && cleanEmail) {
       const { data: byEm } = await supabase
         .from('customer_profiles')
-        .select('*')
+        .select(CUSTOMER_PROFILES_SELECT_COLS)
         .ilike('email', cleanEmail)
         .limit(1)
         .maybeSingle();
@@ -703,20 +717,25 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
 
     let config = DEFAULT_BIRTHDAY_CONFIG;
-    try {
-      const supabase = await getCustomerSupabaseClient();
-      if (supabase) {
-        const { data } = await supabase
-          .from('birthday_offer_config')
-          .select('*')
-          .limit(1)
-          .maybeSingle();
-        if (data) {
-          config = data as BirthdayOfferConfig;
+    if (cachedBirthdayConfig && cachedBirthdayConfig.expiresAt > Date.now()) {
+      config = cachedBirthdayConfig.data;
+    } else {
+      try {
+        const supabase = await getCustomerSupabaseClient();
+        if (supabase) {
+          const { data } = await supabase
+            .from('birthday_offer_config')
+            .select(BIRTHDAY_CONFIG_SELECT_COLS)
+            .limit(1)
+            .maybeSingle();
+          if (data) {
+            config = data as BirthdayOfferConfig;
+            cachedBirthdayConfig = { data: config, expiresAt: Date.now() + 5 * 60 * 1000 };
+          }
         }
+      } catch {
+        // use default birthday config if optional config table isn't created
       }
-    } catch {
-      // use default birthday config if optional config table isn't created
     }
 
     setBirthdayOffer(computeBirthdayOfferForCustomer(activeCust, config));
@@ -888,13 +907,13 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
             } else if (rpcErr && isMissingRpcError(rpcErr)) {
               const { data: directRow, error: directErr } = await supabase
                 .from('customers')
-                .select('*')
+                .select(CUSTOMERS_SELECT_COLS)
                 .ilike('email', lookupEmail)
                 .limit(1)
                 .maybeSingle();
               if (!directErr && directRow) {
                 const rowPhone = normalizePhone10(
-                  directRow.whatsapp_number || directRow.phone || directRow.phone_number
+                  directRow.whatsapp_number || directRow.phone
                 );
                 if (rowPhone === savedPhone) {
                   row = directRow;
@@ -1897,7 +1916,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
             } else {
               const { data: directRows } = await supabase
                 .from('customers')
-                .select('*')
+                .select(CUSTOMERS_SELECT_COLS)
                 .or(`whatsapp_number.ilike.%${phoneCheck.value}%,phone.ilike.%${phoneCheck.value}%`)
                 .limit(5);
 
@@ -1916,7 +1935,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
               if (!foundRow) {
                 const { data: profileRows } = await supabase
                   .from('customer_profiles')
-                  .select('*')
+                  .select(CUSTOMER_PROFILES_SELECT_COLS)
                   .ilike('phone_number', `%${phoneCheck.value}%`)
                   .limit(5);
                 if (Array.isArray(profileRows) && profileRows.length > 0) {

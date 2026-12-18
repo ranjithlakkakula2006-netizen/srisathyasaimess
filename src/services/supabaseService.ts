@@ -2,12 +2,71 @@ import { supabase } from '../supabaseClient';
 import { getCustomerSupabaseClient, getOwnerSupabaseClient } from '../lib/supabaseClient';
 import { INITIAL_FOOD_ITEMS } from '../data/initialData';
 import { FoodCategory, FoodItem, Order, OrderItem, OrderReview, OrderStatus } from '../types/restaurant';
-import { resolveFoodImageUrl } from '../utils/imageUrl';
+import { resolveFoodImageUrl, sanitizeFoodImageUrlForDb } from '../utils/imageUrl';
 
 // =============================================================================
 // SRI SATHYA SAI MESS - SUPABASE DATABASE SERVICE
 // Direct client-side Supabase CRUD operations (no Express/Node backend needed)
 // =============================================================================
+
+export const FOOD_ITEM_COLUMNS =
+  'id, category_id, category_name, name, description, price, image_url, is_available, is_veg, display_order, created_at, updated_at';
+export const MENU_ITEM_COLUMNS =
+  'id, name, description, price, image_url, category, available, created_at, updated_at';
+export const FOOD_CATEGORY_COLUMNS =
+  'id, name, description, display_order, is_active, created_at';
+export const ORDER_ITEM_SELECT_COLUMNS =
+  'id, order_id, food_item_id, item_name, category_name, quantity, unit_price, total_price, created_at';
+export const ORDER_SELECT_COLUMNS =
+  'id, order_number, customer_id, customer_name, customer_phone, customer_email, delivery_address, location_id, customer_latitude, customer_longitude, gps_accuracy, google_maps_url, distance_km, delivery_tier_label, location_share_consent, subtotal, delivery_fee, discount_amount, coupon_code, final_total, payment_method, payment_status, order_status, notes, whatsapp_status, created_at, updated_at';
+export const ORDER_STATS_SELECT_COLUMNS =
+  'id, order_number, customer_name, customer_phone, final_total, order_status, payment_method, payment_status, created_at';
+export const REVIEW_SELECT_COLUMNS =
+  'id, order_id, order_number, customer_name, rating, comment, food_taste_rating, delivery_rating, status, owner_reply, created_at';
+export const RESTAURANT_CONFIG_COLUMNS =
+  'id, name, address, place_id, maps_url, latitude, longitude, max_delivery_meters, rate_per_km, is_active, is_closed_today, closed_date, closed_at, updated_at';
+export const DELIVERY_PRICING_COLUMNS =
+  'id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, updated_at';
+
+const MENU_CACHE_STORAGE_KEY = 'sai_mess_menu_cache_v2';
+const CATEGORIES_CACHE_STORAGE_KEY = 'sai_mess_categories_cache_v2';
+const RESTAURANT_CONFIG_CACHE_KEY = 'sai_mess_restaurant_config_cache_v1';
+const MENU_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes (invalidated early via Realtime)
+const RESTAURANT_CONFIG_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const REVIEWS_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+
+function readStorageCache<T>(key: string, maxAgeMs: number): T | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.savedAt !== 'number' || Date.now() - parsed.savedAt > maxAgeMs) {
+      return null;
+    }
+    return parsed.data as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeStorageCache<T>(key: string, data: T): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), data }));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function removeStorageCache(key: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
 
 export function generateUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -38,13 +97,27 @@ let inFlightCategoriesPromise: Promise<FoodCategory[]> | null = null;
 const cachedReviewsByScope = new Map<string, { data: OrderReview[]; expiresAt: number }>();
 const inFlightReviewsByScope = new Map<string, Promise<OrderReview[]>>();
 
+export interface SharedRestaurantAndPricingConfig {
+  restaurant: Record<string, any> | null;
+  pricingConfig: Record<string, any> | null;
+}
+let cachedRestaurantAndPricing: { data: SharedRestaurantAndPricingConfig; expiresAt: number } | null = null;
+let inFlightRestaurantAndPricing: Promise<SharedRestaurantAndPricingConfig> | null = null;
+
 export function invalidateClientMenuCache(): void {
   cachedFoodItemsResult = null;
   cachedCategoriesResult = null;
+  removeStorageCache(MENU_CACHE_STORAGE_KEY);
+  removeStorageCache(CATEGORIES_CACHE_STORAGE_KEY);
 }
 
 export function invalidateClientReviewsCache(): void {
   cachedReviewsByScope.clear();
+}
+
+export function invalidateRestaurantConfigCache(): void {
+  cachedRestaurantAndPricing = null;
+  removeStorageCache(RESTAURANT_CONFIG_CACHE_KEY);
 }
 
 const FOOD_ITEM_NAME_MAP = new Map<string, string>(
@@ -142,8 +215,15 @@ async function getWriteSupabaseClient() {
 export async function loadFoodItems(options?: { forceRefresh?: boolean }): Promise<FoodItem[]> {
   if (!supabase) return [];
 
-  if (!options?.forceRefresh && cachedFoodItemsResult && cachedFoodItemsResult.expiresAt > Date.now()) {
-    return cachedFoodItemsResult.data;
+  if (!options?.forceRefresh) {
+    if (cachedFoodItemsResult && cachedFoodItemsResult.expiresAt > Date.now()) {
+      return cachedFoodItemsResult.data;
+    }
+    const stored = readStorageCache<FoodItem[]>(MENU_CACHE_STORAGE_KEY, MENU_CACHE_TTL_MS);
+    if (Array.isArray(stored) && stored.length > 0) {
+      cachedFoodItemsResult = { data: stored, expiresAt: Date.now() + MENU_CACHE_TTL_MS };
+      return stored;
+    }
   }
   if (inFlightFoodItemsPromise) {
     return inFlightFoodItemsPromise;
@@ -151,13 +231,15 @@ export async function loadFoodItems(options?: { forceRefresh?: boolean }): Promi
 
   inFlightFoodItemsPromise = (async () => {
     const itemMap = new Map<string, FoodItem>();
+    let primarySuccess = false;
     try {
       const { data: foodData, error: foodErr } = await supabase
         .from('food_items')
-        .select('*')
+        .select(FOOD_ITEM_COLUMNS)
         .order('display_order', { ascending: true });
 
-      if (!foodErr && Array.isArray(foodData)) {
+      if (!foodErr && Array.isArray(foodData) && foodData.length > 0) {
+        primarySuccess = true;
         for (const row of foodData as FoodItem[]) {
           itemMap.set(row.id, {
             ...row,
@@ -172,36 +254,16 @@ export async function loadFoodItems(options?: { forceRefresh?: boolean }): Promi
       console.warn('[Supabase] Could not load food_items:', err);
     }
 
-    try {
-      const { data: menuData, error: menuErr } = await supabase
-        .from('menu_items')
-        .select('*')
-        .order('created_at', { ascending: true });
+    // Only hit legacy fallback table `menu_items` if `food_items` returned 0 rows or errored
+    if (!primarySuccess) {
+      try {
+        const { data: menuData, error: menuErr } = await supabase
+          .from('menu_items')
+          .select(MENU_ITEM_COLUMNS)
+          .order('created_at', { ascending: true });
 
-      if (!menuErr && Array.isArray(menuData)) {
-        for (const row of menuData as any[]) {
-          const existing = itemMap.get(row.id);
-          if (existing) {
-            const miUpdated = Date.parse(row.updated_at || '') || 0;
-            const fiUpdated = Date.parse(existing.updated_at || '') || 0;
-            if (miUpdated > fiUpdated) {
-              itemMap.set(row.id, {
-                ...existing,
-                name: row.name || existing.name,
-                description: row.description ?? existing.description,
-                price: parseFloat(row.price) || existing.price,
-                image_url: resolveFoodImageUrl(
-                  row.image_url || existing.image_url,
-                  row.name || existing.name,
-                  row.category || existing.category_name
-                ),
-                category_name: row.category || existing.category_name,
-                is_available:
-                  row.available !== undefined ? Boolean(row.available) : existing.is_available,
-                updated_at: row.updated_at,
-              });
-            }
-          } else {
+        if (!menuErr && Array.isArray(menuData)) {
+          for (const row of menuData as any[]) {
             itemMap.set(row.id, {
               id: row.id,
               name: row.name,
@@ -218,14 +280,15 @@ export async function loadFoodItems(options?: { forceRefresh?: boolean }): Promi
             });
           }
         }
+      } catch {
+        // Ignore secondary table read failure
       }
-    } catch {
-      // Ignore secondary table read failure
     }
 
     const result = Array.from(itemMap.values());
     if (result.length > 0) {
-      cachedFoodItemsResult = { data: result, expiresAt: Date.now() + 5000 };
+      cachedFoodItemsResult = { data: result, expiresAt: Date.now() + MENU_CACHE_TTL_MS };
+      writeStorageCache(MENU_CACHE_STORAGE_KEY, result);
     }
     return result;
   })().finally(() => {
@@ -256,6 +319,8 @@ export async function createFoodItem(
       : `item-${Date.now()}`);
   const now = new Date().toISOString();
 
+  const cleanImageUrl = sanitizeFoodImageUrlForDb(item.image_url, item.name, item.category_name);
+
   const foodRow = {
     id: itemId,
     category_id: item.category_id,
@@ -263,7 +328,7 @@ export async function createFoodItem(
     name: item.name,
     description: item.description || '',
     price: Number(item.price),
-    image_url: resolveFoodImageUrl(item.image_url, item.name, item.category_name),
+    image_url: cleanImageUrl,
     is_available: item.is_available !== undefined ? Boolean(item.is_available) : true,
     is_veg: Boolean(item.is_veg),
     display_order: Number(item.display_order) || 0,
@@ -272,7 +337,7 @@ export async function createFoodItem(
   };
 
   const [{ data: foodData, error: foodErr }, { error: menuErr }] = await Promise.all([
-    client.from('food_items').upsert([foodRow], { onConflict: 'id' }).select().single(),
+    client.from('food_items').upsert([foodRow], { onConflict: 'id' }).select(FOOD_ITEM_COLUMNS).single(),
     client.from('menu_items').upsert(
       [
         {
@@ -350,7 +415,7 @@ export async function updateFoodItem(
 
   const normalizedImageUrl =
     updates.image_url !== undefined
-      ? resolveFoodImageUrl(updates.image_url, existingName, existingCategory)
+      ? sanitizeFoodImageUrlForDb(updates.image_url, existingName, existingCategory)
       : undefined;
 
   const now = new Date().toISOString();
@@ -374,7 +439,7 @@ export async function updateFoodItem(
   if (updates.is_available !== undefined) menuUpdates.available = updates.is_available;
 
   const [{ data: foodData, error: foodErr }] = await Promise.all([
-    client.from('food_items').update(foodUpdates).eq('id', id).select().maybeSingle(),
+    client.from('food_items').update(foodUpdates).eq('id', id).select(FOOD_ITEM_COLUMNS).maybeSingle(),
     client.from('menu_items').update(menuUpdates).eq('id', id),
   ]);
 
@@ -451,8 +516,15 @@ export async function deleteFoodItem(id: string, _adminToken?: string): Promise<
 export async function loadFoodCategories(options?: { forceRefresh?: boolean }): Promise<FoodCategory[]> {
   if (!supabase) return [];
 
-  if (!options?.forceRefresh && cachedCategoriesResult && cachedCategoriesResult.expiresAt > Date.now()) {
-    return cachedCategoriesResult.data;
+  if (!options?.forceRefresh) {
+    if (cachedCategoriesResult && cachedCategoriesResult.expiresAt > Date.now()) {
+      return cachedCategoriesResult.data;
+    }
+    const stored = readStorageCache<FoodCategory[]>(CATEGORIES_CACHE_STORAGE_KEY, MENU_CACHE_TTL_MS);
+    if (Array.isArray(stored) && stored.length > 0) {
+      cachedCategoriesResult = { data: stored, expiresAt: Date.now() + MENU_CACHE_TTL_MS };
+      return stored;
+    }
   }
   if (inFlightCategoriesPromise) {
     return inFlightCategoriesPromise;
@@ -462,13 +534,14 @@ export async function loadFoodCategories(options?: { forceRefresh?: boolean }): 
     try {
       const { data, error } = await supabase
         .from('food_categories')
-        .select('*')
+        .select(FOOD_CATEGORY_COLUMNS)
         .order('display_order', { ascending: true });
 
       if (!error && Array.isArray(data)) {
         const list = data as FoodCategory[];
         if (list.length > 0) {
-          cachedCategoriesResult = { data: list, expiresAt: Date.now() + 5000 };
+          cachedCategoriesResult = { data: list, expiresAt: Date.now() + MENU_CACHE_TTL_MS };
+          writeStorageCache(CATEGORIES_CACHE_STORAGE_KEY, list);
         }
         return list;
       }
@@ -504,7 +577,7 @@ export async function createFoodCategory(
   const { data, error } = await client
     .from('food_categories')
     .insert([newCat])
-    .select()
+    .select(FOOD_CATEGORY_COLUMNS)
     .single();
 
   if (error || !data) {
@@ -518,6 +591,63 @@ export async function createFoodCategory(
   }
 
   return data as FoodCategory;
+}
+
+export async function loadRestaurantAndPricingConfig(
+  options?: { forceRefresh?: boolean }
+): Promise<SharedRestaurantAndPricingConfig> {
+  if (!options?.forceRefresh) {
+    if (cachedRestaurantAndPricing && cachedRestaurantAndPricing.expiresAt > Date.now()) {
+      return cachedRestaurantAndPricing.data;
+    }
+    const stored = readStorageCache<SharedRestaurantAndPricingConfig>(
+      RESTAURANT_CONFIG_CACHE_KEY,
+      RESTAURANT_CONFIG_TTL_MS
+    );
+    if (stored && (stored.restaurant || stored.pricingConfig)) {
+      cachedRestaurantAndPricing = {
+        data: stored,
+        expiresAt: Date.now() + RESTAURANT_CONFIG_TTL_MS,
+      };
+      return stored;
+    }
+  }
+  if (inFlightRestaurantAndPricing) {
+    return inFlightRestaurantAndPricing;
+  }
+
+  inFlightRestaurantAndPricing = (async () => {
+    const client = (await getCustomerSupabaseClient().catch(() => null)) || supabase;
+    if (!client) {
+      return { restaurant: null, pricingConfig: null };
+    }
+    try {
+      const [{ data: restData }, { data: priceData }] = await Promise.all([
+        client.from('restaurants').select(RESTAURANT_CONFIG_COLUMNS).limit(1).maybeSingle(),
+        client
+          .from('delivery_pricing_config')
+          .select(DELIVERY_PRICING_COLUMNS)
+          .eq('id', 'default')
+          .maybeSingle(),
+      ]);
+      const resolved: SharedRestaurantAndPricingConfig = {
+        restaurant: (restData as Record<string, any> | null) || null,
+        pricingConfig: (priceData as Record<string, any> | null) || null,
+      };
+      cachedRestaurantAndPricing = {
+        data: resolved,
+        expiresAt: Date.now() + RESTAURANT_CONFIG_TTL_MS,
+      };
+      writeStorageCache(RESTAURANT_CONFIG_CACHE_KEY, resolved);
+      return resolved;
+    } catch {
+      return { restaurant: null, pricingConfig: null };
+    }
+  })().finally(() => {
+    inFlightRestaurantAndPricing = null;
+  });
+
+  return inFlightRestaurantAndPricing;
 }
 
 // -----------------------------------------------------------------------------
@@ -598,25 +728,186 @@ export async function applyServerOrderStatusOverride(order: Order | null): Promi
   return merged || order;
 }
 
-export async function loadOrders(): Promise<Order[]> {
+const unsupportedOrderColumns = new Set<string>();
+
+export function getSafeOrderSelectClause(includeItems = true): string {
+  const baseCols = ORDER_SELECT_COLUMNS.split(',')
+    .map((c) => c.trim())
+    .filter((c) => c && !unsupportedOrderColumns.has(c))
+    .join(', ');
+  if (!includeItems) return baseCols;
+  return `${baseCols}, items:order_items(${ORDER_ITEM_SELECT_COLUMNS})`;
+}
+
+export async function loadOrderItemsForOrder(orderId: string): Promise<OrderItem[]> {
+  const client = await getWriteSupabaseClient();
+  if (!client || !orderId) return [];
+  try {
+    const { data, error } = await client
+      .from('order_items')
+      .select(ORDER_ITEM_SELECT_COLUMNS)
+      .eq('order_id', orderId);
+    if (!error && Array.isArray(data)) {
+      return normalizeOrderItems(data);
+    }
+  } catch {
+    // Non-fatal
+  }
+  return [];
+}
+
+export interface OrderSummaryStatRow {
+  id: string;
+  order_number: string;
+  customer_name: string;
+  customer_phone: string;
+  final_total: number;
+  order_status: OrderStatus;
+  payment_method: string;
+  payment_status: string;
+  created_at: string;
+}
+
+export async function loadLightweightOrderStats(
+  salesStartIso?: string
+): Promise<OrderSummaryStatRow[]> {
   const client = await getWriteSupabaseClient();
   if (!client) return [];
 
   try {
-    const { data, error } = await client
+    let query = client
       .from('orders')
-      .select('*, items:order_items(*)')
+      .select(ORDER_STATS_SELECT_COLUMNS)
       .order('created_at', { ascending: false });
-
+    if (salesStartIso) {
+      query = query.gte('created_at', salesStartIso);
+    }
+    const { data, error } = await query;
     if (!error && Array.isArray(data)) {
-      const normalized = data.map(normalizeOrderRecord);
-      return await applyServerOrderStatusOverrides(normalized);
+      return data as OrderSummaryStatRow[];
     }
   } catch (err) {
-    console.warn('[Supabase] Could not load orders:', err);
+    console.warn('[Supabase] Could not load lightweight order stats:', err);
+  }
+  return [];
+}
+
+export async function loadSalesOrdersForRange(
+  startIso: string,
+  endIso: string
+): Promise<Order[]> {
+  const client = await getWriteSupabaseClient();
+  if (!client) return [];
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const { data, error } = await client
+        .from('orders')
+        .select(getSafeOrderSelectClause(true))
+        .gte('created_at', startIso)
+        .lt('created_at', endIso)
+        .order('created_at', { ascending: false })
+        .limit(500);
+
+      if (!error && Array.isArray(data)) {
+        const normalized = data.map(normalizeOrderRecord);
+        return await applyServerOrderStatusOverrides(normalized);
+      }
+      const missingCol = extractMissingColumn(error);
+      if (missingCol && missingCol !== '__UNKNOWN__') {
+        unsupportedOrderColumns.add(missingCol);
+        continue;
+      }
+      break;
+    } catch (err) {
+      console.warn('[Supabase] Could not load sales orders:', err);
+      break;
+    }
+  }
+  return [];
+}
+
+export async function loadOrdersPage(params: {
+  page: number;
+  pageSize?: number;
+  statusFilter?: string;
+  paymentStatusFilter?: string;
+  paymentMethodFilter?: string;
+  dateFilter?: string; // YYYY-MM-DD in IST
+  searchQuery?: string;
+  salesStartIso?: string;
+}): Promise<{ orders: Order[]; totalCount: number }> {
+  const client = await getWriteSupabaseClient();
+  if (!client) return { orders: [], totalCount: 0 };
+
+  const pageSize = Math.max(1, Math.min(100, params.pageSize || 25));
+  const page = Math.max(0, params.page || 0);
+  const from = page * pageSize;
+  const to = from + pageSize - 1;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      let query = client
+        .from('orders')
+        .select(getSafeOrderSelectClause(true), { count: 'exact' })
+        .order('created_at', { ascending: false });
+
+      if (params.salesStartIso) {
+        query = query.gte('created_at', params.salesStartIso);
+      }
+      if (params.statusFilter && params.statusFilter !== 'all') {
+        query = query.eq('order_status', params.statusFilter);
+      }
+      if (params.paymentStatusFilter && params.paymentStatusFilter !== 'all') {
+        query = query.eq('payment_status', params.paymentStatusFilter);
+      }
+      if (params.paymentMethodFilter && params.paymentMethodFilter !== 'all') {
+        query = query.eq('payment_method', params.paymentMethodFilter);
+      }
+      if (params.dateFilter && /^\d{4}-\d{2}-\d{2}$/.test(params.dateFilter)) {
+        const startIst = new Date(`${params.dateFilter}T00:00:00+05:30`);
+        if (!isNaN(startIst.getTime())) {
+          const endIst = new Date(startIst.getTime() + 24 * 60 * 60 * 1000);
+          const effectiveStart =
+            params.salesStartIso && Date.parse(params.salesStartIso) > startIst.getTime()
+              ? params.salesStartIso
+              : startIst.toISOString();
+          query = query.gte('created_at', effectiveStart).lt('created_at', endIst.toISOString());
+        }
+      }
+      const q = String(params.searchQuery || '').trim().replace(/[,%()]/g, ' ');
+      if (q) {
+        query = query.or(
+          `order_number.ilike.%${q}%,customer_name.ilike.%${q}%,customer_phone.ilike.%${q}%,delivery_address.ilike.%${q}%`
+        );
+      }
+
+      const { data, count, error } = await query.range(from, to);
+
+      if (!error && Array.isArray(data)) {
+        const normalized = data.map(normalizeOrderRecord);
+        const merged = await applyServerOrderStatusOverrides(normalized);
+        return { orders: merged, totalCount: typeof count === 'number' ? count : merged.length };
+      }
+
+      const missingCol = extractMissingColumn(error);
+      if (missingCol && missingCol !== '__UNKNOWN__') {
+        unsupportedOrderColumns.add(missingCol);
+        continue;
+      }
+      break;
+    } catch (err) {
+      console.warn('[Supabase] Could not load paginated orders:', err);
+      break;
+    }
   }
 
-  return [];
+  return { orders: [], totalCount: 0 };
+}
+
+export async function loadOrders(): Promise<Order[]> {
+  const { orders } = await loadOrdersPage({ page: 0, pageSize: 50 });
+  return orders;
 }
 
 const OPTIONAL_ORDER_COLUMNS = [
@@ -708,7 +999,7 @@ export async function createOrder(
 
   for (let attempt = 0; attempt < 15; attempt++) {
     const res = authUserId
-      ? await client.from('orders').insert([payloadToInsert]).select('*').maybeSingle()
+      ? await client.from('orders').insert([payloadToInsert]).select(getSafeOrderSelectClause(false)).maybeSingle()
       : await client.from('orders').insert([payloadToInsert]);
     orderErr = res.error;
     if (!orderErr) {
@@ -730,7 +1021,7 @@ export async function createOrder(
         try {
           const { data: existingDup } = await client
             .from('orders')
-            .select('*, items:order_items(*)')
+            .select(getSafeOrderSelectClause(true))
             .eq('idempotency_key', idempKeyVal)
             .maybeSingle();
           if (existingDup) {
@@ -1135,7 +1426,7 @@ export async function fetchLiveOrderByNumberOrId(
     }
 
     try {
-      let query = client.from('orders').select('*, items:order_items(*)');
+      let query = client.from('orders').select(getSafeOrderSelectClause(true));
       if (orderId) {
         query = query.eq('id', orderId);
       } else if (cleanNum) {
@@ -1229,10 +1520,10 @@ export async function fetchLatestActiveOrderForCustomer(params: {
 
     const { data, error } = await client
       .from('orders')
-      .select('*, items:order_items(*)')
+      .select(getSafeOrderSelectClause(true))
       .or(filters.join(','))
       .order('created_at', { ascending: false })
-      .limit(10);
+      .limit(5);
 
     if (!error && Array.isArray(data)) {
       return await pickNewestActive(data);
@@ -1314,7 +1605,11 @@ export async function loadReviews(publishedOnly = false): Promise<OrderReview[]>
     const readSupabase = async (): Promise<OrderReview[]> => {
       if (!client) return [];
       try {
-        let query = client.from('reviews').select('*').order('created_at', { ascending: false });
+        let query = client
+          .from('reviews')
+          .select(REVIEW_SELECT_COLUMNS)
+          .order('created_at', { ascending: false })
+          .limit(100);
         if (publishedOnly) {
           query = query.eq('status', 'published');
         }
@@ -1359,7 +1654,7 @@ export async function loadReviews(publishedOnly = false): Promise<OrderReview[]>
     const sorted = Array.from(merged.values()).sort(
       (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
     );
-    cachedReviewsByScope.set(scopeKey, { data: sorted, expiresAt: Date.now() + 5000 });
+    cachedReviewsByScope.set(scopeKey, { data: sorted, expiresAt: Date.now() + REVIEWS_CACHE_TTL_MS });
     return sorted;
   })().finally(() => {
     inFlightReviewsByScope.delete(scopeKey);
@@ -1420,7 +1715,7 @@ export async function createReview(
       const { data, error } = await client
         .from('reviews')
         .insert([supaPayload])
-        .select()
+        .select(REVIEW_SELECT_COLUMNS)
         .single();
 
       if (!error && data && !savedReview) {

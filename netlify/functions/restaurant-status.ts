@@ -110,9 +110,7 @@ export const handler = async (event: any) => {
 
   // Verify owner authorization against admin_config or configured owner email
   let isAuthorizedOwner = false;
-  const configuredOwnerEmail = String(
-    process.env.OWNER_ADMIN_EMAIL || 'ranjithlakkakula2006@gmail.com'
-  )
+  const configuredOwnerEmail = String(process.env.OWNER_ADMIN_EMAIL || '')
     .trim()
     .toLowerCase();
   if (configuredOwnerEmail && callerEmail === configuredOwnerEmail) {
@@ -131,13 +129,19 @@ export const handler = async (event: any) => {
         adminCfg.auth_user_id === authUser.id ||
         String(adminCfg.admin_email || '').trim().toLowerCase() === callerEmail;
     } else {
-      // Ensure caller is not a customer account when admin_config is not yet present
+      const provider = String(authUser?.app_metadata?.provider || '').toLowerCase();
+      const meta = authUser?.user_metadata || {};
+      const hasCustomerMeta = Boolean(meta.date_of_birth || meta.phone || meta.whatsapp_number);
       const { data: custMatch } = await readClient
         .from('customers')
-        .select('id')
+        .select('id, auth_user_id')
         .ilike('email', callerEmail)
         .maybeSingle();
-      if (!custMatch) {
+      const isGenuineCustomer = Boolean(
+        custMatch &&
+          (provider !== 'email' || hasCustomerMeta || custMatch.auth_user_id === authUser.id)
+      );
+      if (!isGenuineCustomer) {
         isAuthorizedOwner = true;
       }
     }

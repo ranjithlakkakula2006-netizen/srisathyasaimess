@@ -218,7 +218,15 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
       }
     };
 
-    refreshLiveTracker();
+    let lastTrackerRefreshAt = 0;
+    const throttledRefresh = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastTrackerRefreshAt < 15000) return;
+      lastTrackerRefreshAt = now;
+      refreshLiveTracker();
+    };
+
+    throttledRefresh(true);
 
     getCustomerSupabaseClient()
       .then((client) => {
@@ -235,13 +243,13 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
                 (payload.new.id === selectedOrder.id ||
                   payload.new.order_number === selectedOrder.order_number)
               ) {
-                refreshLiveTracker();
+                throttledRefresh(true);
               } else if (
                 orderList.some(
                   (o) => o.id === payload.new.id || o.order_number === payload.new.order_number
                 )
               ) {
-                refreshLiveTracker();
+                throttledRefresh(true);
               }
             }
           )
@@ -249,20 +257,20 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
       })
       .catch(() => {});
 
-    const interval = setInterval(refreshLiveTracker, 4000);
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible') refreshLiveTracker();
+      if (document.visibilityState === 'visible') throttledRefresh(false);
     };
-    window.addEventListener('focus', refreshLiveTracker);
+    const handleFocus = () => throttledRefresh(false);
+    const handleStatusEvent = () => throttledRefresh(true);
+    window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('sai_mess_order_status_updated', refreshLiveTracker);
+    window.addEventListener('sai_mess_order_status_updated', handleStatusEvent);
 
     return () => {
       isMounted = false;
-      clearInterval(interval);
-      window.removeEventListener('focus', refreshLiveTracker);
+      window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('sai_mess_order_status_updated', refreshLiveTracker);
+      window.removeEventListener('sai_mess_order_status_updated', handleStatusEvent);
       if (realtimeChannel) {
         getCustomerSupabaseClient()
           .then((client) => {

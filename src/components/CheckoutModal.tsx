@@ -16,6 +16,10 @@ import {
   Search,
   RefreshCw,
   Tag,
+  Home,
+  Briefcase,
+  Bookmark,
+  Trash2,
 } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
@@ -31,6 +35,15 @@ import { createOrder, generateUniqueOrderNumber } from '../services/supabaseServ
 import { invokeDeliveryDistanceCalculation } from '../services/deliveryDistanceService';
 import { getCustomerSupabaseClient } from '../lib/supabaseClient';
 import { supabase } from '../supabaseClient';
+import {
+  SavedAddressLabel,
+  SavedCustomerAddress,
+  deleteSavedAddress,
+  getDefaultSavedAddress,
+  loadSavedAddresses,
+  saveCustomerAddress,
+  saveLastOrderSummary,
+} from '../utils/customerShortcuts';
 
 interface CheckoutModalProps {
   isOpen: boolean;
@@ -237,11 +250,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     removeSoldOutItems,
   } = useCart();
   const {
-    canOrder,
+    radiusRestrictionEnabled,
+    isWithinDeliveryRadius,
     t,
-    notifyOrderBlocked,
   } = useLocation();
-  const blockedTooltip = t.turnOnToOrder;
+  const blockedTooltip = t.outsideRadiusShort;
   const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
   const { isClosedToday } = useRestaurantStatus();
 
@@ -305,6 +318,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [deliveryAddress, setDeliveryAddress] = useState<string>(getStoredAddress);
   const [notes, setNotes] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash_on_delivery');
+
+  const addressScope =
+    customer?.id || customer?.phone || customer?.whatsapp_number || customerPhone || 'guest';
+  const [savedAddresses, setSavedAddresses] = useState<SavedCustomerAddress[]>(() =>
+    loadSavedAddresses(addressScope)
+  );
+  const [saveAddressLabel, setSaveAddressLabel] = useState<SavedAddressLabel>('Home');
 
   const lastAutoFilledCustomerIdRef = useRef<string | null>(null);
 
@@ -500,13 +520,63 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     };
   }, []);
 
-  // Synchronize customer profile and GPS coordinates anytime modal is opened
+  const handleSelectSavedAddress = useCallback(
+    async (saved: SavedCustomerAddress) => {
+      if (autocompleteTimerRef.current) clearTimeout(autocompleteTimerRef.current);
+      if (recalcTimerRef.current) clearTimeout(recalcTimerRef.current);
+      suppressAutocompleteRef.current = true;
+      addressDirtyRef.current = false;
+      selectedPlaceIdRef.current = null;
+      setShowSuggestions(false);
+      setAddressSuggestions([]);
+      setDeliveryAddress(saved.address);
+      setErrorMessage('');
+      try {
+        localStorage.setItem('sai_mess_customer_address', saved.address);
+      } catch {}
+
+      if (
+        typeof saved.latitude === 'number' &&
+        typeof saved.longitude === 'number' &&
+        Number.isFinite(saved.latitude) &&
+        Number.isFinite(saved.longitude)
+      ) {
+        setCoords({
+          latitude: saved.latitude,
+          longitude: saved.longitude,
+          google_maps_url: `https://www.google.com/maps?q=${saved.latitude},${saved.longitude}`,
+        });
+        setLocationStatus('granted');
+        await updateUserLocation(
+          { latitude: saved.latitude, longitude: saved.longitude },
+          saved.address
+        );
+      } else {
+        await triggerAddressRecalculation(saved.address, null);
+      }
+    },
+    [updateUserLocation]
+  );
+
+  const handleDeleteSavedAddress = useCallback(
+    (id: string) => {
+      const updated = deleteSavedAddress(id, addressScope);
+      setSavedAddresses(updated);
+    },
+    [addressScope]
+  );
+
+  // Synchronize customer profile, saved addresses, and GPS coordinates anytime modal is opened
   useEffect(() => {
     if (isOpen) {
       addressDirtyRef.current = false;
+      const loadedAddresses = loadSavedAddresses(addressScope);
+      setSavedAddresses(loadedAddresses);
+
       const name = getStoredName();
       const phone = getStoredPhone();
-      const addr = confirmedAddress || getStoredAddress();
+      const defaultSaved = getDefaultSavedAddress(addressScope);
+      const addr = confirmedAddress || getStoredAddress() || defaultSaved?.address || '';
 
       if (name) setCustomerName(name);
       if (phone) setCustomerPhone(phone);
@@ -532,11 +602,30 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             updateUserLocation(userCoords, addr || null);
           }
         }
+      } else if (
+        defaultSaved &&
+        !confirmedAddress &&
+        !getStoredAddress() &&
+        typeof defaultSaved.latitude === 'number' &&
+        typeof defaultSaved.longitude === 'number'
+      ) {
+        setCoords({
+          latitude: defaultSaved.latitude,
+          longitude: defaultSaved.longitude,
+          google_maps_url: `https://www.google.com/maps?q=${defaultSaved.latitude},${defaultSaved.longitude}`,
+        });
+        setLocationStatus('granted');
+        if (deliveryStatus === 'idle') {
+          updateUserLocation(
+            { latitude: defaultSaved.latitude, longitude: defaultSaved.longitude },
+            defaultSaved.address
+          );
+        }
       } else if (addr.trim().length >= 3 && deliveryStatus === 'idle') {
         triggerAddressRecalculation(addr.trim(), selectedPlaceIdRef.current);
       }
     }
-  }, [customer, isOpen, confirmedAddress]);
+  }, [customer, isOpen, confirmedAddress, addressScope]);
 
   // Sync couponCode input if applied in CartDrawer
   useEffect(() => {
@@ -591,7 +680,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       if (client) {
         const { data: dbCoupon } = await client
           .from('birthday_coupons')
-          .select('*')
+          .select('id, code, status, offer_type, discount_value, min_order_amount, min_order_value, max_discount_amount, max_discount_cap, valid_until')
           .eq('code', code)
           .maybeSingle();
         if (dbCoupon) matchedCoupon = dbCoupon;
@@ -681,6 +770,33 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
     return null;
   });
+
+  const handleSaveCurrentAddress = useCallback(() => {
+    const trimmed = deliveryAddress.trim();
+    if (trimmed.length < 4) return;
+    const updated = saveCustomerAddress(
+      {
+        label: saveAddressLabel,
+        address: trimmed,
+        latitude: coords?.latitude,
+        longitude: coords?.longitude,
+        city: customerCity || undefined,
+        pincode: customerPincode || undefined,
+        isDefault: savedAddresses.length === 0,
+      },
+      addressScope
+    );
+    setSavedAddresses(updated);
+  }, [
+    deliveryAddress,
+    saveAddressLabel,
+    coords?.latitude,
+    coords?.longitude,
+    customerCity,
+    customerPincode,
+    savedAddresses.length,
+    addressScope,
+  ]);
 
   // Processing state
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -953,7 +1069,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       // 2. CASH ON DELIVERY (COD) FLOW
       // -------------------------------------------------------------
       if (paymentMethod === 'cash_on_delivery') {
-        if (!canOrder) {
+        if (radiusRestrictionEnabled && !isWithinDeliveryRadius) {
           throw new Error(blockedTooltip);
         }
 
@@ -1083,6 +1199,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           completedSubmissionKeysRef.current.add(clientGeneratedIdempotencyKey);
           openOwnerWhatsAppForOrder(createdOrder, activeCoords);
         }
+        saveCustomerAddress(
+          {
+            address: createdOrder.delivery_address,
+            latitude: activeCoords.latitude,
+            longitude: activeCoords.longitude,
+            city: customerCity || undefined,
+            pincode: customerPincode || undefined,
+          },
+          addressScope
+        );
+        saveLastOrderSummary(createdOrder, addressScope);
         clearCart();
         setIsSubmitting(false);
         onClose();
@@ -1093,7 +1220,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       // -------------------------------------------------------------
       // 3. PAY ONLINE WITH RAZORPAY FLOW
       // -------------------------------------------------------------
-      if (!canOrder) {
+      if (radiusRestrictionEnabled && !isWithinDeliveryRadius) {
         throw new Error(blockedTooltip);
       }
 
@@ -1195,6 +1322,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 completedSubmissionKeysRef.current.add(dedupeKey);
                 openOwnerWhatsAppForOrder(verifyData.order, activeCoords);
               }
+              saveCustomerAddress(
+                {
+                  address: verifyData.order.delivery_address || orderPayload.delivery_address,
+                  latitude: activeCoords.latitude,
+                  longitude: activeCoords.longitude,
+                  city: customerCity || undefined,
+                  pincode: customerPincode || undefined,
+                },
+                addressScope
+              );
+              saveLastOrderSummary(verifyData.order, addressScope);
               clearCart();
               setIsSubmitting(false);
               setIsVerifyingPayment(false);
@@ -1431,7 +1569,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md bg-white text-[#5B4632] border border-[#DFCFC0] hover:bg-[#FAF7F2] transition-colors cursor-pointer"
                   >
                     <Search className="w-3 h-3 text-[#C8792C]" />
-                    <span>Change Location</span>
+                    <span>Search Map</span>
                   </button>
                   <button
                     type="button"
@@ -1448,6 +1586,70 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Saved Customer Addresses Quick Selector */}
+              {savedAddresses.length > 0 && (
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-semibold text-[#725941] block">
+                    Saved Delivery Addresses (1-Tap Fill):
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {savedAddresses.map((saved) => {
+                      const isSelected =
+                        deliveryAddress.trim().toLowerCase() === saved.address.trim().toLowerCase();
+                      const LabelIcon =
+                        saved.label === 'Work'
+                          ? Briefcase
+                          : saved.label === 'Other'
+                          ? Bookmark
+                          : Home;
+                      return (
+                        <div
+                          key={saved.id}
+                          className={`inline-flex items-center rounded-lg border text-xs transition-all max-w-full ${
+                            isSelected
+                              ? 'bg-[#5B4632] text-[#F4D9A0] border-[#5B4632]'
+                              : 'bg-[#FAF7F2] text-[#3D2D1F] border-[#DFCFC0] hover:border-[#C8792C]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleSelectSavedAddress(saved)}
+                            className="px-2.5 py-1.5 flex items-center gap-1.5 text-left min-w-0 cursor-pointer"
+                            title={saved.address}
+                          >
+                            <LabelIcon className="w-3.5 h-3.5 shrink-0" />
+                            <span className="font-bold shrink-0">{saved.label}:</span>
+                            <span className="truncate max-w-[180px] sm:max-w-[230px] opacity-90">
+                              {saved.address}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSavedAddress(saved.id)}
+                            aria-label={`Remove ${saved.label} address`}
+                            className={`pr-2 pl-1 py-1.5 opacity-65 hover:opacity-100 cursor-pointer ${
+                              isSelected ? 'text-[#F4D9A0]' : 'text-stone-500 hover:text-red-600'
+                            }`}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Prompt when location isn't calculated yet at Checkout */}
+              {!coords && deliveryStatus === 'idle' && (
+                <div className="p-3 bg-amber-50/90 border border-amber-200 rounded-lg text-xs text-amber-950 flex items-start gap-2">
+                  <MapPin className="w-4 h-4 text-[#C8792C] shrink-0 mt-0.5" />
+                  <p className="leading-snug">
+                    Enter or select your delivery address below, or tap <strong>Use Live GPS</strong> to verify distance and calculate your delivery fee.
+                  </p>
+                </div>
+              )}
 
               {coords && deliveryStatus === 'calculated' && distanceKm !== null && (
                 <div
@@ -1621,6 +1823,39 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   }}
                   className="w-full px-3.5 py-2.5 text-xs sm:text-sm bg-white border border-stone-300 rounded-lg text-stone-900 placeholder:text-stone-400 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500/30 focus:border-amber-600 transition-all font-medium"
                 />
+
+                {/* 1-Click Save Current Address shortcut */}
+                {deliveryAddress.trim().length >= 5 &&
+                  !savedAddresses.some(
+                    (s) => s.address.trim().toLowerCase() === deliveryAddress.trim().toLowerCase()
+                  ) && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 bg-[#FAF7F2] border border-[#EFE8DF] rounded-lg px-2.5 py-1.5 text-[11px]">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[#725941] font-medium">Save as:</span>
+                        {(['Home', 'Work', 'Other'] as const).map((lbl) => (
+                          <button
+                            key={lbl}
+                            type="button"
+                            onClick={() => setSaveAddressLabel(lbl)}
+                            className={`px-2 py-0.5 rounded font-semibold cursor-pointer transition-colors ${
+                              saveAddressLabel === lbl
+                                ? 'bg-[#5B4632] text-[#F4D9A0]'
+                                : 'bg-white border border-[#DFCFC0] text-[#5B4632] hover:bg-[#EFE8DF]'
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleSaveCurrentAddress}
+                        className="font-bold text-[#C8792C] hover:text-[#B46A21] underline cursor-pointer"
+                      >
+                        + Save Address
+                      </button>
+                    </div>
+                  )}
 
                 {showSuggestions && (addressSuggestions.length > 0 || isLoadingSuggestions) && (
                   <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-[#DFCFC0] rounded-xl shadow-xl overflow-hidden max-h-56 overflow-y-auto">
@@ -1993,22 +2228,28 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <AlertCircle className="w-4 h-4 text-stone-600" />
                   <span>Restaurant Closed Today &bull; Orders Blocked</span>
                 </button>
-              ) : !canOrder ? (
-                <span
-                  onClick={() => notifyOrderBlocked(true)}
+              ) : radiusRestrictionEnabled && !isWithinDeliveryRadius ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-stone-300 text-stone-600 font-bold text-xs sm:text-sm rounded-xl cursor-not-allowed opacity-85 shadow-none flex items-center justify-center gap-2"
                   title={blockedTooltip}
-                  className="w-full sm:w-auto inline-flex cursor-not-allowed"
                 >
-                  <button
-                    type="button"
-                    disabled
-                    className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-stone-300 text-stone-600 font-bold text-xs sm:text-sm rounded-xl cursor-not-allowed pointer-events-none opacity-85 shadow-none flex items-center justify-center gap-2"
-                    title={blockedTooltip}
-                  >
-                    <MapPin className="w-4 h-4 shrink-0" />
-                    <span>{blockedTooltip}</span>
-                  </button>
-                </span>
+                  <MapPin className="w-4 h-4 shrink-0" />
+                  <span>{blockedTooltip}</span>
+                </button>
+              ) : !coords && deliveryAddress.trim().length < 3 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    addressInputRef.current?.focus();
+                    addressInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }}
+                  className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-[#5B4632] hover:bg-[#3F3021] text-[#F4D9A0] font-bold text-xs sm:text-sm rounded-xl shadow-md flex items-center justify-center gap-2 cursor-pointer transition-all"
+                >
+                  <MapPin className="w-4 h-4 shrink-0" />
+                  <span>Enter Delivery Address or Use GPS</span>
+                </button>
               ) : (
                 <button
                   type="submit"
@@ -2016,8 +2257,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     hasSoldOutItems ||
                     isSubmitting ||
                     isVerifyingPayment ||
-                    deliveryStatus === 'calculating' ||
-                    deliveryStatus === 'error'
+                    deliveryStatus === 'calculating'
                   }
                   className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-[#C8792C] hover:bg-[#B46A21] active:scale-[0.98] text-white font-bold text-xs sm:text-sm rounded-xl shadow-md shadow-amber-950/20 flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-60 disabled:cursor-not-allowed"
                 >

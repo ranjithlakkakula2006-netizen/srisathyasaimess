@@ -23,9 +23,10 @@ interface SingleAdminAuthPageProps {
   onLoginSuccess: () => void;
   allowSetup?: boolean;
   isRecoveryMode?: boolean;
+  initialNotice?: string;
 }
 
-type AuthViewMode = 'login' | 'register' | 'change' | 'forgot' | 'recovery';
+type AuthViewMode = 'login' | 'register' | 'change' | 'recovery';
 
 export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
   isOpen,
@@ -33,11 +34,12 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
   onLoginSuccess,
   allowSetup = false,
   isRecoveryMode = false,
+  initialNotice = '',
 }) => {
   const {
     login,
     registerSingleAdmin,
-    sendAdminPasswordReset,
+    resendAdminConfirmationEmail,
     completeAdminPasswordRecovery,
     changeAdminCredentials,
     isSlotClaimed,
@@ -67,6 +69,8 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
 
   // Feedback & Loading
   const [isLoading, setIsLoading] = useState(false);
+  const [isResendingConfirm, setIsResendingConfirm] = useState(false);
+  const [needsEmailVerification, setNeedsEmailVerification] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
 
@@ -75,7 +79,8 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setErrorMessage('');
-    setSuccessMessage('');
+    setSuccessMessage(initialNotice || '');
+    setNeedsEmailVerification(false);
     setPassword('');
     setConfirmPassword('');
     setCurrentPassword('');
@@ -90,18 +95,21 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
     setMode('login');
 
     let active = true;
-    if (allowSetup) {
+    if (!isSlotClaimed || allowSetup) {
       setIsCheckingSlot(true);
     }
 
-    checkSlotStatus()
+    checkSlotStatus({ checkServerFallback: !isSlotClaimed })
       .then((status) => {
         if (!active) return;
         if (status.claimed_email) {
           setCurrentEmail(status.claimed_email);
+          setEmail((prev) => prev || status.claimed_email || '');
         }
         if (allowSetup && !status.is_claimed) {
           setMode('register');
+        } else if (status.is_claimed && mode === 'register') {
+          setMode('login');
         }
       })
       .catch(() => {})
@@ -112,13 +120,34 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
     return () => {
       active = false;
     };
-  }, [isOpen, allowSetup, effectiveRecovery]);
+  }, [isOpen, allowSetup, effectiveRecovery, initialNotice]);
 
   if (!isOpen) return null;
 
   const resetMessages = () => {
     setErrorMessage('');
     setSuccessMessage('');
+    setNeedsEmailVerification(false);
+  };
+
+  const handleResendConfirmation = async () => {
+    const targetEmail = (email || claimedAdminEmail || '').trim().toLowerCase();
+    if (!targetEmail) {
+      setErrorMessage('Enter your Admin Gmail address first to resend confirmation.');
+      return;
+    }
+    setIsResendingConfirm(true);
+    const res = await resendAdminConfirmationEmail(targetEmail);
+    setIsResendingConfirm(false);
+    if (res.success) {
+      setErrorMessage('');
+      setSuccessMessage(
+        res.message ||
+          `Confirmation email resent to ${targetEmail}! Check your Gmail inbox and click the link.`
+      );
+    } else {
+      setErrorMessage(res.error || 'Could not resend confirmation email.');
+    }
   };
 
   const switchMode = (nextMode: AuthViewMode) => {
@@ -166,9 +195,10 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
 
       if (res.success) {
         if (res.requiresEmailVerification) {
+          setNeedsEmailVerification(true);
           setSuccessMessage(
             res.message ||
-              'New Admin Gmail and password created! Please verify the link in your Gmail inbox and then Sign In.'
+              'New Admin Gmail and password created in Supabase! Please verify the link in your Gmail inbox and then Sign In.'
           );
           setPassword('');
           setConfirmPassword('');
@@ -214,6 +244,7 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
           onLoginSuccess();
         }, 900);
       } else {
+        setNeedsEmailVerification(Boolean(res.requiresEmailVerification));
         setErrorMessage(res.error || 'Invalid admin credentials. Please verify your Gmail and password.');
       }
     } catch {
@@ -222,42 +253,13 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
     }
   };
 
-  // MODE: Forgot Password (Send Reset Email)
-  const handleForgotSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    resetMessages();
-
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail) {
-      setErrorMessage('Please enter your registered Admin Gmail address.');
-      return;
-    }
-
-    setIsLoading(true);
-    try {
-      const res = await sendAdminPasswordReset(cleanEmail);
-      setIsLoading(false);
-
-      if (res.success) {
-        setSuccessMessage(
-          res.message || 'Password reset link sent to your Gmail. Open your inbox to reset your password.'
-        );
-      } else {
-        setErrorMessage(res.error || 'Failed to send reset link.');
-      }
-    } catch {
-      setIsLoading(false);
-      setErrorMessage('Connection error while sending reset email.');
-    }
-  };
-
   // MODE: Complete Password Recovery (from email reset link)
   const handleRecoverySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
 
-    if (!password || password.length < 6) {
-      setErrorMessage('New password must be at least 6 characters long.');
+    if (!password || password.length < 8) {
+      setErrorMessage('New password must be at least 8 characters long.');
       return;
     }
     if (password !== confirmPassword) {
@@ -271,10 +273,10 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
       setIsLoading(false);
 
       if (res.success) {
-        setSuccessMessage(res.message || 'Password updated! Opening Admin Dashboard...');
-        setTimeout(() => {
-          onLoginSuccess();
-        }, 1000);
+        setPassword('');
+        setConfirmPassword('');
+        setMode('login');
+        setSuccessMessage(res.message || 'Password updated! Please sign in with your new password.');
       } else {
         setErrorMessage(res.error || 'Could not reset password.');
       }
@@ -350,12 +352,6 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
           title: 'Change Admin Gmail / Password',
           subtitle:
             'Verify your current Admin Gmail and password to switch to a new Gmail address or update your password.',
-        };
-      case 'forgot':
-        return {
-          badge: 'Password Recovery',
-          title: 'Reset Admin Password',
-          subtitle: 'Enter your registered Admin Gmail to receive a secure password reset link.',
         };
       case 'recovery':
         return {
@@ -441,8 +437,28 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
           {errorMessage && (
             <div className="mx-6 sm:mx-8 mb-4 p-3.5 bg-red-950/80 border border-red-500/40 rounded-xl text-xs text-red-200 flex items-start gap-2.5 animate-shake">
               <ShieldAlert className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-              <div className="space-y-1">
+              <div className="space-y-2">
                 <span className="font-medium leading-relaxed block">{errorMessage}</span>
+                {needsEmailVerification && (
+                  <button
+                    type="button"
+                    onClick={handleResendConfirmation}
+                    disabled={isResendingConfirm}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    {isResendingConfirm ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Resending Confirmation Email...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mail className="w-3.5 h-3.5" />
+                        <span>Resend Confirmation Email</span>
+                      </>
+                    )}
+                  </button>
+                )}
                 {mode === 'register' && isSlotClaimed && (
                   <button
                     type="button"
@@ -460,7 +476,29 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
           {successMessage && (
             <div className="mx-6 sm:mx-8 mb-4 p-3.5 bg-emerald-950/80 border border-emerald-500/40 rounded-xl text-xs text-emerald-200 flex items-start gap-2.5">
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              <span className="font-semibold leading-relaxed">{successMessage}</span>
+              <div className="space-y-2">
+                <span className="font-semibold leading-relaxed block">{successMessage}</span>
+                {needsEmailVerification && (
+                  <button
+                    type="button"
+                    onClick={handleResendConfirmation}
+                    disabled={isResendingConfirm}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    {isResendingConfirm ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Resending...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mail className="w-3.5 h-3.5" />
+                        <span>Resend Confirmation Email</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -611,18 +649,9 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
               </div>
 
               <div className="space-y-1.5 text-left">
-                <div className="flex items-center justify-between">
-                  <label className="block text-xs font-bold text-stone-300 uppercase tracking-wider">
-                    Password
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => switchMode('forgot')}
-                    className="text-[11px] font-semibold text-amber-400 hover:text-amber-300 underline cursor-pointer"
-                  >
-                    Forgot Password?
-                  </button>
-                </div>
+                <label className="block text-xs font-bold text-stone-300 uppercase tracking-wider">
+                  Password
+                </label>
                 <div className="relative">
                   <Lock className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-amber-400/70" />
                   <input
@@ -842,70 +871,7 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
           )}
 
           {/* ============================================================ */}
-          {/* MODE 4: FORGOT PASSWORD (EMAIL RESET LINK)                   */}
-          {/* ============================================================ */}
-          {!isCheckingSlot && mode === 'forgot' && (
-            <form onSubmit={handleForgotSubmit} className="p-6 sm:p-8 pt-0 space-y-4">
-              <div className="space-y-1.5 text-left">
-                <label className="block text-xs font-bold text-stone-300 uppercase tracking-wider">
-                  Registered Admin Gmail
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-amber-400/70" />
-                  <input
-                    type="email"
-                    required
-                    autoFocus
-                    placeholder="Enter your admin Gmail"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    disabled={isLoading}
-                    className="w-full pl-10 pr-3.5 py-3 text-xs sm:text-sm bg-stone-950/90 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:bg-stone-900 focus:border-amber-500 outline-none transition-all"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={isLoading || !email}
-                className="w-full py-3.5 px-4 bg-gradient-to-r from-amber-400 via-amber-500 to-amber-600 hover:from-amber-300 hover:to-amber-500 text-stone-950 font-bold uppercase tracking-wider text-xs sm:text-sm rounded-xl shadow-[0_4px_25px_rgba(245,158,11,0.35)] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                {isLoading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin text-stone-950" />
-                    <span>Sending Reset Link...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>Send Password Reset Email</span>
-                    <ArrowRight className="w-4 h-4 text-stone-950" />
-                  </>
-                )}
-              </button>
-
-              <div className="pt-3 border-t border-stone-800/80 text-center space-y-2">
-                {!isSlotClaimed && (
-                  <button
-                    type="button"
-                    onClick={() => switchMode('register')}
-                    className="block w-full text-xs font-semibold text-amber-400 hover:text-amber-300 underline cursor-pointer"
-                  >
-                    Want a brand-new Gmail instead? Create New Admin Gmail &rarr;
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => switchMode('login')}
-                  className="text-xs text-stone-400 hover:text-amber-400 transition-colors cursor-pointer"
-                >
-                  &larr; Back to Admin Login
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* ============================================================ */}
-          {/* MODE 5: PASSWORD RECOVERY (FROM RESET EMAIL LINK)            */}
+          {/* MODE 4: PASSWORD RECOVERY (FROM RESET EMAIL LINK)            */}
           {/* ============================================================ */}
           {!isCheckingSlot && mode === 'recovery' && (
             <form onSubmit={handleRecoverySubmit} className="p-6 sm:p-8 pt-0 space-y-4">
@@ -919,11 +885,11 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
                     type={showPassword ? 'text' : 'password'}
                     required
                     autoFocus
-                    placeholder="At least 6 characters"
+                    placeholder="At least 8 characters"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     disabled={isLoading}
-                    className="w-full pl-10 pr-10 py-3 text-xs sm:text-sm bg-stone-950/90 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:bg-stone-900 focus:border-amber-500 outline-none transition-all"
+                    className="w-full pl-10 pr-10 py-3 text-base sm:text-sm bg-stone-950/90 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:bg-stone-900 focus:border-amber-500 outline-none transition-all"
                   />
                   <button
                     type="button"
@@ -948,7 +914,7 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     disabled={isLoading}
-                    className="w-full pl-10 pr-10 py-3 text-xs sm:text-sm bg-stone-950/90 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:bg-stone-900 focus:border-amber-500 outline-none transition-all"
+                    className="w-full pl-10 pr-10 py-3 text-base sm:text-sm bg-stone-950/90 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:bg-stone-900 focus:border-amber-500 outline-none transition-all"
                   />
                   <button
                     type="button"
@@ -972,7 +938,7 @@ export const SingleAdminAuthPage: React.FC<SingleAdminAuthPageProps> = ({
                   </>
                 ) : (
                   <>
-                    <span>Update Password &amp; Sign In</span>
+                    <span>Update Password</span>
                     <ArrowRight className="w-4 h-4 text-stone-950" />
                   </>
                 )}

@@ -191,8 +191,17 @@ export const handler = async (event: NetlifyEvent) => {
 
   if (supabaseAdmin) {
     const [{ data: restRow }, { data: pricingRow }] = await Promise.all([
-      supabaseAdmin.from('restaurants').select('*').eq('is_active', true).limit(1).maybeSingle(),
-      supabaseAdmin.from('delivery_pricing_config').select('*').eq('id', 'default').maybeSingle(),
+      supabaseAdmin
+        .from('restaurants')
+        .select('id, name, address, maps_url, latitude, longitude, rate_per_km, is_active')
+        .eq('is_active', true)
+        .limit(1)
+        .maybeSingle(),
+      supabaseAdmin
+        .from('delivery_pricing_config')
+        .select('id, above_10km_per_km_rate')
+        .eq('id', 'default')
+        .maybeSingle(),
     ]);
     if (restRow && typeof restRow.latitude === 'number' && typeof restRow.longitude === 'number') {
       origin = restRow;

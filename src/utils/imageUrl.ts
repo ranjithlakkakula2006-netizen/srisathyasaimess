@@ -70,9 +70,14 @@ export function getDishFallbackImage(name?: string, category?: string): string {
   return '/images/south-indian-meals.jpg';
 }
 
+function isInlineDataUrl(rawUrl?: string | null): boolean {
+  const lower = String(rawUrl || '').trim().toLowerCase();
+  return lower.startsWith('data:') || lower.startsWith('javascript:');
+}
+
 /**
- * Normalizes any legacy `/src/assets/images/*`, `/assets/images/*`, `blob:`,
- * `localhost:`, or preview URLs into permanent `/images/*` paths or public HTTPS URLs.
+ * Normalizes legacy asset paths and rejects temporary or unsafe schemes,
+ * preserving `/images/*` paths and hosted public HTTPS URLs.
  */
 export function resolveFoodImageUrl(
   rawUrl?: string | null,
@@ -84,9 +89,9 @@ export function resolveFoodImageUrl(
 
   if (!url) return fallback;
 
-  // Reject temporary/local-only schemes & preview hostnames
   const lower = url.toLowerCase();
   if (
+    isInlineDataUrl(url) ||
     lower.startsWith('blob:') ||
     lower.includes('localhost:') ||
     lower.includes('127.0.0.1') ||
@@ -94,14 +99,12 @@ export function resolveFoodImageUrl(
     lower.includes('aistudio.google.com') ||
     lower.includes('/assets/aistudio/')
   ) {
-    // Check if an identifiable dish filename exists inside the URL first
     for (const [legacyName, cleanPath] of Object.entries(LEGACY_FILENAME_MAP)) {
       if (lower.includes(legacyName)) return cleanPath;
     }
     return fallback;
   }
 
-  // Convert legacy /src/assets/images/... or /assets/images/... paths
   if (
     lower.startsWith('/src/assets/images/') ||
     lower.startsWith('src/assets/images/') ||
@@ -115,17 +118,29 @@ export function resolveFoodImageUrl(
     return fallback;
   }
 
-  // Already clean root /images/ path
   if (url.startsWith('/images/')) {
     return url;
   }
 
-  // Allow permanent public HTTPS/HTTP URLs (e.g. Supabase Storage getPublicUrl / Unsplash) or valid base64 data images
-  if (lower.startsWith('https://') || lower.startsWith('http://') || lower.startsWith('data:image/')) {
+  if (lower.startsWith('https://') || lower.startsWith('http://')) {
     return url;
   }
 
   return fallback;
+}
+
+/**
+ * Ensures database records store only hosted HTTPS URLs or clean /images/ paths.
+ */
+export function sanitizeFoodImageUrlForDb(
+  rawUrl?: string | null,
+  itemName?: string,
+  categoryName?: string
+): string {
+  if (isInlineDataUrl(rawUrl)) {
+    return getDishFallbackImage(itemName, categoryName);
+  }
+  return resolveFoodImageUrl(rawUrl, itemName, categoryName);
 }
 
 /**

@@ -1,5 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { handleImgError, PLACEHOLDER_IMAGE, resolveFoodImageUrl } from '../utils/imageUrl';
+import {
+  handleImgError,
+  PLACEHOLDER_IMAGE,
+  resolveFoodImageUrl,
+  sanitizeFoodImageUrlForDb,
+} from '../utils/imageUrl';
 import {
   ShieldCheck,
   RefreshCw,
@@ -54,6 +59,8 @@ import {
   Loader2,
   Ticket,
   Copy,
+  Printer,
+  FileText,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
@@ -68,7 +75,12 @@ import {
   createFoodItem,
   createFoodCategory,
   normalizeOrderRecord,
-  normalizeOrderItems,
+  loadOrdersPage,
+  loadLightweightOrderStats,
+  loadSalesOrdersForRange,
+  loadOrderItemsForOrder,
+  OrderSummaryStatRow,
+  getSafeOrderSelectClause,
 } from '../services/supabaseService';
 import { buildOwnerWhatsAppOrderUrl } from '../utils/whatsappOrder';
 import {
@@ -77,6 +89,7 @@ import {
   formatISTDateYYYYMMDD,
   isOrderCountableInRevenue,
   isOrderFromSalesStart,
+  SALES_COUNT_START_ISO,
 } from '../utils/orderStats';
 import { isSyntheticPhoneEmail } from '../utils/validation';
 import { GoogleDeliveryMap } from './GoogleDeliveryMap';
@@ -397,9 +410,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [replyingReviewId, setReplyingReviewId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
 
-  // Orders State
+  // Orders State (Paginated 25 per page)
+  const ORDERS_PAGE_SIZE = 25;
   const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersPage, setOrdersPage] = useState(0);
+  const [ordersTotalCount, setOrdersTotalCount] = useState(0);
+  const [salesSummaryOrders, setSalesSummaryOrders] = useState<OrderSummaryStatRow[]>([]);
+  const [salesDetailOrders, setSalesDetailOrders] = useState<Order[]>([]);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [printReceiptState, setPrintReceiptState] = useState<{
+    order: Order;
+    mode: 'kot' | 'bill';
+  } | null>(null);
+  const [quickUpdatingOrderId, setQuickUpdatingOrderId] = useState<string | null>(null);
   const [isUpdatingOrderStatus, setIsUpdatingOrderStatus] = useState(false);
   const [orderStatusFeedback, setOrderStatusFeedback] = useState<{
     type: 'success' | 'error';
@@ -410,8 +433,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [paymentStatusFilter, setPaymentStatusFilter] = useState<string>('all');
   const [paymentMethodFilter, setPaymentMethodFilter] = useState<string>('all');
   const [searchOrderQuery, setSearchOrderQuery] = useState('');
+  const [debouncedSearchOrderQuery, setDebouncedSearchOrderQuery] = useState('');
   const [dateFilter, setDateFilter] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const loadedTabsRef = useRef<Set<string>>(new Set());
 
   // One-Click Restaurant Closure Today State
   const { isClosedToday, statusData, closeRestaurantToday, reopenRestaurantToday, refreshStatus: refreshClosureStatus } = useRestaurantStatus();
@@ -482,9 +507,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     pending_payment_orders_count: 0,
   });
 
-  // Settings: Audio notifications and Auto-refresh
+  // Settings: Audio notifications
   const [isSoundEnabled, setIsSoundEnabled] = useState(true);
-  const [isAutoRefresh, setIsAutoRefresh] = useState(true);
 
   // Real-time Notification & Sound System for Incoming Customer Orders
   const [orderAlerts, setOrderAlerts] = useState<OrderAlert[]>([]);
@@ -523,10 +547,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       };
       setOrderAlerts((prev) => [alertItem, ...prev.slice(0, 4)]);
 
-      // 3. Prepend into orders table state immediately without manual page reload
+      // 3. Prepend into current first page immediately without manual page reload
       setOrders((prev) => {
         const exists = prev.some((o) => o.id === newOrder.id);
         if (exists) return prev;
+        return [newOrder, ...prev].slice(0, ORDERS_PAGE_SIZE);
+      });
+      setOrdersTotalCount((prev) => prev + 1);
+      setSalesSummaryOrders((prev) => {
+        if (prev.some((o) => o.id === newOrder.id)) return prev;
+        return [
+          {
+            id: newOrder.id,
+            order_number: newOrder.order_number,
+            customer_name: newOrder.customer_name,
+            customer_phone: newOrder.customer_phone,
+            final_total: newOrder.final_total,
+            order_status: newOrder.order_status,
+            payment_method: newOrder.payment_method,
+            payment_status: newOrder.payment_status,
+            created_at: newOrder.created_at,
+          },
+          ...prev,
+        ];
+      });
+      setSalesDetailOrders((prev) => {
+        if (prev.length === 0 || prev.some((o) => o.id === newOrder.id)) return prev;
         return [newOrder, ...prev];
       });
 
@@ -612,24 +658,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return owner || supabase;
   }, []);
 
-  const computeDashboardStats = useCallback((ordersList: Order[]) => {
-    return computeAdminOrderStats(ordersList.filter((o) => isOrderFromSalesStart(o.created_at)));
-  }, []);
-
   const todayIstYYYYMMDD = formatISTDateYYYYMMDD(new Date().toISOString());
   const salesOrdersFromNow = useMemo(
-    () => orders.filter((o) => isOrderFromSalesStart(o.created_at)),
-    [orders]
+    () => salesSummaryOrders.filter((o) => isOrderFromSalesStart(o.created_at)),
+    [salesSummaryOrders]
   );
 
   const liveSalesStats = useMemo(
-    () => computeAdminOrderStats(salesOrdersFromNow),
+    () => computeAdminOrderStats(salesOrdersFromNow as unknown as Order[]),
     [salesOrdersFromNow]
   );
 
   const activeSalesOrders = useMemo(() => {
     const targetDate = salesViewMode === 'today' ? todayIstYYYYMMDD : selectedSalesDate;
-    return salesOrdersFromNow.filter((o) => {
+    return salesDetailOrders.filter((o) => {
+      if (!isOrderFromSalesStart(o.created_at)) return false;
       const orderDate = formatISTDateYYYYMMDD(o.created_at);
       if (!orderDate) return false;
       if (salesViewMode === 'month') {
@@ -637,7 +680,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       return orderDate === targetDate;
     });
-  }, [salesOrdersFromNow, salesViewMode, todayIstYYYYMMDD, selectedSalesDate, selectedSalesMonth]);
+  }, [salesDetailOrders, salesViewMode, todayIstYYYYMMDD, selectedSalesDate, selectedSalesMonth]);
 
   const activeSalesSummary = useMemo(() => {
     let revenue = 0;
@@ -704,58 +747,113 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   }, [selectedSalesMonth]);
 
-  // Fetch Orders and Stats directly from Supabase
-  const fetchDashboardData = async (showLoading = false) => {
-    if (showLoading) setIsLoadingOrders(true);
+  const fetchStatsSummary = useCallback(async () => {
     try {
-      const db = await getAdminDb();
-      if (!db) return;
+      const summaryRows = await loadLightweightOrderStats(SALES_COUNT_START_ISO);
+      const filteredSummary = summaryRows.filter((r) => isOrderFromSalesStart(r.created_at));
+      setSalesSummaryOrders(filteredSummary);
+      setStats(computeAdminOrderStats(filteredSummary as unknown as Order[]));
+    } catch (err) {
+      console.warn('Order stats summary fetch error:', err);
+    }
+  }, []);
 
-      const { data: ordersDataRaw, error: ordersErr } = await db
-        .from('orders')
-        .select('*, items:order_items(*)')
-        .order('created_at', { ascending: false });
+  const fetchSalesDetailForView = useCallback(async () => {
+    try {
+      let startIst: Date;
+      let endIst: Date;
+      if (salesViewMode === 'month') {
+        const ym = /^\d{4}-\d{2}$/.test(selectedSalesMonth)
+          ? selectedSalesMonth
+          : todayIstYYYYMMDD.slice(0, 7);
+        const [y, m] = ym.split('-').map(Number);
+        startIst = new Date(`${ym}-01T00:00:00+05:30`);
+        const nextMonthY = m === 12 ? y + 1 : y;
+        const nextMonthM = m === 12 ? 1 : m + 1;
+        endIst = new Date(
+          `${nextMonthY}-${String(nextMonthM).padStart(2, '0')}-01T00:00:00+05:30`
+        );
+      } else {
+        const dayStr =
+          salesViewMode === 'today' ? todayIstYYYYMMDD : selectedSalesDate || todayIstYYYYMMDD;
+        startIst = new Date(`${dayStr}T00:00:00+05:30`);
+        endIst = new Date(startIst.getTime() + 24 * 60 * 60 * 1000);
+      }
+      if (isNaN(startIst.getTime()) || isNaN(endIst.getTime())) return;
+      const effectiveStart = new Date(
+        Math.max(startIst.getTime(), Date.parse(SALES_COUNT_START_ISO))
+      ).toISOString();
+      const rows = await loadSalesOrdersForRange(effectiveStart, endIst.toISOString());
+      setSalesDetailOrders(rows);
+    } catch (err) {
+      console.warn('Sales detail fetch error:', err);
+    }
+  }, [salesViewMode, selectedSalesDate, selectedSalesMonth, todayIstYYYYMMDD]);
 
-      if (!ordersErr && Array.isArray(ordersDataRaw)) {
-        const normalizedOrders = ordersDataRaw
-          .map(normalizeOrderRecord)
-          .filter((o) => isOrderFromSalesStart(o.created_at));
-        const ordersData = await applyServerOrderStatusOverrides(normalizedOrders);
+  // Fetch paginated Kitchen Orders + lightweight stats directly from Supabase
+  const fetchDashboardData = useCallback(
+    async (showLoading = false, includeStats = true, pageOverride?: number) => {
+      if (showLoading) setIsLoadingOrders(true);
+      try {
+        const targetPage = pageOverride !== undefined ? pageOverride : ordersPage;
+        const [{ orders: pageOrders, totalCount }] = await Promise.all([
+          loadOrdersPage({
+            page: targetPage,
+            pageSize: ORDERS_PAGE_SIZE,
+            statusFilter,
+            paymentStatusFilter,
+            paymentMethodFilter,
+            dateFilter,
+            searchQuery: debouncedSearchOrderQuery,
+            salesStartIso: SALES_COUNT_START_ISO,
+          }),
+          includeStats ? fetchStatsSummary() : Promise.resolve(),
+        ]);
 
-        setOrders(ordersData);
-        setStats(computeDashboardStats(ordersData));
+        setOrders(pageOrders);
+        setOrdersTotalCount(totalCount);
         setSelectedOrder((prev) => {
           if (!prev) return prev;
-          const refreshed = ordersData.find((o) => o.id === prev.id);
+          const refreshed = pageOrders.find((o) => o.id === prev.id);
           return refreshed || prev;
         });
 
         if (isInitialFetchRef.current) {
-          ordersData.forEach((o) => knownOrderIdsRef.current.add(o.id));
+          pageOrders.forEach((o) => knownOrderIdsRef.current.add(o.id));
           isInitialFetchRef.current = false;
         } else {
-          ordersData.forEach((o) => {
+          pageOrders.forEach((o) => {
             if (!knownOrderIdsRef.current.has(o.id)) {
               handleNewOrderAlert(o);
             }
           });
         }
+
+        setSystemConfig({
+          supabase_configured: isSupabaseConfigured(),
+          razorpay_configured: false,
+          whatsapp_configured: false,
+          hosting: 'Netlify + Supabase',
+        });
+      } catch (err) {
+        console.warn('Dashboard data fetch error:', err);
+      } finally {
+        if (showLoading) setIsLoadingOrders(false);
       }
+    },
+    [
+      ordersPage,
+      statusFilter,
+      paymentStatusFilter,
+      paymentMethodFilter,
+      dateFilter,
+      debouncedSearchOrderQuery,
+      fetchStatsSummary,
+      handleNewOrderAlert,
+    ]
+  );
 
-      setSystemConfig({
-        supabase_configured: isSupabaseConfigured(),
-        razorpay_configured: false,
-        whatsapp_configured: false,
-        hosting: 'Netlify + Supabase',
-      });
-    } catch (err) {
-      console.warn('Dashboard data fetch error:', err);
-    } finally {
-      if (showLoading) setIsLoadingOrders(false);
-    }
-  };
-
-  // Supabase Realtime channel for instant order & customer alerts (replaces SSE)
+  // Supabase Realtime channel for instant order alerts & live updates (replaces polling)
   useEffect(() => {
     if (!token) return;
 
@@ -774,13 +872,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             { event: 'INSERT', schema: 'public', table: 'orders' },
             async (payload: any) => {
               if (!isMounted || !payload?.new?.id) return;
-              const { data: itemsData } = await db
-                .from('order_items')
-                .select('*')
-                .eq('order_id', payload.new.id);
+              const itemsData = await loadOrderItemsForOrder(payload.new.id);
               const fullOrder = normalizeOrderRecord({
                 ...payload.new,
-                items: normalizeOrderItems(itemsData),
+                items: itemsData,
               });
               handleNewOrderAlert(fullOrder);
             }
@@ -790,11 +885,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             { event: 'UPDATE', schema: 'public', table: 'orders' },
             (payload: any) => {
               if (!isMounted || !payload?.new?.id) return;
+              const patch = payload.new;
               setOrders((prev) =>
-                prev.map((o) =>
-                  o.id === payload.new.id ? { ...o, ...payload.new } : o
-                )
+                prev.map((o) => (o.id === patch.id ? { ...o, ...patch } : o))
               );
+              setSelectedOrder((prev) =>
+                prev && prev.id === patch.id ? { ...prev, ...patch } : prev
+              );
+              setSalesSummaryOrders((prev) => {
+                const updated = prev.map((o) =>
+                  o.id === patch.id
+                    ? {
+                        ...o,
+                        order_status: patch.order_status ?? o.order_status,
+                        payment_status: patch.payment_status ?? o.payment_status,
+                        payment_method: patch.payment_method ?? o.payment_method,
+                        final_total: patch.final_total ?? o.final_total,
+                      }
+                    : o
+                );
+                setStats(computeAdminOrderStats(updated as unknown as Order[]));
+                return updated;
+              });
+              setSalesDetailOrders((prev) =>
+                prev.map((o) => (o.id === patch.id ? { ...o, ...patch } : o))
+              );
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: 'DELETE', schema: 'public', table: 'orders' },
+            (payload: any) => {
+              const deletedId = payload?.old?.id;
+              if (!isMounted || !deletedId) return;
+              setOrders((prev) => prev.filter((o) => o.id !== deletedId));
+              setOrdersTotalCount((c) => Math.max(0, c - 1));
+              setSalesSummaryOrders((prev) => {
+                const updated = prev.filter((o) => o.id !== deletedId);
+                setStats(computeAdminOrderStats(updated as unknown as Order[]));
+                return updated;
+              });
+              setSalesDetailOrders((prev) => prev.filter((o) => o.id !== deletedId));
             }
           )
           .subscribe((status: string) => {
@@ -859,8 +990,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (db) {
         const { data, error } = await db
           .from('reviews')
-          .select('*')
-          .order('created_at', { ascending: false });
+          .select('id, order_id, order_number, ordered_items, customer_name, rating, comment, food_taste_rating, delivery_rating, status, owner_reply, created_at')
+          .order('created_at', { ascending: false })
+          .limit(100);
 
         if (!error && Array.isArray(data)) {
           for (const r of data as OrderReview[]) {
@@ -1063,12 +1195,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const db = await getAdminDb();
 
       const [custRes, profRes, ordRes, apiRes] = await Promise.allSettled([
-        db ? db.from('customers').select('*').order('created_at', { ascending: false }) : Promise.resolve({ data: [] }),
-        db ? db.from('customer_profiles').select('*').order('created_at', { ascending: false }) : Promise.resolve({ data: [] }),
+        db
+          ? db
+              .from('customers')
+              .select('id, auth_user_id, full_name, email, phone, whatsapp_number, date_of_birth, avatar_url, profile_completed, account_status, registration_date, last_login, last_login_at, created_at, updated_at')
+              .order('created_at', { ascending: false })
+          : Promise.resolve({ data: [] }),
+        db
+          ? db
+              .from('customer_profiles')
+              .select('id, user_id, google_user_id, full_name, email, phone_number, date_of_birth, profile_picture, avatar_url, profile_completed, account_status, registration_date, last_login, last_login_at, created_at, updated_at')
+              .order('created_at', { ascending: false })
+          : Promise.resolve({ data: [] }),
         db
           ? db
               .from('orders')
               .select('id, customer_id, customer_name, customer_email, customer_phone, final_total, order_status, created_at')
+              .gte('created_at', SALES_COUNT_START_ISO)
           : Promise.resolve({ data: [] }),
         token
           ? fetch('/api/admin/customers', {
@@ -1260,8 +1403,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!db) return;
 
       const [{ data: cfg }, { data: coupons }, { data: custs }] = await Promise.all([
-        db.from('birthday_offer_config').select('*').eq('id', 'default').maybeSingle(),
-        db.from('birthday_coupons').select('*').order('created_at', { ascending: false }),
+        db
+          .from('birthday_offer_config')
+          .select('id, is_active, offer_type, discount_percentage, fixed_discount_amount, discount_value, min_order_value, min_order_amount, max_discount_cap, max_discount_amount, free_item_name, validity_days_before, validity_days_after, description, terms')
+          .eq('id', 'default')
+          .maybeSingle(),
+        db
+          .from('birthday_coupons')
+          .select('id, code, customer_id, customer_name, customer_email, customer_phone, customer_dob, valid_from, valid_until, discount_value, offer_type, min_order_amount, min_order_value, max_discount_amount, max_discount_cap, status, created_at, redeemed_at')
+          .order('created_at', { ascending: false }),
         db.from('customers').select('id, date_of_birth'),
       ]);
 
@@ -1300,9 +1450,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         db
           ? db
               .from('customer_notifications')
-              .select('*')
+              .select('id, type, title, message, customer_id, customer_name, customer_email, customer_phone, registration_date, is_read, created_at')
               .order('created_at', { ascending: false })
-              .limit(50)
+              .limit(30)
           : Promise.resolve({ data: [] }),
         token
           ? fetch('/api/admin/notifications', {
@@ -1343,11 +1493,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!db) return;
       const { data, error } = await db
         .from('birthday_reminders')
-        .select('*')
+        .select('id, customer_id, customer_name, customer_email, whatsapp_number, date_of_birth, birthday_date, birthday_year, reminder_date, reminder_type, status, whatsapp_message, notes, sent_at, created_at')
         .order('reminder_date', { ascending: false });
 
       if (!error && Array.isArray(data)) {
-        const list = data as BirthdayReminder[];
+        const list = (data as any[]).map((r) => ({
+          ...r,
+          message: r.whatsapp_message || r.notes || '',
+          birthday_year: Number(r.birthday_year || new Date().getFullYear()),
+          days_until_birthday: computeDaysUntilNextBirthday(r.date_of_birth) ?? 0,
+        })) as BirthdayReminder[];
         setBirthdayReminders(list);
         const pending = list.filter((r) => r.status === 'pending').length;
         setPendingRemindersCount(pending);
@@ -1375,7 +1530,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       const { data: custRows, error: custErr } = await db
         .from('customers')
-        .select('*');
+        .select('id, full_name, email, whatsapp_number, phone, date_of_birth');
       const custs = custErr ? adminCustomers.filter((c) => Boolean(c.date_of_birth)) : (custRows || []);
 
       const todayIso = formatISTDateYYYYMMDD(new Date().toISOString());
@@ -1540,21 +1695,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setLoadingCustomerOrders(true);
     try {
       const targetCustomer = adminCustomers.find((c) => c.id === customerId) || { id: customerId };
-      const db = await getAdminDb();
-      let ordRows: any[] = [];
-      if (db) {
-        const { data } = await db
-          .from('orders')
-          .select('*, items:order_items(*)')
-          .order('created_at', { ascending: false });
-        if (Array.isArray(data)) ordRows = data;
-      }
-      const sourceOrders = ordRows.length > 0 ? ordRows.map(normalizeOrderRecord) : orders;
-
       const cEmail = (targetCustomer.email || '').toLowerCase().trim();
       const cPhone = String(targetCustomer.phone || targetCustomer.whatsapp_number || '')
         .replace(/\D/g, '')
         .slice(-10);
+
+      const db = await getAdminDb();
+      let ordRows: any[] = [];
+      if (db) {
+        const custFilters: string[] = [`customer_id.eq.${customerId}`];
+        if (targetCustomer.auth_user_id) custFilters.push(`customer_id.eq.${targetCustomer.auth_user_id}`);
+        if (cEmail && !isSyntheticPhoneEmail(cEmail)) custFilters.push(`customer_email.ilike.${cEmail}`);
+        if (cPhone.length === 10) custFilters.push(`customer_phone.ilike.%${cPhone}%`);
+
+        const { data } = await db
+          .from('orders')
+          .select(getSafeOrderSelectClause(true))
+          .or(custFilters.join(','))
+          .order('created_at', { ascending: false })
+          .limit(30);
+        if (Array.isArray(data)) ordRows = data;
+      }
+      const sourceOrders = ordRows.length > 0 ? ordRows.map(normalizeOrderRecord) : orders;
 
       const matched = sourceOrders.filter((o: any) => {
         if (o.customer_id && (o.customer_id === customerId || (targetCustomer.auth_user_id && o.customer_id === targetCustomer.auth_user_id))) {
@@ -1692,7 +1854,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const { data, error } = await db
         .from('birthday_offer_config')
         .upsert([{ ...birthdayConfig, id: 'default' }], { onConflict: 'id' })
-        .select()
+        .select('id, is_active, offer_type, discount_percentage, fixed_discount_amount, discount_value, min_order_value, min_order_amount, max_discount_cap, max_discount_amount, free_item_name, validity_days_before, validity_days_after, description, terms')
         .single();
       if (!error) {
         setBirthdayConfigToast('Birthday offer configuration saved successfully!');
@@ -1838,13 +2000,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const db = await getAdminDb();
       if (!db) return;
       const [{ data }, { data: restData }] = await Promise.all([
-        db.from('delivery_pricing_config').select('*').eq('id', 'default').maybeSingle(),
+        db
+          .from('delivery_pricing_config')
+          .select('id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, updated_at')
+          .eq('id', 'default')
+          .maybeSingle(),
         db.from('restaurants').select('max_delivery_meters, rate_per_km').limit(1).maybeSingle(),
       ]);
       if (data) {
         setDeliveryPricing({
           ...(data as DeliveryPricingConfig),
-          rate_per_km: Number(data.rate_per_km ?? data.above_10km_per_km_rate ?? restData?.rate_per_km ?? 7),
+          rate_per_km: Number((data as any).rate_per_km ?? data.above_10km_per_km_rate ?? restData?.rate_per_km ?? 7),
           max_delivery_radius_km: 0,
           radius_restriction_enabled: false,
         });
@@ -1878,8 +2044,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       const { data, error } = await db
         .from('delivery_pricing_config')
-        .upsert([payload], { onConflict: 'id' })
-        .select()
+        .upsert([{
+          id: 'default',
+          tiers: payload.tiers || [],
+          above_10km_mode: payload.above_10km_mode || 'per_km',
+          above_10km_flat_fee: Number(payload.above_10km_flat_fee ?? 70),
+          above_10km_per_km_rate: nextRate,
+          above_10km_message: payload.above_10km_message || null,
+          updated_at: now,
+        }], { onConflict: 'id' })
+        .select('id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, updated_at')
         .single();
 
       // Keep restaurants.max_delivery_meters = 0 (unlimited) and rate_per_km synchronized
@@ -1925,7 +2099,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const db = await getAdminDb();
       if (!db) return;
-      const { data } = await db.from('restaurants').select('*').limit(1).maybeSingle();
+      const { data } = await db
+        .from('restaurants')
+        .select('id, name, address, place_id, maps_url, latitude, longitude, max_delivery_meters, rate_per_km, is_active, updated_at')
+        .limit(1)
+        .maybeSingle();
       if (data) {
         setRestaurantConfig((prev) => ({ ...prev, ...data }));
       }
@@ -1941,7 +2119,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!db) return;
       const { data } = await db
         .from('customer_locations')
-        .select('*')
+        .select('id, customer_id, device_id, customer_name, mobile_number, latitude, longitude, delivery_address, city, pincode, state, gps_accuracy, location_permission_status, location_updated_at, google_maps_url, source')
         .order('location_updated_at', { ascending: false })
         .limit(100);
       if (Array.isArray(data)) {
@@ -2018,7 +2196,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ],
           { onConflict: 'id' }
         )
-        .select()
+        .select('id, name, address, place_id, maps_url, latitude, longitude, max_delivery_meters, rate_per_km, is_active, updated_at')
         .single();
 
       if (!error && data) {
@@ -2110,7 +2288,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (db) {
         const { data } = await db
           .from('promo_coupons')
-          .select('*')
+          .select('id, code, description, offer_type, discount_value, min_order_value, max_discount_cap, valid_from, valid_until, valid_days, max_uses, usage_count, status, created_at')
           .order('created_at', { ascending: false });
         if (Array.isArray(data)) {
           setPromoCoupons(data as PromoCoupon[]);
@@ -2292,35 +2470,56 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  // Debounce order search query to avoid querying on every keystroke
   useEffect(() => {
-    fetchDashboardData(true);
-    fetchReviews();
-    fetchCustomers();
-    fetchBirthdayData();
-    fetchPromoCoupons(true);
-    fetchBirthdayReminders();
+    const timer = setTimeout(() => {
+      setDebouncedSearchOrderQuery(searchOrderQuery);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchOrderQuery]);
+
+  // Reset pagination to page 0 when filters change
+  useEffect(() => {
+    setOrdersPage(0);
+  }, [statusFilter, paymentStatusFilter, paymentMethodFilter, dateFilter, debouncedSearchOrderQuery]);
+
+  // Initial mount: load only lightweight stats, initial notifications, and delivery/origin config
+  useEffect(() => {
     fetchNotifications();
-    fetchApiSettings();
     fetchDeliveryPricing();
     fetchRestaurantOriginConfig();
-    fetchAdminLocations();
-    onRefreshMenu();
   }, []);
 
-  // Auto-refresh interval (polling every 15s)
+  // Load paginated orders when page or filters change
   useEffect(() => {
-    if (!isAutoRefresh) return;
-    const interval = setInterval(() => {
-      fetchDashboardData(false);
+    fetchDashboardData(true, true);
+  }, [ordersPage, statusFilter, paymentStatusFilter, paymentMethodFilter, dateFilter, debouncedSearchOrderQuery]);
+
+  // Lazy-load secondary tabs only when opened (and stats detail when viewing Sales & Stats)
+  useEffect(() => {
+    if (activeTab === 'stats') {
+      fetchSalesDetailForView();
+      return;
+    }
+    if (loadedTabsRef.current.has(activeTab)) return;
+    loadedTabsRef.current.add(activeTab);
+
+    if (activeTab === 'reviews') {
       fetchReviews();
+    } else if (activeTab === 'customers') {
       fetchCustomers();
+    } else if (activeTab === 'birthday-offers') {
       fetchBirthdayData();
-      fetchPromoCoupons(false);
+    } else if (activeTab === 'coupons') {
+      fetchPromoCoupons(true);
+    } else if (activeTab === 'birthday-reminders') {
       fetchBirthdayReminders();
-      fetchNotifications();
-    }, 15000);
-    return () => clearInterval(interval);
-  }, [isAutoRefresh, isSoundEnabled, token]);
+    } else if (activeTab === 'delivery-settings') {
+      fetchAdminLocations();
+    } else if (activeTab === 'api-settings') {
+      fetchApiSettings();
+    }
+  }, [activeTab, fetchSalesDetailForView]);
 
   // Supabase Realtime listener on customer_profiles, customers & customer_notifications
   useEffect(() => {
@@ -2406,6 +2605,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             o.id === orderId ? { ...o, order_status: newStatus, updated_at: now } : o
           )
         );
+        setSalesSummaryOrders((prev) => {
+          const updated = prev.map((o) =>
+            o.id === orderId ? { ...o, order_status: newStatus } : o
+          );
+          setStats(computeAdminOrderStats(updated as unknown as Order[]));
+          return updated;
+        });
+        setSalesDetailOrders((prev) =>
+          prev.map((o) =>
+            o.id === orderId ? { ...o, order_status: newStatus, updated_at: now } : o
+          )
+        );
         if (selectedOrder && selectedOrder.id === orderId) {
           setSelectedOrder((prev) =>
             prev ? { ...prev, order_status: newStatus, updated_at: now } : prev
@@ -2415,7 +2626,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           type: 'success',
           message: `Order status updated to "${newStatus.replace(/_/g, ' ')}" — customer view synced.`,
         });
-        fetchDashboardData(false);
       } else {
         setOrderStatusFeedback({
           type: 'error',
@@ -2431,6 +2641,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } finally {
       setIsUpdatingOrderStatus(false);
     }
+  };
+
+  const handleQuickStatusAdvance = async (ord: Order, nextStatus: OrderStatus) => {
+    if (quickUpdatingOrderId) return;
+    setQuickUpdatingOrderId(ord.id);
+    try {
+      await handleUpdateOrderStatus(ord.id, nextStatus);
+    } finally {
+      setQuickUpdatingOrderId(null);
+    }
+  };
+
+  const openPrintReceipt = async (ord: Order, mode: 'kot' | 'bill') => {
+    let enrichedOrder = ord;
+    if (!ord.items || ord.items.length === 0) {
+      try {
+        const itemsData = await loadOrderItemsForOrder(ord.id);
+        if (itemsData.length > 0) {
+          enrichedOrder = { ...ord, items: itemsData };
+        }
+      } catch {}
+    }
+    setPrintReceiptState({ order: enrichedOrder, mode });
   };
 
   // Update Payment Status Handler
@@ -2463,6 +2696,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               : o
           )
         );
+        setSalesSummaryOrders((prev) => {
+          const updated = prev.map((o) =>
+            o.id === orderId ? { ...o, payment_status: newPaymentStatus } : o
+          );
+          setStats(computeAdminOrderStats(updated as unknown as Order[]));
+          return updated;
+        });
+        setSalesDetailOrders((prev) =>
+          prev.map((o) =>
+            o.id === orderId
+              ? {
+                  ...o,
+                  payment_status: newPaymentStatus,
+                  ...(verifiedAt ? { payment_verified_at: verifiedAt } : {}),
+                  updated_at: now,
+                }
+              : o
+          )
+        );
         if (selectedOrder && selectedOrder.id === orderId) {
           setSelectedOrder((prev) =>
             prev
@@ -2475,7 +2727,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               : prev
           );
         }
-        fetchDashboardData(false);
       }
     } catch (e) {
       console.error('Failed to update payment status', e);
@@ -2593,7 +2844,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#1F1710] text-[#FAF7F2] flex flex-col overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-white text-slate-900 flex flex-col overflow-hidden">
       {/* Real-time Order Alert Toast Notifications */}
       <NewOrderToast
         alerts={orderAlerts}
@@ -2608,21 +2859,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       />
 
       {/* Top Header */}
-      <header className="px-2.5 sm:px-6 py-2 sm:py-3 bg-[#2A1F15] border-b border-[#5B4632] flex items-center justify-between gap-2 max-w-full overflow-hidden">
+      <header className="px-2.5 sm:px-6 py-2 sm:py-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 max-w-full overflow-hidden">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink">
-          <div className="p-1.5 sm:p-2 rounded-lg bg-[#C8792C]/20 border border-[#C8792C]/40 text-[#F4D9A0] shrink-0">
+          <div className="p-1.5 sm:p-2 rounded-lg bg-amber-50 border border-amber-200 text-[#C8792C] shrink-0">
             <ShieldCheck className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 sm:gap-2">
-              <h1 className="text-sm sm:text-lg font-serif font-bold text-[#F4D9A0] tracking-tight truncate">
+              <h1 className="text-sm sm:text-lg font-serif font-bold text-slate-900 tracking-tight truncate">
                 Sri Sathya Sai Mess
               </h1>
-              <span className="text-[10px] sm:text-[11px] font-bold text-[#F4D9A0] uppercase tracking-wider bg-[#5B4632] px-1.5 sm:px-2 py-0.5 rounded border border-[#F4D9A0]/30 shrink-0 hidden xs:inline-block">
+              <span className="text-[10px] sm:text-[11px] font-bold text-amber-800 uppercase tracking-wider bg-amber-50 px-1.5 sm:px-2 py-0.5 rounded border border-amber-200 shrink-0 hidden xs:inline-block whitespace-nowrap">
                 Owner Portal
               </span>
             </div>
-            <p className="text-[10px] sm:text-[11px] text-[#DFCFC0] truncate hidden md:block">
+            <p className="text-[10px] sm:text-[11px] text-slate-500 truncate hidden md:block">
               Kitchen Orders · Menu Management · Live Sales
             </p>
           </div>
@@ -2636,8 +2887,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               onClick={() => setIsNotifDropdownOpen(!isNotifDropdownOpen)}
               className={`p-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer relative ${
                 unreadNotifCount > 0
-                  ? 'bg-amber-500/20 border-amber-500 text-amber-300'
-                  : 'bg-stone-800 border-stone-700 text-stone-400 hover:text-white'
+                  ? 'bg-amber-50 border-amber-300 text-amber-700 hover:bg-amber-100'
+                  : 'bg-slate-100 border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-200'
               }`}
               title="Notifications Center"
             >
@@ -2651,13 +2902,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {/* Notification Dropdown */}
             {isNotifDropdownOpen && (
-              <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-stone-900 border border-stone-700 rounded-2xl shadow-2xl z-50 overflow-hidden text-xs">
-                <div className="p-3 bg-stone-950 border-b border-stone-800 flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-bold text-white">
-                    <Bell className="w-3.5 h-3.5 text-amber-400" />
+              <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-slate-200 rounded-2xl shadow-xl z-50 overflow-hidden text-xs">
+                <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <div className="flex items-center gap-2 font-bold text-slate-900">
+                    <Bell className="w-3.5 h-3.5 text-amber-600" />
                     <span>Owner Notifications</span>
                     {unreadNotifCount > 0 && (
-                      <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-red-600 text-white font-mono">
+                      <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-red-600 text-white font-mono tabular-nums">
                         {unreadNotifCount} new
                       </span>
                     )}
@@ -2665,7 +2916,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {notifications.length > 0 && (
                     <button
                       onClick={handleMarkAllNotifsRead}
-                      className="text-[11px] text-amber-400 hover:underline flex items-center gap-1"
+                      className="text-[11px] text-amber-700 hover:text-amber-800 hover:underline flex items-center gap-1 font-semibold cursor-pointer"
                     >
                       <CheckCheck className="w-3 h-3" />
                       Mark all read
@@ -2673,9 +2924,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   )}
                 </div>
 
-                <div className="max-h-80 overflow-y-auto divide-y divide-stone-800">
+                <div className="max-h-80 overflow-y-auto divide-y divide-slate-200">
                   {notifications.length === 0 ? (
-                    <div className="p-6 text-center text-stone-500">
+                    <div className="p-6 text-center text-slate-500">
                       No notifications right now
                     </div>
                   ) : (
@@ -2683,18 +2934,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div
                         key={notif.id}
                         className={`p-3 transition-colors ${
-                          !notif.is_read ? 'bg-amber-950/20 border-l-2 border-amber-500' : 'bg-stone-900/40 opacity-75'
+                          !notif.is_read ? 'bg-amber-50/70' : 'bg-white hover:bg-slate-50'
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <div className="font-semibold text-white flex items-center gap-1.5">
+                          <div className="font-semibold text-slate-900 flex items-center gap-1.5">
                             <span>{notif.title}</span>
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
                             {!notif.is_read && (
                               <button
                                 onClick={() => handleMarkNotifRead(notif.id)}
-                                className="text-[10px] text-amber-400 hover:text-amber-300 font-medium cursor-pointer"
+                                className="text-[10px] text-amber-700 hover:text-amber-800 font-semibold cursor-pointer"
                                 title="Mark read"
                               >
                                 Mark read
@@ -2702,7 +2953,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             )}
                             <button
                               onClick={() => handleDeleteNotif(notif.id)}
-                              className="text-stone-500 hover:text-red-400 p-0.5 cursor-pointer"
+                              className="text-slate-400 hover:text-red-600 p-0.5 cursor-pointer"
                               title="Delete notification"
                             >
                               <X className="w-3 h-3" />
@@ -2710,17 +2961,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                         </div>
                         {notif.type === 'new_customer' ? (
-                          <div className="mt-1.5 space-y-0.5 text-[11px] text-stone-200 bg-stone-950/70 border border-stone-800 rounded-lg p-2">
-                            <div><span className="text-stone-400">Customer Name:</span> <strong className="text-white">{notif.customer_name || '—'}</strong></div>
-                            <div><span className="text-stone-400">Mobile Number:</span> <span className="font-mono">{notif.customer_phone || '—'}</span></div>
-                            <div><span className="text-stone-400">Registration Date:</span> <span className="font-mono">{formatISTDateDDMMYYYY(notif.registration_date || notif.created_at)}</span></div>
-                            <div><span className="text-stone-400">Registration Time:</span> <span className="font-mono">{formatISTTime(notif.registration_date || notif.created_at)}</span></div>
+                          <div className="mt-1.5 space-y-0.5 text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-2">
+                            <div><span className="text-slate-500">Customer Name:</span> <strong className="text-slate-900">{notif.customer_name || '—'}</strong></div>
+                            <div><span className="text-slate-500">Mobile Number:</span> <span className="font-mono tabular-nums">{notif.customer_phone || '—'}</span></div>
+                            <div><span className="text-slate-500">Registration Date:</span> <span className="font-mono tabular-nums">{formatISTDateDDMMYYYY(notif.registration_date || notif.created_at)}</span></div>
+                            <div><span className="text-slate-500">Registration Time:</span> <span className="font-mono tabular-nums">{formatISTTime(notif.registration_date || notif.created_at)}</span></div>
                           </div>
                         ) : (
-                          <p className="text-stone-300 mt-1 text-[11px] leading-relaxed">{notif.message}</p>
+                          <p className="text-slate-600 mt-1 text-[11px] leading-relaxed">{notif.message}</p>
                         )}
-                        <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-stone-500">
-                          <span>{formatISTTime(notif.created_at)}</span>
+                        <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                          <span className="tabular-nums">{formatISTTime(notif.created_at)}</span>
                           <div className="flex items-center gap-2">
                             {notif.customer_id && (
                               <button
@@ -2730,7 +2981,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   if (!notif.is_read) handleMarkNotifRead(notif.id);
                                   setIsNotifDropdownOpen(false);
                                 }}
-                                className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold text-[10px] cursor-pointer transition-colors"
+                                className="px-2 py-0.5 rounded bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-[10px] cursor-pointer transition-colors"
                               >
                                 View Customer
                               </button>
@@ -2740,7 +2991,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 href={`https://api.whatsapp.com/send?phone=91${notif.customer_phone}&text=${encodeURIComponent(`Hello ${notif.customer_name || 'Customer'}, Sri Sathya Sai Mess wishes you a Happy Birthday!`)}`}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="text-emerald-400 hover:underline flex items-center gap-0.5"
+                                className="text-emerald-700 hover:underline font-medium flex items-center gap-0.5"
                               >
                                 <span>WhatsApp</span>
                                 <ExternalLink className="w-2.5 h-2.5" />
@@ -2763,7 +3014,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 setClosureActionError(null);
                 setIsCloseConfirmOpen(true);
               }}
-              className="px-2 py-1.5 sm:px-3 sm:py-2 rounded-lg bg-red-600 hover:bg-red-700 active:scale-95 text-white text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shadow-xs border border-red-500 shrink-0 whitespace-nowrap"
+              className="px-2 py-1.5 sm:px-3 sm:py-2 rounded-lg bg-red-600 hover:bg-red-700 active:scale-95 text-white text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shadow-xs border border-red-600 shrink-0 whitespace-nowrap"
               title="Close restaurant for today in Asia/Kolkata (IST)"
             >
               <Power className="w-3.5 h-3.5 shrink-0" />
@@ -2771,8 +3022,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
           ) : (
             <div className="flex items-center gap-1 shrink-0">
-              <span className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-red-950/80 border border-red-700 text-[10px] sm:text-[11px] font-bold text-red-300">
-                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+              <span className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-red-50 border border-red-200 text-[10px] sm:text-[11px] font-bold text-red-700 whitespace-nowrap">
+                <span className="w-1.5 h-1.5 rounded-full bg-red-600 animate-pulse" />
                 <span>Closed</span>
               </span>
               <button
@@ -2780,7 +3031,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setClosureActionError(null);
                   setIsReopenConfirmOpen(true);
                 }}
-                className="px-2 py-1.5 sm:px-3 sm:py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shadow-xs border border-emerald-500 shrink-0 whitespace-nowrap"
+                className="px-2 py-1.5 sm:px-3 sm:py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shadow-xs border border-emerald-600 shrink-0 whitespace-nowrap"
                 title="Reopen restaurant for today"
               >
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -2801,20 +3052,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </header>
 
       {/* Navigation Tabs */}
-      <div className="bg-[#2A1F15] border-b border-[#5B4632] px-4 sm:px-6 flex items-center justify-between overflow-x-auto scrollbar-none">
+      <div className="bg-slate-50 border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between overflow-x-auto scrollbar-none">
         <div className="flex items-center gap-1.5 py-2">
           <button
             onClick={() => setActiveTab('orders')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
               activeTab === 'orders'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+                ? 'bg-[#C8792C] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
           >
-            <Package className="w-4 h-4 text-[#F4D9A0]" />
+            <Package className={`w-4 h-4 ${activeTab === 'orders' ? 'text-white' : 'text-amber-600'}`} />
             <span>Kitchen Orders</span>
             {liveSalesStats.new_orders > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-red-600 text-white animate-pulse">
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-red-600 text-white animate-pulse tabular-nums">
                 {liveSalesStats.new_orders} NEW
               </span>
             )}
@@ -2822,20 +3073,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             onClick={() => setActiveTab('birthday-reminders')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
               activeTab === 'birthday-reminders'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+                ? 'bg-[#C8792C] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
           >
-            <Cake className="w-4 h-4 text-[#F4D9A0]" />
+            <Cake className={`w-4 h-4 ${activeTab === 'birthday-reminders' ? 'text-white' : 'text-amber-600'}`} />
             <span>🎂 Birthday Reminders</span>
             {pendingRemindersCount > 0 ? (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-red-600 text-white animate-pulse">
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-red-600 text-white animate-pulse tabular-nums">
                 {pendingRemindersCount} PENDING
               </span>
             ) : (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-[#5B4632] text-[#F4D9A0]">
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold tabular-nums ${
+                  activeTab === 'birthday-reminders'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-slate-200 text-slate-700'
+                }`}
+              >
                 {birthdayReminders.length}
               </span>
             )}
@@ -2843,13 +3100,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             onClick={() => setActiveTab('customers')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
               activeTab === 'customers'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+                ? 'bg-[#C8792C] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
           >
-            <Users className="w-4 h-4 text-[#F4D9A0]" />
+            <Users className={`w-4 h-4 ${activeTab === 'customers' ? 'text-white' : 'text-amber-600'}`} />
             <span>Customer Management ({adminCustomers.length})</span>
             {(() => {
               const todayCount =
@@ -2857,7 +3114,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 birthdayStats?.birthdays_today_count ||
                 0;
               return todayCount > 0 ? (
-                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#C8792C] text-white animate-bounce">
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-amber-600 text-white animate-bounce tabular-nums">
                   🎂 {todayCount} Today
                 </span>
               ) : null;
@@ -2866,16 +3123,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             onClick={() => setActiveTab('coupons')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap ${
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
               activeTab === 'coupons'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+                ? 'bg-[#C8792C] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
           >
-            <Ticket className="w-4 h-4 text-[#F4D9A0]" />
+            <Ticket className={`w-4 h-4 ${activeTab === 'coupons' ? 'text-white' : 'text-amber-600'}`} />
             <span>Coupons</span>
             {promoCoupons.filter((c) => c.status === 'active').length > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-emerald-600 text-white">
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-emerald-600 text-white tabular-nums">
                 {promoCoupons.filter((c) => c.status === 'active').length}
               </span>
             )}
@@ -2883,13 +3140,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             onClick={() => setActiveTab('birthday-offers')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
               activeTab === 'birthday-offers'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+                ? 'bg-[#C8792C] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
           >
-            <Gift className="w-4 h-4 text-[#F4D9A0]" />
+            <Gift className={`w-4 h-4 ${activeTab === 'birthday-offers' ? 'text-white' : 'text-amber-600'}`} />
             <span>Birthday Offers</span>
             {birthdayConfig?.is_active && (
               <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
@@ -2898,13 +3155,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             onClick={() => setActiveTab('menu')}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
               activeTab === 'menu'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+                ? 'bg-[#C8792C] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
           >
-            <Edit2 className="w-4 h-4 text-[#F4D9A0]" />
+            <Edit2 className={`w-4 h-4 ${activeTab === 'menu' ? 'text-white' : 'text-amber-600'}`} />
             <span>Food Menu ({foodItems.length})</span>
           </button>
 
@@ -2916,13 +3173,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               setSelectedSalesMonth(todayStr.slice(0, 7));
               setActiveTab('stats');
             }}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 ${
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
               activeTab === 'stats'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+                ? 'bg-[#C8792C] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
           >
-            <TrendingUp className="w-4 h-4 text-[#F4D9A0]" />
+            <TrendingUp className={`w-4 h-4 ${activeTab === 'stats' ? 'text-white' : 'text-amber-600'}`} />
             <span>Sales & Stats</span>
           </button>
 
@@ -2931,19 +3188,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               setActiveTab('admin-account');
               setAdminCredsFeedback(null);
             }}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap ${
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 ${
               activeTab === 'admin-account'
-                ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                : 'text-[#DFCFC0] hover:text-white hover:bg-[#5B4632]'
+                ? 'bg-[#C8792C] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
             }`}
           >
-            <Lock className="w-4 h-4 text-[#F4D9A0]" />
+            <Lock className={`w-4 h-4 ${activeTab === 'admin-account' ? 'text-white' : 'text-amber-600'}`} />
             <span>Admin Account</span>
           </button>
         </div>
 
-        {/* Integration status pills */}
-        <div className="hidden lg:flex items-center gap-4 text-[11px] text-stone-400 pr-2">
+        {/* Integration status indicators */}
+        <div className="hidden lg:flex items-center gap-4 text-[11px] text-slate-600 pr-2 shrink-0 whitespace-nowrap">
           <div className="flex items-center gap-1.5">
             <span
               className={`w-2 h-2 rounded-full ${
@@ -2968,26 +3225,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </div>
 
       {/* Main Content Area */}
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+      <div className="flex-1 overflow-y-auto bg-white p-4 sm:p-6 space-y-6">
         {newCustomerAlert && (
-          <div className="p-4 bg-emerald-950/90 border-2 border-emerald-500/70 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xl">
+          <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center shrink-0 mt-0.5">
-                <BellRing className="w-5 h-5 text-emerald-300 animate-bounce" />
+              <div className="w-10 h-10 rounded-xl bg-emerald-100 border border-emerald-200 flex items-center justify-center shrink-0 mt-0.5">
+                <BellRing className="w-5 h-5 text-emerald-700 animate-bounce" />
               </div>
               <div className="text-xs space-y-1">
-                <span className="font-extrabold tracking-wider uppercase text-emerald-300 block text-[11px]">
+                <span className="font-extrabold tracking-wider uppercase text-emerald-800 block text-[11px]">
                   NEW CUSTOMER REGISTERED!
                 </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-0.5 text-emerald-100">
-                  <div><span className="text-emerald-300/80">Customer Name:</span> <strong className="text-white">{newCustomerAlert.fullName}</strong></div>
-                  <div><span className="text-emerald-300/80">Mobile Number:</span> <span className="font-mono">{newCustomerAlert.phone || '—'}</span></div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-0.5 text-emerald-800">
+                  <div><span className="text-emerald-700">Customer Name:</span> <strong className="text-emerald-950">{newCustomerAlert.fullName}</strong></div>
+                  <div><span className="text-emerald-700">Mobile Number:</span> <span className="font-mono tabular-nums">{newCustomerAlert.phone || '—'}</span></div>
                   <div>
-                    <span className="text-emerald-300/80">Registration Date:</span>{' '}
-                    <span className="font-mono">{formatISTDateDDMMYYYY(newCustomerAlert.registrationDate)}</span>
+                    <span className="text-emerald-700">Registration Date:</span>{' '}
+                    <span className="font-mono tabular-nums">{formatISTDateDDMMYYYY(newCustomerAlert.registrationDate)}</span>
                     {' · '}
-                    <span className="text-emerald-300/80">Time:</span>{' '}
-                    <span className="font-mono">{formatISTTime(newCustomerAlert.registrationDate)}</span>
+                    <span className="text-emerald-700">Time:</span>{' '}
+                    <span className="font-mono tabular-nums">{formatISTTime(newCustomerAlert.registrationDate)}</span>
                   </div>
                 </div>
               </div>
@@ -3003,7 +3260,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     fetchCustomers();
                   }
                 }}
-                className="px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-stone-950 text-xs font-extrabold cursor-pointer transition-colors flex items-center gap-1.5 shadow-sm"
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer transition-colors flex items-center gap-1.5 shadow-xs"
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>View Customer</span>
@@ -3011,7 +3268,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setNewCustomerAlert(null)}
-                className="p-1.5 rounded-lg text-emerald-300 hover:text-white hover:bg-emerald-900/60 cursor-pointer"
+                className="p-1.5 rounded-lg text-emerald-700 hover:text-emerald-950 hover:bg-emerald-100 cursor-pointer"
                 aria-label="Dismiss new customer alert"
               >
                 <X className="w-4 h-4" />
@@ -3021,17 +3278,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         )}
         {/* Restaurant Closed Status Banner for Owner */}
         {isClosedToday && (
-          <div className="bg-red-950/70 border-2 border-red-600 rounded-xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-red-100 shadow-md">
+          <div className="bg-red-50 border border-red-200 rounded-xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-red-900 shadow-sm">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-lg bg-red-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+              <div className="w-10 h-10 rounded-lg bg-red-600 text-white flex items-center justify-center shrink-0 shadow-xs">
                 <Power className="w-5 h-5" />
               </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-ping inline-block" />
-                  <h3 className="font-bold text-sm text-white">Restaurant Closed for Today ({statusData?.today_ist || 'IST'})</h3>
+                  <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-ping inline-block" />
+                  <h3 className="font-bold text-sm text-red-950">Restaurant Closed for Today ({statusData?.today_ist || 'IST'})</h3>
                 </div>
-                <p className="text-xs text-red-200 mt-0.5">
+                <p className="text-xs text-red-700 mt-0.5">
                   Online ordering is currently suspended across the customer website. It will stay closed until you click "Reopen Today".
                 </p>
               </div>
@@ -3041,7 +3298,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 setClosureActionError(null);
                 setIsReopenConfirmOpen(true);
               }}
-              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-lg shadow-sm transition cursor-pointer shrink-0"
+              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg shadow-xs transition cursor-pointer shrink-0"
             >
               Reopen Restaurant Today
             </button>
@@ -3050,55 +3307,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Action feedback notifications */}
         {closureActionSuccess && (
-          <div className="p-3 bg-emerald-950/80 border border-emerald-600 rounded-xl text-xs text-emerald-200 flex items-center justify-between">
+          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>{closureActionSuccess}</span>
             </div>
-            <button onClick={() => setClosureActionSuccess(null)} className="text-emerald-400 hover:text-white cursor-pointer">✕</button>
+            <button onClick={() => setClosureActionSuccess(null)} className="text-emerald-600 hover:text-emerald-900 cursor-pointer">✕</button>
           </div>
         )}
 
         {closureActionError && (
-          <div className="p-3 bg-red-950/80 border border-red-600 rounded-xl text-xs text-red-200 flex items-center justify-between">
+          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
               <span>{closureActionError}</span>
             </div>
-            <button onClick={() => setClosureActionError(null)} className="text-red-400 hover:text-white cursor-pointer">✕</button>
+            <button onClick={() => setClosureActionError(null)} className="text-red-600 hover:text-red-900 cursor-pointer">✕</button>
           </div>
         )}
 
         {/* KPI Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-          <div className="p-3.5 bg-stone-950 rounded-xl border border-stone-800">
-            <span className="text-[10px] uppercase font-bold text-stone-400 block">Total Orders</span>
-            <span className="text-xl font-bold text-white tabular-nums">{liveSalesStats.total_orders}</span>
+          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
+            <span className="text-[10px] uppercase font-bold text-slate-500 block">Total Orders</span>
+            <span className="text-xl font-bold text-slate-900 tabular-nums">{liveSalesStats.total_orders}</span>
           </div>
 
-          <div className="p-3.5 bg-red-950/40 rounded-xl border border-red-800/60">
-            <span className="text-[10px] uppercase font-bold text-red-400 block">New Orders</span>
-            <span className="text-xl font-bold text-red-200 tabular-nums">{liveSalesStats.new_orders}</span>
+          <div className="p-3.5 bg-red-50/70 rounded-xl border border-red-200">
+            <span className="text-[10px] uppercase font-bold text-red-700 block">New Orders</span>
+            <span className="text-xl font-bold text-red-900 tabular-nums">{liveSalesStats.new_orders}</span>
           </div>
 
-          <div className="p-3.5 bg-amber-950/40 rounded-xl border border-amber-800/60">
-            <span className="text-[10px] uppercase font-bold text-amber-400 block">Preparing</span>
-            <span className="text-xl font-bold text-amber-200 tabular-nums">{liveSalesStats.preparing_orders}</span>
+          <div className="p-3.5 bg-amber-50/70 rounded-xl border border-amber-200">
+            <span className="text-[10px] uppercase font-bold text-amber-700 block">Preparing</span>
+            <span className="text-xl font-bold text-amber-900 tabular-nums">{liveSalesStats.preparing_orders}</span>
           </div>
 
-          <div className="p-3.5 bg-blue-950/40 rounded-xl border border-blue-800/60">
-            <span className="text-[10px] uppercase font-bold text-blue-400 block">Out for Delivery</span>
-            <span className="text-xl font-bold text-blue-200 tabular-nums">{liveSalesStats.out_for_delivery_orders}</span>
+          <div className="p-3.5 bg-blue-50/70 rounded-xl border border-blue-200">
+            <span className="text-[10px] uppercase font-bold text-blue-700 block">Out for Delivery</span>
+            <span className="text-xl font-bold text-blue-900 tabular-nums">{liveSalesStats.out_for_delivery_orders}</span>
           </div>
 
-          <div className="p-3.5 bg-emerald-950/40 rounded-xl border border-emerald-800/60">
-            <span className="text-[10px] uppercase font-bold text-emerald-400 block">Delivered</span>
-            <span className="text-xl font-bold text-emerald-200 tabular-nums">{liveSalesStats.completed_orders}</span>
+          <div className="p-3.5 bg-emerald-50/70 rounded-xl border border-emerald-200">
+            <span className="text-[10px] uppercase font-bold text-emerald-700 block">Delivered</span>
+            <span className="text-xl font-bold text-emerald-900 tabular-nums">{liveSalesStats.completed_orders}</span>
           </div>
 
-          <div className="p-3.5 bg-stone-950 rounded-xl border border-stone-800">
-            <span className="text-[10px] uppercase font-bold text-amber-400 block">Total Sales</span>
-            <span className="text-xl font-bold text-amber-300 tabular-nums">₹{liveSalesStats.total_sales}</span>
+          <div className="p-3.5 bg-amber-50/50 rounded-xl border border-amber-200">
+            <span className="text-[10px] uppercase font-bold text-amber-700 block">Total Sales</span>
+            <span className="text-xl font-bold text-amber-900 tabular-nums">₹{liveSalesStats.total_sales}</span>
           </div>
         </div>
 
@@ -3108,11 +3365,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {activeTab === 'orders' && (
           <div className="space-y-4">
             {/* Filter Bar */}
-            <div className="p-4 bg-stone-950 rounded-xl border border-stone-800 space-y-3">
+            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3">
               <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
                 {/* Kitchen Status Filters */}
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-stone-400 font-semibold mr-1 flex items-center gap-1">
+                  <span className="text-[11px] text-slate-600 font-semibold mr-1 flex items-center gap-1">
                     <Filter className="w-3 h-3" />
                     Kitchen:
                   </span>
@@ -3130,8 +3387,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onClick={() => setStatusFilter(s.key)}
                       className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                         statusFilter === s.key
-                          ? 'bg-amber-500 text-stone-950 shadow-xs'
-                          : 'bg-stone-850 hover:bg-stone-800 text-stone-300'
+                          ? 'bg-[#C8792C] text-white shadow-xs'
+                          : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
                       }`}
                     >
                       {s.label}
@@ -3141,21 +3398,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                 {/* Search input */}
                 <div className="relative flex-1 sm:w-72">
-                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
+                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     placeholder="Search Order #, Phone, Name, or Razorpay ID..."
                     value={searchOrderQuery}
                     onChange={(e) => setSearchOrderQuery(e.target.value)}
-                    className="w-full pl-9 pr-3 py-1.5 text-xs bg-stone-850 border border-stone-700 rounded-lg text-stone-100 placeholder-stone-500 focus:outline-hidden focus:border-amber-500"
+                    className="w-full pl-9 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-amber-500"
                   />
                 </div>
               </div>
 
               {/* Payment Status & Method Filters */}
-              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-stone-850">
-                <span className="text-[11px] text-stone-400 font-semibold mr-1 flex items-center gap-1">
-                  <CreditCard className="w-3 h-3 text-amber-400" />
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                <span className="text-[11px] text-slate-600 font-semibold mr-1 flex items-center gap-1">
+                  <CreditCard className="w-3 h-3 text-amber-600" />
                   Payment Status:
                 </span>
                 {[
@@ -3169,17 +3426,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onClick={() => setPaymentStatusFilter(p.key)}
                     className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                       paymentStatusFilter === p.key
-                        ? 'bg-blue-600 text-white font-bold'
-                        : 'bg-stone-850 hover:bg-stone-800 text-stone-400'
+                        ? 'bg-blue-600 text-white font-bold shadow-xs'
+                        : 'bg-white hover:bg-slate-100 text-slate-600 border border-slate-200'
                     }`}
                   >
                     {p.label}
                   </button>
                 ))}
 
-                <span className="text-[11px] text-stone-600 mx-1">|</span>
+                <span className="text-[11px] text-slate-300 mx-1">|</span>
 
-                <span className="text-[11px] text-stone-400 font-semibold mr-1">Method:</span>
+                <span className="text-[11px] text-slate-600 font-semibold mr-1">Method:</span>
                 {[
                   { key: 'all', label: 'All Methods' },
                   { key: 'razorpay_online', label: 'Razorpay Online' },
@@ -3190,8 +3447,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onClick={() => setPaymentMethodFilter(m.key)}
                     className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                       paymentMethodFilter === m.key
-                        ? 'bg-amber-600 text-white font-bold'
-                        : 'bg-stone-850 hover:bg-stone-800 text-stone-400'
+                        ? 'bg-[#C8792C] text-white font-bold shadow-xs'
+                        : 'bg-white hover:bg-slate-100 text-slate-600 border border-slate-200'
                     }`}
                   >
                     {m.label}
@@ -3204,8 +3461,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onClick={() => setIsPricingPanelOpen((v) => !v)}
                     className={`px-3 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs ${
                       isPricingPanelOpen
-                        ? 'bg-amber-500 text-stone-950 border-amber-400 font-bold'
-                        : 'bg-stone-800 hover:bg-stone-700 text-amber-300 border-stone-700'
+                        ? 'bg-[#C8792C] text-white border-[#C8792C] font-bold'
+                        : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300'
                     }`}
                     title="Configure distance-based delivery charge slabs"
                   >
@@ -3218,21 +3475,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {/* Configurable Delivery Pricing Slabs Panel */}
             {isPricingPanelOpen && (
-              <div className="p-4 sm:p-5 bg-stone-950 rounded-xl border border-amber-500/40 space-y-4 shadow-lg">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-stone-800">
+              <div className="p-4 sm:p-5 bg-slate-50 rounded-xl border border-amber-200 space-y-4 shadow-sm">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200">
                   <div>
-                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                      <MapPin className="w-4 h-4 text-amber-400" />
+                    <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                      <MapPin className="w-4 h-4 text-amber-600" />
                       <span>Delivery Pricing Slabs &amp; Distance Zone Rules</span>
                     </h3>
-                    <p className="text-[11px] text-stone-400 mt-0.5">
-                      Fixed Origin: <strong className="text-amber-300">{restaurantConfig.name} ({restaurantConfig.latitude.toFixed(6)}, {restaurantConfig.longitude.toFixed(6)})</strong> &bull; Calculated using Google Maps driving distance.
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Fixed Origin: <strong className="text-amber-800">{restaurantConfig.name} ({restaurantConfig.latitude.toFixed(6)}, {restaurantConfig.longitude.toFixed(6)})</strong> &bull; Calculated using Google Maps driving distance.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => setIsPricingPanelOpen(false)}
-                    className="self-end sm:self-auto px-2.5 py-1 text-xs text-stone-400 hover:text-white bg-stone-900 border border-stone-800 rounded-lg cursor-pointer"
+                    className="self-end sm:self-auto px-2.5 py-1 text-xs text-slate-600 hover:text-slate-900 bg-white border border-slate-300 rounded-lg cursor-pointer"
                   >
                     Close
                   </button>
@@ -3242,27 +3499,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div
                     className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
                       pricingToast.type === 'success'
-                        ? 'bg-emerald-950/70 border-emerald-700 text-emerald-200'
-                        : 'bg-red-950/70 border-red-700 text-red-200'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50 border-red-200 text-red-800'
                     }`}
                   >
                     {pricingToast.type === 'success' ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     ) : (
-                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
                     )}
                     <span>{pricingToast.message}</span>
                   </div>
                 )}
 
                 {isLoadingPricing && !deliveryPricing ? (
-                  <div className="py-6 text-center text-xs text-stone-400">Loading delivery pricing configuration...</div>
+                  <div className="py-6 text-center text-xs text-slate-500">Loading delivery pricing configuration...</div>
                 ) : deliveryPricing ? (
                   <div className="space-y-4 text-xs">
                     {/* Primary Delivery Pricing Mode & Rate Per KM */}
-                    <div className="p-3 bg-stone-900 rounded-lg border border-stone-800 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="p-3 bg-white rounded-lg border border-slate-200 grid grid-cols-1 md:grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                        <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                           Delivery Pricing Mode
                         </label>
                         <select
@@ -3273,7 +3530,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               pricing_mode: e.target.value as 'per_km_round' | 'per_km_ceil' | 'slabs',
                             })
                           }
-                          className="w-full px-2.5 py-2 bg-stone-950 border border-stone-700 rounded text-white text-xs"
+                          className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-hidden focus:border-amber-500"
                         >
                           <option value="per_km_round">Exact Proportional (₹7/km Rounded — Default)</option>
                           <option value="per_km_ceil">Per Kilometre Rounded Up (Ceil)</option>
@@ -3282,7 +3539,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
 
                       <div>
-                        <label className="block text-[10px] text-amber-400 uppercase font-bold mb-1">
+                        <label className="block text-[10px] text-amber-700 uppercase font-bold mb-1">
                           Delivery Rate Per Kilometre (₹/KM)
                         </label>
                         <input
@@ -3296,9 +3553,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               rate_per_km: Math.max(0, Number(e.target.value)),
                             })
                           }
-                          className="w-full px-2.5 py-2 bg-stone-950 border border-amber-600/50 rounded text-amber-300 font-bold text-xs tabular-nums"
+                          className="w-full px-2.5 py-2 bg-white border border-amber-400 rounded text-amber-800 font-bold text-xs tabular-nums focus:outline-hidden focus:border-amber-600"
                         />
-                        <p className="text-[10px] text-stone-400 mt-1">
+                        <p className="text-[10px] text-slate-500 mt-1">
                           {(deliveryPricing.pricing_mode || 'per_km_round') === 'per_km_round'
                             ? `Proportional: e.g. 4.5 km × ₹${deliveryPricing.rate_per_km ?? 7} = ₹${Math.round(4.5 * (deliveryPricing.rate_per_km ?? 7))}.`
                             : `Rounds driving distance UP to whole km (e.g. 3.4 km → 4 km × ₹${deliveryPricing.rate_per_km ?? 7} = ₹${4 * (deliveryPricing.rate_per_km ?? 7)}).`}
@@ -3308,7 +3565,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-stone-300 uppercase tracking-wider text-[11px]">
+                        <span className="font-bold text-slate-700 uppercase tracking-wider text-[11px]">
                           Distance Slabs (KM){(deliveryPricing.pricing_mode || 'per_km_round') !== 'slabs' ? ' (Optional when using Per-KM mode)' : ''}
                         </span>
                         <button
@@ -3332,7 +3589,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               ],
                             });
                           }}
-                          className="px-2.5 py-1 rounded bg-stone-800 hover:bg-stone-700 text-amber-300 font-semibold flex items-center gap-1 cursor-pointer"
+                          className="px-2.5 py-1 rounded bg-white hover:bg-amber-50 border border-amber-300 text-amber-800 font-semibold flex items-center gap-1 cursor-pointer"
                         >
                           <Plus className="w-3 h-3" />
                           <span>Add Slab</span>
@@ -3343,10 +3600,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {deliveryPricing.tiers.map((tier, idx) => (
                           <div
                             key={tier.id || idx}
-                            className="p-3 bg-stone-900 rounded-lg border border-stone-800 grid grid-cols-12 gap-2 items-end"
+                            className="p-3 bg-white rounded-lg border border-slate-200 grid grid-cols-12 gap-2 items-end"
                           >
                             <div className="col-span-4">
-                              <label className="block text-[10px] text-stone-400 mb-1">Label</label>
+                              <label className="block text-[10px] text-slate-500 mb-1">Label</label>
                               <input
                                 type="text"
                                 value={tier.label}
@@ -3355,11 +3612,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   next[idx] = { ...tier, label: e.target.value };
                                   setDeliveryPricing({ ...deliveryPricing, tiers: next });
                                 }}
-                                className="w-full px-2 py-1.5 bg-stone-950 border border-stone-700 rounded text-white text-xs"
+                                className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-hidden focus:border-amber-500"
                               />
                             </div>
                             <div className="col-span-2">
-                              <label className="block text-[10px] text-stone-400 mb-1">Min KM</label>
+                              <label className="block text-[10px] text-slate-500 mb-1">Min KM</label>
                               <input
                                 type="number"
                                 step="0.1"
@@ -3370,11 +3627,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   next[idx] = { ...tier, min_km: Number(e.target.value) };
                                   setDeliveryPricing({ ...deliveryPricing, tiers: next });
                                 }}
-                                className="w-full px-2 py-1.5 bg-stone-950 border border-stone-700 rounded text-white text-xs tabular-nums"
+                                className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs tabular-nums focus:outline-hidden focus:border-amber-500"
                               />
                             </div>
                             <div className="col-span-2">
-                              <label className="block text-[10px] text-stone-400 mb-1">Max KM</label>
+                              <label className="block text-[10px] text-slate-500 mb-1">Max KM</label>
                               <input
                                 type="number"
                                 step="0.1"
@@ -3385,11 +3642,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   next[idx] = { ...tier, max_km: Number(e.target.value) };
                                   setDeliveryPricing({ ...deliveryPricing, tiers: next });
                                 }}
-                                className="w-full px-2 py-1.5 bg-stone-950 border border-stone-700 rounded text-white text-xs tabular-nums"
+                                className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded text-slate-900 text-xs tabular-nums focus:outline-hidden focus:border-amber-500"
                               />
                             </div>
                             <div className="col-span-3">
-                              <label className="block text-[10px] text-amber-400 font-bold mb-1">Fee (₹)</label>
+                              <label className="block text-[10px] text-amber-700 font-bold mb-1">Fee (₹)</label>
                               <input
                                 type="number"
                                 step="1"
@@ -3400,7 +3657,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   next[idx] = { ...tier, charge: Number(e.target.value) };
                                   setDeliveryPricing({ ...deliveryPricing, tiers: next });
                                 }}
-                                className="w-full px-2 py-1.5 bg-stone-950 border border-amber-600/50 rounded text-amber-300 font-bold text-xs tabular-nums"
+                                className="w-full px-2 py-1.5 bg-white border border-amber-400 rounded text-amber-800 font-bold text-xs tabular-nums focus:outline-hidden focus:border-amber-600"
                               />
                             </div>
                             <div className="col-span-1 flex justify-end">
@@ -3411,7 +3668,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   const next = deliveryPricing.tiers.filter((_, i) => i !== idx);
                                   setDeliveryPricing({ ...deliveryPricing, tiers: next });
                                 }}
-                                className="p-1.5 text-stone-500 hover:text-red-400 disabled:opacity-30 cursor-pointer"
+                                className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
                                 title="Remove slab"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
@@ -3423,9 +3680,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
 
                     {/* Above 8 KM Rule */}
-                    <div className="p-3 bg-stone-900 rounded-lg border border-stone-800 grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="p-3 bg-white rounded-lg border border-slate-200 grid grid-cols-1 md:grid-cols-3 gap-3">
                       <div>
-                        <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                        <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                           Above Max Distance Rule (&gt;8 KM / 8,000m)
                         </label>
                         <select
@@ -3436,7 +3693,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               above_10km_mode: e.target.value as DeliveryPricingConfig['above_10km_mode'],
                             })
                           }
-                          className="w-full px-2.5 py-2 bg-stone-950 border border-stone-700 rounded text-white text-xs"
+                          className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-hidden focus:border-amber-500"
                         >
                           <option value="per_km">Allow with Per-KM Rate</option>
                           <option value="flat">Allow with Flat Delivery Fee</option>
@@ -3445,7 +3702,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                       {deliveryPricing.above_10km_mode === 'flat' && (
                         <div>
-                          <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                          <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                             Flat Fee Above 8 KM (₹)
                           </label>
                           <input
@@ -3458,14 +3715,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 above_10km_flat_fee: Number(e.target.value),
                               })
                             }
-                            className="w-full px-2.5 py-2 bg-stone-950 border border-stone-700 rounded text-white text-xs tabular-nums"
+                            className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded text-slate-900 text-xs tabular-nums focus:outline-hidden focus:border-amber-500"
                           />
                         </div>
                       )}
 
                       {deliveryPricing.above_10km_mode === 'per_km' && (
                         <div>
-                          <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                          <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                             Per-KM Rate Above 8 KM (₹/KM)
                           </label>
                           <input
@@ -3478,13 +3735,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 above_10km_per_km_rate: Number(e.target.value),
                               })
                             }
-                            className="w-full px-2.5 py-2 bg-stone-950 border border-stone-700 rounded text-white text-xs tabular-nums"
+                            className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded text-slate-900 text-xs tabular-nums focus:outline-hidden focus:border-amber-500"
                           />
                         </div>
                       )}
 
                       <div className={deliveryPricing.above_10km_mode === 'check_availability' ? 'md:col-span-2' : ''}>
-                        <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                        <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                           Customer Message Above 8 KM
                         </label>
                         <input
@@ -3496,7 +3753,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               above_10km_message: e.target.value,
                             })
                           }
-                          className="w-full px-2.5 py-2 bg-stone-950 border border-stone-700 rounded text-white text-xs"
+                          className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-hidden focus:border-amber-500"
                         />
                       </div>
                     </div>
@@ -3506,7 +3763,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         type="button"
                         onClick={handleSaveDeliveryPricing}
                         disabled={isSavingPricing}
-                        className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="px-4 py-2 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-xs"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isSavingPricing ? 'animate-spin' : ''}`} />
                         <span>{isSavingPricing ? 'Saving Slabs...' : 'Save Delivery Pricing'}</span>
@@ -3518,10 +3775,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
 
             {/* Orders Table */}
-            <div className="bg-stone-950 rounded-xl border border-stone-800 overflow-hidden">
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-2xs">
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-stone-300">
-                  <thead className="bg-stone-900 border-b border-stone-800 text-[11px] uppercase tracking-wider text-stone-400">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-600">
                     <tr>
                       <th className="py-3 px-4 font-semibold">Order ID &amp; Date / Time</th>
                       <th className="py-3 px-4 font-semibold">Customer</th>
@@ -3533,10 +3790,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-3 px-4 font-semibold text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-stone-850">
+                  <tbody className="divide-y divide-slate-200">
                     {filteredOrders.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-12 text-center text-stone-500">
+                        <td colSpan={8} className="py-12 text-center text-slate-500">
                           No orders found matching the filter criteria.
                         </td>
                       </tr>
@@ -3544,34 +3801,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       filteredOrders.map((ord) => (
                         <tr
                           key={ord.id}
-                          className={`hover:bg-stone-900/60 transition-colors ${
-                            ord.order_status === 'new' ? 'bg-red-950/20' : ''
+                          className={`hover:bg-slate-50 transition-colors ${
+                            ord.order_status === 'new' ? 'bg-red-50/40' : ''
                           }`}
                         >
                           <td className="py-3.5 px-4 whitespace-nowrap">
-                            <span className="font-mono font-bold text-amber-400 block">
+                            <span className="font-mono font-bold text-amber-700 block tabular-nums">
                               #{ord.order_number}
                             </span>
-                            <span className="text-[11px] text-stone-300 font-medium block mt-0.5 tabular-nums">
+                            <span className="text-[11px] text-slate-700 font-medium block mt-0.5 tabular-nums">
                               {formatISTDate(ord.created_at)} ({formatISTDateDDMMYYYY(ord.created_at)})
                             </span>
-                            <span className="text-[11px] text-amber-200/90 font-mono block tabular-nums">
+                            <span className="text-[11px] text-slate-500 font-mono block tabular-nums">
                               {formatISTTime(ord.created_at)}
                             </span>
                           </td>
                           <td className="py-3.5 px-4">
-                            <span className="font-bold text-white block">{ord.customer_name}</span>
-                            <span className="text-stone-400 text-[11px] tabular-nums block">
+                            <span className="font-bold text-slate-900 block">{ord.customer_name}</span>
+                            <span className="text-slate-600 text-[11px] tabular-nums block">
                               {ord.customer_phone}
                             </span>
                             {ord.customer_email && !isSyntheticPhoneEmail(ord.customer_email) && (
-                              <span className="text-stone-500 text-[10px] font-mono block truncate max-w-[180px]" title={ord.customer_email}>
+                              <span className="text-slate-500 text-[10px] font-mono block truncate max-w-[180px]" title={ord.customer_email}>
                                 {ord.customer_email}
                               </span>
                             )}
                             {(ord.auth_user_id || ord.customer_id) && (
                               <span
-                                className="text-[10px] font-mono text-amber-400/80 block truncate max-w-[180px]"
+                                className="text-[10px] font-mono text-amber-700 block truncate max-w-[180px]"
                                 title={`Customer ID: ${ord.auth_user_id || ord.customer_id}`}
                               >
                                 ID: {(ord.auth_user_id || ord.customer_id || '').slice(0, 12)}
@@ -3581,12 +3838,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </td>
                           <td className="py-3.5 px-4 max-w-[200px]">
                             <div className="space-y-1">
-                              <span className="text-[11px] text-stone-300 line-clamp-1 block">
+                              <span className="text-[11px] text-slate-700 line-clamp-1 block">
                                 {ord.delivery_address}
                               </span>
                               <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                                 {ord.distance_km !== null && ord.distance_km !== undefined && (
-                                  <span className="px-1.5 py-0.5 rounded bg-stone-800 text-amber-300 font-bold tabular-nums">
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-bold tabular-nums">
                                     {Number(ord.distance_km).toFixed(1)} KM &bull; ₹{ord.delivery_fee}
                                   </span>
                                 )}
@@ -3598,7 +3855,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     }
                                     target="_blank"
                                     rel="noreferrer"
-                                    className="inline-flex items-center gap-0.5 text-emerald-400 hover:underline font-bold"
+                                    className="inline-flex items-center gap-0.5 text-emerald-700 hover:underline font-bold"
                                   >
                                     <MapPin className="w-3 h-3" />
                                     <span>Maps Pin</span>
@@ -3608,11 +3865,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           </td>
                           <td className="py-3.5 px-4 max-w-xs">
-                            <div className="line-clamp-2 text-stone-300">
+                            <div className="line-clamp-2 text-slate-700">
                               {ord.items.map((i) => `${i.item_name} ×${i.quantity}`).join(', ')}
                             </div>
                           </td>
-                          <td className="py-3.5 px-4 font-bold text-white tabular-nums whitespace-nowrap">
+                          <td className="py-3.5 px-4 font-bold text-slate-900 tabular-nums whitespace-nowrap">
                             ₹{ord.final_total}
                           </td>
                           <td className="py-3.5 px-4 whitespace-nowrap">
@@ -3620,8 +3877,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <span
                                 className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
                                   ord.payment_method === 'razorpay_online'
-                                    ? 'bg-blue-950/80 text-blue-300 border border-blue-800'
-                                    : 'bg-stone-800 text-stone-300 border border-stone-700'
+                                    ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                    : 'bg-slate-100 text-slate-700 border border-slate-200'
                                 }`}
                               >
                                 {ord.payment_method === 'razorpay_online' ? 'Razorpay Online' : 'Cash on Delivery'}
@@ -3630,10 +3887,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <span
                                   className={`text-[11px] font-extrabold uppercase ${
                                     ord.payment_status === 'paid'
-                                      ? 'text-emerald-400'
+                                      ? 'text-emerald-700'
                                       : ord.payment_status === 'failed'
-                                      ? 'text-red-400'
-                                      : 'text-amber-400'
+                                      ? 'text-red-700'
+                                      : 'text-amber-700'
                                   }`}
                                 >
                                   {ord.payment_status === 'paid' ? 'PAID ✓' : ord.payment_status.toUpperCase()}
@@ -3642,7 +3899,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <button
                                     onClick={() => handleCopyId(ord.razorpay_payment_id!)}
                                     title="Click to copy Razorpay Payment ID"
-                                    className="text-[10px] font-mono text-stone-400 hover:text-white bg-stone-900 border border-stone-800 px-1.5 py-0.5 rounded cursor-pointer"
+                                    className="text-[10px] font-mono text-slate-600 hover:text-slate-900 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded cursor-pointer"
                                   >
                                     {copiedId === ord.razorpay_payment_id
                                       ? 'Copied!'
@@ -3654,12 +3911,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <span
                                   className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold ${
                                     ord.whatsapp_status === 'sent'
-                                      ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-800'
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                       : ord.whatsapp_status === 'failed'
-                                      ? 'bg-red-950/80 text-red-300 border border-red-800'
+                                      ? 'bg-red-50 text-red-700 border border-red-200'
                                       : ord.whatsapp_status === 'skipped_no_consent'
-                                      ? 'bg-stone-850 text-stone-400 border border-stone-700'
-                                      : 'bg-amber-950/60 text-amber-300 border border-amber-800'
+                                      ? 'bg-slate-100 text-slate-600 border border-slate-200'
+                                      : 'bg-amber-50 text-amber-800 border border-amber-200'
                                   }`}
                                 >
                                   <MessageCircle className="w-2.5 h-2.5" />
@@ -3681,31 +3938,96 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <span
                               className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase tracking-wider ${
                                 ord.order_status === 'new'
-                                  ? 'bg-red-500/20 text-red-400 border border-red-500/30'
+                                  ? 'bg-red-50 text-red-700 border border-red-200'
                                   : ord.order_status === 'confirmed'
-                                  ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
+                                  ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
                                   : ord.order_status === 'preparing'
-                                  ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                                  ? 'bg-amber-50 text-amber-800 border border-amber-200'
                                   : ord.order_status === 'out_for_delivery'
-                                  ? 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
+                                  ? 'bg-blue-50 text-blue-700 border border-blue-200'
                                   : ord.order_status === 'delivered'
-                                  ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                   : ord.order_status === 'cancelled'
-                                  ? 'bg-red-950/60 text-red-300 border border-red-800'
-                                  : 'bg-stone-800 text-stone-400'
+                                  ? 'bg-red-50 text-red-800 border border-red-200'
+                                  : 'bg-slate-100 text-slate-600 border border-slate-200'
                               }`}
                             >
                               {ord.order_status.replace(/_/g, ' ')}
                             </span>
                           </td>
                           <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                            <button
-                              onClick={() => setSelectedOrder(ord)}
-                              className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5"
-                            >
-                              <Eye className="w-3.5 h-3.5 text-amber-400" />
-                              <span>Details</span>
-                            </button>
+                            {(() => {
+                              const nextAction =
+                                ord.order_status === 'new'
+                                  ? {
+                                      status: 'confirmed' as OrderStatus,
+                                      label: 'Confirm',
+                                      btnClass:
+                                        'bg-[#C8792C] hover:bg-[#B46A21] text-white border-[#C8792C]',
+                                    }
+                                  : ord.order_status === 'confirmed'
+                                  ? {
+                                      status: 'preparing' as OrderStatus,
+                                      label: 'Start Prep',
+                                      btnClass:
+                                        'bg-amber-600 hover:bg-amber-700 text-white border-amber-600',
+                                    }
+                                  : ord.order_status === 'preparing'
+                                  ? {
+                                      status: 'out_for_delivery' as OrderStatus,
+                                      label: 'Dispatch',
+                                      btnClass:
+                                        'bg-blue-600 hover:bg-blue-700 text-white border-blue-600',
+                                    }
+                                  : ord.order_status === 'out_for_delivery'
+                                  ? {
+                                      status: 'delivered' as OrderStatus,
+                                      label: 'Delivered',
+                                      btnClass:
+                                        'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600',
+                                    }
+                                  : null;
+                              const isQuickLoading = quickUpdatingOrderId === ord.id;
+                              return (
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  {nextAction && (
+                                    <button
+                                      type="button"
+                                      disabled={isQuickLoading}
+                                      onClick={() =>
+                                        handleQuickStatusAdvance(ord, nextAction.status)
+                                      }
+                                      className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-60 ${nextAction.btnClass}`}
+                                      title={`Mark order as ${nextAction.status.replace(/_/g, ' ')}`}
+                                    >
+                                      {isQuickLoading ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <Check className="w-3 h-3" />
+                                      )}
+                                      <span>{nextAction.label}</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => openPrintReceipt(ord, 'kot')}
+                                    className="px-2.5 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                    title="Print KOT or Customer Bill"
+                                  >
+                                    <Printer className="w-3.5 h-3.5 text-slate-600" />
+                                    <span className="hidden xl:inline">Print</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedOrder(ord)}
+                                    className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Eye className="w-3.5 h-3.5 text-amber-600" />
+                                    <span>Details</span>
+                                  </button>
+                                </div>
+                              );
+                            })()}
                           </td>
                         </tr>
                       ))
@@ -3713,6 +4035,54 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </tbody>
                 </table>
               </div>
+
+              {/* Orders Pagination Controls */}
+              {(() => {
+                const totalPages = Math.max(1, Math.ceil(ordersTotalCount / ORDERS_PAGE_SIZE));
+                const startRow = ordersTotalCount === 0 ? 0 : ordersPage * ORDERS_PAGE_SIZE + 1;
+                const endRow = Math.min(ordersTotalCount, ordersPage * ORDERS_PAGE_SIZE + filteredOrders.length);
+                return (
+                  <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-2 text-slate-600">
+                      <span className="tabular-nums">
+                        Showing <strong className="text-slate-900">{startRow}–{endRow}</strong> of{' '}
+                        <strong className="text-amber-700">{ordersTotalCount}</strong> orders
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => fetchDashboardData(true, true)}
+                        disabled={isLoadingOrders}
+                        className="px-2 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        title="Refresh orders"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingOrders ? 'animate-spin' : ''}`} />
+                        <span>Refresh</span>
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={ordersPage <= 0 || isLoadingOrders}
+                        onClick={() => setOrdersPage((p) => Math.max(0, p - 1))}
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        Previous
+                      </button>
+                      <span className="text-slate-700 font-mono tabular-nums px-1">
+                        Page {ordersPage + 1} / {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={ordersPage + 1 >= totalPages || isLoadingOrders}
+                        onClick={() => setOrdersPage((p) => p + 1)}
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         )}
@@ -3727,40 +4097,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div
                 className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 animate-in fade-in duration-150 ${
                   menuFeedback.type === 'success'
-                    ? 'bg-emerald-950/70 border-emerald-700 text-emerald-200'
-                    : 'bg-red-950/70 border-red-700 text-red-200'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-800'
                 }`}
               >
                 <div className="flex items-center gap-2">
                   {menuFeedback.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   ) : (
-                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
                   )}
                   <span className="font-semibold">{menuFeedback.message}</span>
                 </div>
                 <button
                   onClick={() => setMenuFeedback(null)}
-                  className="p-1 hover:text-white rounded cursor-pointer"
+                  className="p-1 hover:text-slate-900 rounded cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             )}
 
-            <div className="p-4 bg-stone-950 rounded-xl border border-stone-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div>
-                <h3 className="text-base font-serif font-bold text-white">Menu & Dish Catalog</h3>
-                <p className="text-xs text-stone-400">
+                <h3 className="text-base font-serif font-bold text-slate-900">Menu &amp; Dish Catalog</h3>
+                <p className="text-xs text-slate-600">
                   Update dish prices, toggle availability in real-time, upload photos, or add special curries. All changes save permanently to cloud database.
                 </p>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setIsAddCategoryModalOpen(true)}
-                  className="px-3 py-2 bg-stone-800 hover:bg-stone-700 text-stone-200 text-xs font-semibold rounded-lg border border-stone-700 transition-colors flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold rounded-lg border border-slate-300 transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Plus className="w-3.5 h-3.5 text-amber-400" />
+                  <Plus className="w-3.5 h-3.5 text-amber-600" />
                   <span>Add Category</span>
                 </button>
                 <button
@@ -3768,7 +4138,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     setEditingItem(null);
                     setIsAddItemModalOpen(true);
                   }}
-                  className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm"
+                  className="px-4 py-2 bg-[#C8792C] hover:bg-[#B46A21] text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Add Food Item</span>
@@ -3777,10 +4147,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Menu Items Table */}
-            <div className="bg-stone-950 rounded-xl border border-stone-800 overflow-hidden">
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-2xs">
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-stone-300">
-                  <thead className="bg-stone-900 border-b border-stone-800 text-[11px] uppercase tracking-wider text-stone-400">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-600">
                     <tr>
                       <th className="py-3 px-4 font-semibold">Dish</th>
                       <th className="py-3 px-4 font-semibold">Category</th>
@@ -3790,11 +4160,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-3 px-4 font-semibold text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-stone-850">
+                  <tbody className="divide-y divide-slate-200">
                     {foodItems.map((item) => (
-                      <tr key={item.id} className="hover:bg-stone-900/60 transition-colors">
+                      <tr key={item.id} className="hover:bg-slate-50 transition-colors">
                         <td className="py-3.5 px-4 flex items-center gap-3">
-                          <div className="w-10 h-10 rounded-lg bg-stone-800 overflow-hidden shrink-0 border border-stone-700">
+                          <div className="w-10 h-10 rounded-lg bg-slate-100 overflow-hidden shrink-0 border border-slate-200">
                             <img
                               src={resolveFoodImageUrl(item.image_url, item.name, item.category_name)}
                               alt={item.name}
@@ -3806,27 +4176,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             />
                           </div>
                           <div>
-                            <span className="font-bold text-white block">{item.name}</span>
-                            <span className="text-stone-400 text-[11px] line-clamp-1">
+                            <span className="font-bold text-slate-900 block">{item.name}</span>
+                            <span className="text-slate-500 text-[11px] line-clamp-1">
                               {item.description}
                             </span>
                           </div>
                         </td>
-                        <td className="py-3.5 px-4 font-medium text-stone-300">
+                        <td className="py-3.5 px-4 font-medium text-slate-700">
                           {item.category_name}
                         </td>
                         <td className="py-3.5 px-4">
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                               item.is_veg
-                                ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-800'
-                                : 'bg-red-950/60 text-red-400 border border-red-800'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-red-50 text-red-700 border border-red-200'
                             }`}
                           >
                             {item.is_veg ? 'VEG' : 'NON-VEG'}
                           </span>
                         </td>
-                        <td className="py-3.5 px-4 font-bold text-amber-400 tabular-nums">
+                        <td className="py-3.5 px-4 font-bold text-amber-700 tabular-nums">
                           ₹{item.price}
                         </td>
                         <td className="py-3.5 px-4">
@@ -3834,8 +4204,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             onClick={() => handleToggleItemAvailability(item)}
                             className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors cursor-pointer ${
                               item.is_available
-                                ? 'bg-emerald-900/40 text-emerald-300 border border-emerald-700 hover:bg-emerald-800/40'
-                                : 'bg-red-900/40 text-red-300 border border-red-700 hover:bg-red-800/40'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                                : 'bg-red-50 text-red-700 border border-red-200 hover:bg-red-100'
                             }`}
                           >
                             {item.is_available ? 'Available' : 'Sold Out'}
@@ -3847,14 +4217,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               setEditingItem(item);
                               setIsAddItemModalOpen(true);
                             }}
-                            className="p-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-300 hover:text-white transition-colors cursor-pointer"
+                            className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 transition-colors cursor-pointer"
                             title="Edit Item"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
                           <button
                             onClick={() => handleDeleteItem(item)}
-                            className="p-1.5 rounded-lg bg-stone-800 hover:bg-red-900/40 text-stone-400 hover:text-red-400 transition-colors cursor-pointer"
+                            className="p-1.5 rounded-lg bg-slate-100 hover:bg-red-50 text-slate-500 hover:text-red-700 transition-colors cursor-pointer"
                             title="Delete Item"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -3875,11 +4245,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {activeTab === 'stats' && (
           <div className="space-y-6">
             {/* Sales View Toolbar: Today's Sales (First), Calendar Date Picker, Month Sales */}
-            <div className="p-4 sm:p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-4">
+            <div className="p-4 sm:p-5 bg-slate-50 rounded-xl border border-slate-200 space-y-4">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                 <div>
-                  <h4 className="text-sm sm:text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                    <TrendingUp className="w-4 h-4 text-amber-400" />
+                  <h4 className="text-sm sm:text-base font-bold text-slate-900 uppercase tracking-wider flex items-center gap-2">
+                    <TrendingUp className="w-4 h-4 text-amber-600" />
                     <span>
                       {salesViewMode === 'today'
                         ? `Today's Sales (${todayIstLabel})`
@@ -3888,7 +4258,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         : `Month Sales (${selectedMonthLabel})`}
                     </span>
                   </h4>
-                  <p className="text-[11px] text-stone-400 mt-0.5">
+                  <p className="text-[11px] text-slate-600 mt-0.5">
                     Counting new orders from now onwards only (IST)
                   </p>
                 </div>
@@ -3903,8 +4273,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     }}
                     className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
                       salesViewMode === 'today'
-                        ? 'bg-[#C8792C] text-white shadow-sm ring-1 ring-[#F4D9A0]/40'
-                        : 'bg-stone-900 hover:bg-stone-800 text-stone-300 border border-stone-700'
+                        ? 'bg-[#C8792C] text-white shadow-xs'
+                        : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-300'
                     }`}
                   >
                     <Clock className="w-3.5 h-3.5" />
@@ -3915,8 +4285,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div
                     className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-2 transition-colors border ${
                       salesViewMode === 'date'
-                        ? 'bg-[#C8792C] text-white border-[#F4D9A0]/50 shadow-sm'
-                        : 'bg-stone-900 hover:bg-stone-800 text-stone-200 border-stone-700'
+                        ? 'bg-[#C8792C] text-white border-[#C8792C] shadow-xs'
+                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
                     }`}
                   >
                     <button
@@ -3932,7 +4302,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }}
                       className="flex items-center gap-1.5 cursor-pointer"
                     >
-                      <Calendar className="w-3.5 h-3.5 text-[#F4D9A0]" />
+                      <Calendar className={`w-3.5 h-3.5 ${salesViewMode === 'date' ? 'text-white' : 'text-amber-600'}`} />
                       <span>Calendar</span>
                     </button>
                     <input
@@ -3947,7 +4317,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         }
                       }}
                       aria-label="Choose date to view orders"
-                      className="bg-stone-950/70 text-white text-[11px] font-semibold px-2 py-1 rounded border border-stone-700/80 focus:outline-none focus:border-amber-400 cursor-pointer [color-scheme:dark]"
+                      className="bg-white text-slate-900 text-[11px] font-semibold px-2 py-1 rounded border border-slate-300 focus:outline-none focus:border-amber-500 cursor-pointer [color-scheme:light]"
                     />
                   </div>
 
@@ -3955,8 +4325,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div
                     className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-2 transition-colors border ${
                       salesViewMode === 'month'
-                        ? 'bg-[#C8792C] text-white border-[#F4D9A0]/50 shadow-sm'
-                        : 'bg-stone-900 hover:bg-stone-800 text-stone-200 border-stone-700'
+                        ? 'bg-[#C8792C] text-white border-[#C8792C] shadow-xs'
+                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
                     }`}
                   >
                     <button
@@ -3972,7 +4342,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }}
                       className="flex items-center gap-1.5 cursor-pointer"
                     >
-                      <TrendingUp className="w-3.5 h-3.5 text-[#F4D9A0]" />
+                      <TrendingUp className={`w-3.5 h-3.5 ${salesViewMode === 'month' ? 'text-white' : 'text-amber-600'}`} />
                       <span>Month Sales</span>
                     </button>
                     <input
@@ -3987,7 +4357,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         }
                       }}
                       aria-label="Choose month to view sales orders"
-                      className="bg-stone-950/70 text-white text-[11px] font-semibold px-2 py-1 rounded border border-stone-700/80 focus:outline-none focus:border-amber-400 cursor-pointer [color-scheme:dark]"
+                      className="bg-white text-slate-900 text-[11px] font-semibold px-2 py-1 rounded border border-slate-300 focus:outline-none focus:border-amber-500 cursor-pointer [color-scheme:light]"
                     />
                   </div>
                 </div>
@@ -3995,18 +4365,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               {/* Active Selection KPI Cards (Revenue, Total Orders, Pending, Delivered, Cancelled) */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                <div className="col-span-2 sm:col-span-1 p-4 bg-gradient-to-br from-amber-950/60 to-stone-900 rounded-xl border border-amber-600/60 space-y-1">
-                  <span className="text-[11px] uppercase font-bold text-amber-300 block">
+                <div className="col-span-2 sm:col-span-1 p-4 bg-amber-50 rounded-xl border border-amber-300 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-amber-800 block">
                     {salesViewMode === 'month'
                       ? 'Month Sales'
                       : salesViewMode === 'date'
                       ? 'Date Sales'
                       : "Today's Sales"}
                   </span>
-                  <span className="text-2xl font-bold text-amber-300 tabular-nums block">
+                  <span className="text-2xl font-bold text-amber-950 tabular-nums block">
                     ₹{activeSalesSummary.revenue}
                   </span>
-                  <span className="text-[11px] text-amber-200/70 block">
+                  <span className="text-[11px] text-amber-700 block">
                     {salesViewMode === 'month'
                       ? selectedMonthLabel
                       : salesViewMode === 'date'
@@ -4015,52 +4385,52 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </span>
                 </div>
 
-                <div className="p-4 bg-stone-900 rounded-xl border border-stone-700/80 space-y-1">
-                  <span className="text-[11px] uppercase font-bold text-stone-400 block">
+                <div className="p-4 bg-white rounded-xl border border-slate-200 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-slate-500 block">
                     {salesViewMode === 'today' ? 'Today Total Orders' : 'Total Orders'}
                   </span>
-                  <span className="text-2xl font-bold text-white tabular-nums block">
+                  <span className="text-2xl font-bold text-slate-900 tabular-nums block">
                     {activeSalesSummary.total}
                   </span>
-                  <span className="text-[11px] text-stone-400 block">
+                  <span className="text-[11px] text-slate-500 block">
                     {salesViewMode === 'month'
                       ? `Month orders (${liveSalesStats.month_orders_count} countable)`
                       : 'Orders placed'}
                   </span>
                 </div>
 
-                <div className="p-4 bg-amber-950/35 rounded-xl border border-amber-700/50 space-y-1">
-                  <span className="text-[11px] uppercase font-bold text-amber-300 block">
+                <div className="p-4 bg-amber-50/60 rounded-xl border border-amber-200 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-amber-700 block">
                     Pending
                   </span>
-                  <span className="text-2xl font-bold text-amber-200 tabular-nums block">
+                  <span className="text-2xl font-bold text-amber-900 tabular-nums block">
                     {activeSalesSummary.pending}
                   </span>
-                  <span className="text-[11px] text-amber-300/70 block">
+                  <span className="text-[11px] text-amber-700 block">
                     Active / in progress
                   </span>
                 </div>
 
-                <div className="p-4 bg-emerald-950/35 rounded-xl border border-emerald-700/50 space-y-1">
-                  <span className="text-[11px] uppercase font-bold text-emerald-300 block">
+                <div className="p-4 bg-emerald-50/60 rounded-xl border border-emerald-200 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-emerald-700 block">
                     Delivered
                   </span>
-                  <span className="text-2xl font-bold text-emerald-200 tabular-nums block">
+                  <span className="text-2xl font-bold text-emerald-900 tabular-nums block">
                     {activeSalesSummary.delivered}
                   </span>
-                  <span className="text-[11px] text-emerald-300/70 block">
+                  <span className="text-[11px] text-emerald-700 block">
                     Completed orders
                   </span>
                 </div>
 
-                <div className="p-4 bg-red-950/35 rounded-xl border border-red-700/50 space-y-1">
-                  <span className="text-[11px] uppercase font-bold text-red-300 block">
+                <div className="p-4 bg-red-50/60 rounded-xl border border-red-200 space-y-1">
+                  <span className="text-[11px] uppercase font-bold text-red-700 block">
                     Cancelled
                   </span>
-                  <span className="text-2xl font-bold text-red-200 tabular-nums block">
+                  <span className="text-2xl font-bold text-red-900 tabular-nums block">
                     {activeSalesSummary.cancelled}
                   </span>
-                  <span className="text-[11px] text-red-300/70 block">
+                  <span className="text-[11px] text-red-700 block">
                     Cancelled orders
                   </span>
                 </div>
@@ -4068,10 +4438,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Orders List for Selected Today / Calendar Date / Month */}
-            <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-4">
+            <div className="p-5 bg-white rounded-xl border border-slate-200 space-y-4 shadow-2xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                  <Package className="w-4 h-4 text-amber-400" />
+                <h4 className="text-sm font-bold text-slate-900 uppercase tracking-wider flex items-center gap-2">
+                  <Package className="w-4 h-4 text-amber-600" />
                   <span>
                     {salesViewMode === 'today'
                       ? `Today's Orders (${todayIstLabel})`
@@ -4080,15 +4450,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : `All Sales Orders in ${selectedMonthLabel}`}
                   </span>
                 </h4>
-                <span className="px-2.5 py-1 rounded-full bg-stone-900 border border-stone-700 text-xs font-bold text-amber-300 tabular-nums">
+                <span className="px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-xs font-bold text-amber-800 tabular-nums">
                   {activeSalesOrders.length} {activeSalesOrders.length === 1 ? 'order' : 'orders'}
                 </span>
               </div>
 
               {activeSalesOrders.length === 0 ? (
-                <div className="py-10 text-center space-y-2 border border-dashed border-stone-800 rounded-xl bg-stone-900/40">
-                  <Calendar className="w-8 h-8 text-stone-600 mx-auto" />
-                  <p className="text-sm font-semibold text-stone-300">
+                <div className="py-10 text-center space-y-2 border border-dashed border-slate-300 rounded-xl bg-slate-50">
+                  <Calendar className="w-8 h-8 text-slate-400 mx-auto" />
+                  <p className="text-sm font-semibold text-slate-700">
                     No new orders found for{' '}
                     {salesViewMode === 'month'
                       ? selectedMonthLabel
@@ -4097,7 +4467,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : `Today (${todayIstLabel})`}
                     .
                   </p>
-                  <p className="text-xs text-stone-500">
+                  <p className="text-xs text-slate-500">
                     Only new orders placed from now onwards are counted and listed here.
                   </p>
                 </div>
@@ -4105,68 +4475,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="border-b border-stone-800 text-[11px] uppercase text-stone-400">
-                        <th className="py-2.5 pr-3">Order #</th>
-                        <th className="py-2.5 pr-3">Date &amp; Time (IST)</th>
-                        <th className="py-2.5 pr-3">Customer</th>
-                        <th className="py-2.5 pr-3">Items</th>
-                        <th className="py-2.5 pr-3">Payment</th>
-                        <th className="py-2.5 pr-3">Status</th>
-                        <th className="py-2.5 text-right">Amount</th>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-600">
+                        <th className="py-2.5 px-3">Order #</th>
+                        <th className="py-2.5 px-3">Date &amp; Time (IST)</th>
+                        <th className="py-2.5 px-3">Customer</th>
+                        <th className="py-2.5 px-3">Items</th>
+                        <th className="py-2.5 px-3">Payment</th>
+                        <th className="py-2.5 px-3">Status</th>
+                        <th className="py-2.5 px-3 text-right">Amount</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-stone-800/70">
+                    <tbody className="divide-y divide-slate-200">
                       {activeSalesOrders.map((order) => (
                         <tr
                           key={order.id}
                           onClick={() => setSelectedOrder(order)}
-                          className="hover:bg-stone-900/70 transition-colors cursor-pointer"
+                          className="hover:bg-slate-50 transition-colors cursor-pointer"
                         >
-                          <td className="py-3 pr-3 font-mono font-bold text-amber-300 whitespace-nowrap">
+                          <td className="py-3 px-3 font-mono font-bold text-amber-700 whitespace-nowrap tabular-nums">
                             {order.order_number}
                           </td>
-                          <td className="py-3 pr-3 text-stone-300 whitespace-nowrap">
+                          <td className="py-3 px-3 text-slate-600 whitespace-nowrap tabular-nums">
                             {formatISTDateDDMMYYYY(order.created_at)} · {formatISTTime(order.created_at)}
                           </td>
-                          <td className="py-3 pr-3">
-                            <div className="font-semibold text-white">{order.customer_name}</div>
-                            <div className="text-[11px] text-stone-400">{order.customer_phone}</div>
+                          <td className="py-3 px-3">
+                            <div className="font-semibold text-slate-900">{order.customer_name}</div>
+                            <div className="text-[11px] text-slate-500 tabular-nums">{order.customer_phone}</div>
                           </td>
-                          <td className="py-3 pr-3 text-stone-300 max-w-xs truncate">
+                          <td className="py-3 px-3 text-slate-700 max-w-xs truncate">
                             {(order.items || [])
                               .map((i) => `${i.item_name} x${i.quantity}`)
                               .join(', ') || '—'}
                           </td>
-                          <td className="py-3 pr-3 whitespace-nowrap">
-                            <span className="text-[11px] font-semibold text-stone-200 uppercase">
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span className="text-[11px] font-semibold text-slate-700 uppercase">
                               {order.payment_method === 'cash_on_delivery' ? 'COD' : 'Online'}
                             </span>
                             <span
                               className={`ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
                                 order.payment_status === 'paid'
-                                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                   : order.payment_status === 'failed' || order.payment_status === 'refunded'
-                                  ? 'bg-red-950 text-red-300 border border-red-700/60'
-                                  : 'bg-amber-950 text-amber-300 border border-amber-700/60'
+                                  ? 'bg-red-50 text-red-700 border border-red-200'
+                                  : 'bg-amber-50 text-amber-800 border border-amber-200'
                               }`}
                             >
                               {order.payment_status}
                             </span>
                           </td>
-                          <td className="py-3 pr-3 whitespace-nowrap">
+                          <td className="py-3 px-3 whitespace-nowrap">
                             <span
                               className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
                                 order.order_status === 'delivered'
-                                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                   : order.order_status === 'cancelled'
-                                  ? 'bg-red-950 text-red-300 border border-red-700/60'
-                                  : 'bg-amber-950 text-amber-300 border border-amber-700/60'
+                                  ? 'bg-red-50 text-red-700 border border-red-200'
+                                  : 'bg-amber-50 text-amber-800 border border-amber-200'
                               }`}
                             >
                               {order.order_status.replace(/_/g, ' ')}
                             </span>
                           </td>
-                          <td className="py-3 text-right font-mono font-bold text-white whitespace-nowrap">
+                          <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap tabular-nums">
                             ₹{Number(order.final_total || 0)}
                           </td>
                         </tr>
@@ -4186,39 +4556,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="space-y-6">
             {/* Review KPI Strip */}
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-              <div className="p-3.5 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[10px] uppercase font-bold text-stone-400 block">Total Reviews</span>
-                <span className="text-xl font-bold text-white tabular-nums">{reviewsStats.total}</span>
+              <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
+                <span className="text-[10px] uppercase font-bold text-slate-500 block">Total Reviews</span>
+                <span className="text-xl font-bold text-slate-900 tabular-nums">{reviewsStats.total}</span>
               </div>
 
-              <div className="p-3.5 bg-amber-950/40 rounded-xl border border-amber-800/60">
-                <span className="text-[10px] uppercase font-bold text-amber-400 block">Avg Rating</span>
+              <div className="p-3.5 bg-amber-50/70 rounded-xl border border-amber-200">
+                <span className="text-[10px] uppercase font-bold text-amber-700 block">Avg Rating</span>
                 <div className="flex items-center gap-1.5">
-                  <Star className="w-4 h-4 fill-amber-400 text-amber-400" />
-                  <span className="text-xl font-bold text-amber-300 tabular-nums">{reviewsStats.average_rating}</span>
+                  <Star className="w-4 h-4 fill-amber-500 text-amber-500" />
+                  <span className="text-xl font-bold text-amber-900 tabular-nums">{reviewsStats.average_rating}</span>
                 </div>
               </div>
 
-              <div className="p-3.5 bg-emerald-950/40 rounded-xl border border-emerald-800/60">
-                <span className="text-[10px] uppercase font-bold text-emerald-400 block">Published</span>
-                <span className="text-xl font-bold text-emerald-200 tabular-nums">{reviewsStats.published}</span>
+              <div className="p-3.5 bg-emerald-50/70 rounded-xl border border-emerald-200">
+                <span className="text-[10px] uppercase font-bold text-emerald-700 block">Published</span>
+                <span className="text-xl font-bold text-emerald-900 tabular-nums">{reviewsStats.published}</span>
               </div>
 
-              <div className="p-3.5 bg-amber-950/40 rounded-xl border border-amber-800/60">
-                <span className="text-[10px] uppercase font-bold text-amber-400 block">Pending Review</span>
-                <span className="text-xl font-bold text-amber-200 tabular-nums">{reviewsStats.pending}</span>
+              <div className="p-3.5 bg-amber-50/70 rounded-xl border border-amber-200">
+                <span className="text-[10px] uppercase font-bold text-amber-700 block">Pending Review</span>
+                <span className="text-xl font-bold text-amber-900 tabular-nums">{reviewsStats.pending}</span>
               </div>
 
-              <div className="p-3.5 bg-red-950/40 rounded-xl border border-red-800/60">
-                <span className="text-[10px] uppercase font-bold text-red-400 block">Rejected / Hidden</span>
-                <span className="text-xl font-bold text-red-200 tabular-nums">{reviewsStats.rejected}</span>
+              <div className="p-3.5 bg-red-50/70 rounded-xl border border-red-200">
+                <span className="text-[10px] uppercase font-bold text-red-700 block">Rejected / Hidden</span>
+                <span className="text-xl font-bold text-red-900 tabular-nums">{reviewsStats.rejected}</span>
               </div>
             </div>
 
             {/* Filter Bar */}
-            <div className="p-4 bg-stone-950 rounded-xl border border-stone-800 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-stone-400 font-semibold mr-1">Filter by Status:</span>
+            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-slate-600 font-semibold mr-1">Filter by Status:</span>
                 {[
                   { key: 'all', label: `All (${reviews.length})` },
                   { key: 'published', label: `Published (${reviewsStats.published})` },
@@ -4230,8 +4600,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onClick={() => setReviewsStatusFilter(s.key)}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                       reviewsStatusFilter === s.key
-                        ? 'bg-amber-500 text-stone-950'
-                        : 'bg-stone-850 hover:bg-stone-800 text-stone-300'
+                        ? 'bg-[#C8792C] text-white shadow-xs'
+                        : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
                     }`}
                   >
                     {s.label}
@@ -4241,7 +4611,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <button
                 onClick={fetchReviews}
-                className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-200 text-xs font-medium rounded-lg flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-medium rounded-lg flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoadingReviews ? 'animate-spin' : ''}`} />
                 <span>Refresh Reviews</span>
@@ -4251,7 +4621,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {/* Reviews List */}
             <div className="space-y-4">
               {reviews.filter((r) => reviewsStatusFilter === 'all' || r.status === reviewsStatusFilter).length === 0 ? (
-                <div className="p-12 text-center bg-stone-950 rounded-xl border border-stone-800 text-stone-400 text-xs">
+                <div className="p-12 text-center bg-slate-50 rounded-xl border border-slate-200 text-slate-500 text-xs">
                   No reviews found matching this filter.
                 </div>
               ) : (
@@ -4260,25 +4630,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   .map((rev) => (
                     <div
                       key={rev.id}
-                      className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-4"
+                      className="p-5 bg-white rounded-xl border border-slate-200 space-y-4 shadow-2xs"
                     >
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-stone-850">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200">
                         <div className="flex items-center gap-3">
-                          <div className="flex items-center gap-1 text-amber-400">
+                          <div className="flex items-center gap-1 text-amber-500">
                             {[1, 2, 3, 4, 5].map((s) => (
                               <Star
                                 key={s}
                                 className={`w-4 h-4 ${
-                                  s <= rev.rating ? 'fill-amber-400' : 'text-stone-700'
+                                  s <= rev.rating ? 'fill-amber-500 text-amber-500' : 'text-slate-300'
                                 }`}
                               />
                             ))}
                           </div>
                           <div>
-                            <span className="font-bold text-white text-sm block">
+                            <span className="font-bold text-slate-900 text-sm block">
                               {rev.customer_name}
                             </span>
-                            <span className="text-[11px] text-amber-400 font-mono">
+                            <span className="text-[11px] text-amber-700 font-mono">
                               {rev.order_number ? `Verified Order #${rev.order_number}` : 'Verified Customer'}
                             </span>
                           </div>
@@ -4288,16 +4658,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
                               rev.status === 'published'
-                                ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-800'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                 : rev.status === 'pending'
-                                ? 'bg-amber-950/60 text-amber-400 border border-amber-800'
-                                : 'bg-red-950/60 text-red-400 border border-red-800'
+                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                : 'bg-red-50 text-red-700 border border-red-200'
                             }`}
                           >
                             {rev.status.toUpperCase()}
                           </span>
 
-                          <span className="text-stone-500 text-[11px]">
+                          <span className="text-slate-500 text-[11px] tabular-nums">
                             {new Date(rev.created_at).toLocaleDateString('en-IN', {
                               day: 'numeric',
                               month: 'short',
@@ -4315,9 +4685,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           {rev.ordered_items.map((dish, dIdx) => (
                             <span
                               key={dIdx}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-stone-900 border border-stone-700 text-[10px] font-semibold text-amber-300"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-800"
                             >
-                              <Utensils className="w-2.5 h-2.5 text-amber-400" />
+                              <Utensils className="w-2.5 h-2.5 text-amber-600" />
                               <span>{dish}</span>
                             </span>
                           ))}
@@ -4325,23 +4695,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       )}
 
                       {/* Comment text */}
-                      <p className="text-xs text-stone-200 leading-relaxed italic">
+                      <p className="text-xs text-slate-700 leading-relaxed italic">
                         "{rev.comment}"
                       </p>
 
                       {/* Sub-ratings */}
                       {(rev.food_taste_rating || rev.delivery_rating) && (
-                        <div className="flex items-center gap-4 text-[11px] text-stone-400">
+                        <div className="flex items-center gap-4 text-[11px] text-slate-600">
                           {rev.food_taste_rating && (
                             <span className="flex items-center gap-1">
-                              <Utensils className="w-3.5 h-3.5 text-amber-400" />
-                              Taste: <strong className="text-white">{rev.food_taste_rating}/5</strong>
+                              <Utensils className="w-3.5 h-3.5 text-amber-600" />
+                              Taste: <strong className="text-slate-900">{rev.food_taste_rating}/5</strong>
                             </span>
                           )}
                           {rev.delivery_rating && (
                             <span className="flex items-center gap-1">
-                              <Package className="w-3.5 h-3.5 text-amber-400" />
-                              Delivery: <strong className="text-white">{rev.delivery_rating}/5</strong>
+                              <Package className="w-3.5 h-3.5 text-amber-600" />
+                              Delivery: <strong className="text-slate-900">{rev.delivery_rating}/5</strong>
                             </span>
                           )}
                         </div>
@@ -4349,13 +4719,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                       {/* Owner Reply Display */}
                       {rev.owner_reply && (
-                        <div className="p-3 bg-stone-900 rounded-lg border border-stone-800 text-xs space-y-1">
-                          <div className="flex items-center justify-between text-amber-400 font-bold text-[11px]">
+                        <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 text-xs space-y-1">
+                          <div className="flex items-center justify-between text-amber-700 font-bold text-[11px]">
                             <span className="flex items-center gap-1">
                               <CornerDownRight className="w-3.5 h-3.5" />
                               Owner Response:
                             </span>
-                            <span className="text-stone-500 text-[10px]">
+                            <span className="text-slate-500 text-[10px]">
                               {rev.owner_replied_at &&
                                 new Date(rev.owner_replied_at).toLocaleDateString('en-IN', {
                                   day: 'numeric',
@@ -4363,14 +4733,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 })}
                             </span>
                           </div>
-                          <p className="text-stone-300 leading-relaxed">{rev.owner_reply}</p>
+                          <p className="text-slate-700 leading-relaxed">{rev.owner_reply}</p>
                         </div>
                       )}
 
                       {/* Reply Input Box */}
                       {replyingReviewId === rev.id && (
-                        <div className="p-3 bg-stone-900 rounded-lg border border-stone-800 space-y-2">
-                          <label className="block text-[11px] font-bold text-amber-400">
+                        <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-2">
+                          <label className="block text-[11px] font-bold text-amber-800">
                             Reply as Sri Sathya Sai Mess Owner:
                           </label>
                           <textarea
@@ -4378,7 +4748,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             placeholder="Thank the customer or address feedback..."
                             value={replyText}
                             onChange={(e) => setReplyText(e.target.value)}
-                            className="w-full px-3 py-2 bg-stone-950 border border-stone-700 rounded-lg text-white text-xs"
+                            className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 placeholder-slate-400 text-xs focus:outline-hidden focus:border-amber-500"
                           />
                           <div className="flex justify-end gap-2">
                             <button
@@ -4386,13 +4756,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 setReplyingReviewId(null);
                                 setReplyText('');
                               }}
-                              className="px-3 py-1 bg-stone-800 text-stone-300 rounded text-xs"
+                              className="px-3 py-1 bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 rounded text-xs cursor-pointer"
                             >
                               Cancel
                             </button>
                             <button
                               onClick={() => handleSendOwnerReply(rev.id)}
-                              className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold rounded text-xs flex items-center gap-1"
+                              className="px-3 py-1 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold rounded text-xs flex items-center gap-1 cursor-pointer"
                             >
                               <Send className="w-3 h-3" />
                               <span>Post Reply</span>
@@ -4402,20 +4772,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       )}
 
                       {/* Action Moderation Buttons */}
-                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-stone-850 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200 text-xs">
                         <div className="flex items-center gap-2">
                           {rev.status !== 'published' && (
                             <button
                               onClick={() => handleUpdateReviewStatus(rev.id, 'published')}
-                              className="px-3 py-1.5 bg-emerald-950 hover:bg-emerald-900 text-emerald-300 border border-emerald-800 rounded-lg font-semibold transition-colors cursor-pointer"
+                              className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg font-semibold transition-colors cursor-pointer"
                             >
-                              Approve & Publish
+                              Approve &amp; Publish
                             </button>
                           )}
                           {rev.status !== 'rejected' && (
                             <button
                               onClick={() => handleUpdateReviewStatus(rev.id, 'rejected')}
-                              className="px-3 py-1.5 bg-stone-850 hover:bg-red-950 text-stone-300 hover:text-red-300 rounded-lg font-semibold transition-colors cursor-pointer"
+                              className="px-3 py-1.5 bg-slate-100 hover:bg-red-50 text-slate-700 hover:text-red-700 border border-slate-200 hover:border-red-200 rounded-lg font-semibold transition-colors cursor-pointer"
                             >
                               Hide / Reject
                             </button>
@@ -4425,7 +4795,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               setReplyingReviewId(rev.id);
                               setReplyText(rev.owner_reply || '');
                             }}
-                            className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-amber-400 rounded-lg font-semibold transition-colors cursor-pointer flex items-center gap-1"
+                            className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg font-semibold transition-colors cursor-pointer flex items-center gap-1"
                           >
                             <MessageSquare className="w-3.5 h-3.5" />
                             <span>{rev.owner_reply ? 'Edit Reply' : 'Reply to Customer'}</span>
@@ -4434,7 +4804,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                         <button
                           onClick={() => handleDeleteReview(rev.id)}
-                          className="p-1.5 text-stone-500 hover:text-red-400 hover:bg-red-950/30 rounded transition-colors cursor-pointer"
+                          className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
                           title="Delete Review"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -4452,99 +4822,99 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* ------------------------------------------------------------- */}
         {activeTab === 'integrations' && (
           <div className="space-y-6">
-            <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-3">
+            <div className="p-5 bg-slate-50 rounded-xl border border-slate-200 space-y-3">
               <div className="flex items-center gap-2.5">
-                <Database className="w-5 h-5 text-amber-400" />
-                <h3 className="text-base font-bold text-white">Live Integrations & Cloud Setup</h3>
+                <Database className="w-5 h-5 text-amber-600" />
+                <h3 className="text-base font-bold text-slate-900">Live Integrations &amp; Cloud Setup</h3>
               </div>
-              <p className="text-xs text-stone-300 leading-relaxed">
+              <p className="text-xs text-slate-600 leading-relaxed">
                 Sri Sathya Sai Mess is engineered for complete production operation. It operates seamlessly in both AI Studio sandbox mode and with live external credentials.
               </p>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {/* Supabase Box */}
-              <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-3 flex flex-col justify-between">
+              <div className="p-5 bg-white rounded-xl border border-slate-200 space-y-3 flex flex-col justify-between shadow-2xs">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <Database className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                      <Database className="w-4 h-4 text-emerald-600" />
                       Supabase Cloud DB
                     </span>
                     <span
                       className={`text-[10px] font-bold px-2 py-0.5 rounded ${
                         systemConfig?.supabase_configured
-                          ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                          : 'bg-amber-950 text-amber-400 border border-amber-800'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border border-amber-200'
                       }`}
                     >
                       {systemConfig?.supabase_configured ? 'CONNECTED' : 'LOCAL FALLBACK'}
                     </span>
                   </div>
-                  <p className="text-xs text-stone-400 leading-relaxed">
+                  <p className="text-xs text-slate-600 leading-relaxed">
                     Uses Postgres with Row Level Security (RLS) for owner profiles, categories, items, orders, payment records, and notification logs.
                   </p>
-                  <div className="pt-2 text-[11px] text-stone-400 space-y-1">
-                    <p>• Script: <code className="text-amber-400">supabase-schema.sql</code></p>
-                    <p>• Storage: <code className="text-amber-400">food-images</code> bucket</p>
+                  <div className="pt-2 text-[11px] text-slate-600 space-y-1">
+                    <p>• Script: <code className="text-amber-700 font-semibold">supabase-schema.sql</code></p>
+                    <p>• Storage: <code className="text-amber-700 font-semibold">food-images</code> bucket</p>
                   </div>
                 </div>
-                <div className="pt-3 border-t border-stone-800 text-[11px] text-stone-500">
-                  Configure via <code className="text-stone-300">SUPABASE_URL</code> & <code className="text-stone-300">SUPABASE_ANON_KEY</code>
+                <div className="pt-3 border-t border-slate-200 text-[11px] text-slate-500">
+                  Configure via <code className="text-slate-700">SUPABASE_URL</code> &amp; <code className="text-slate-700">SUPABASE_ANON_KEY</code>
                 </div>
               </div>
 
               {/* Razorpay Box */}
-              <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-3 flex flex-col justify-between">
+              <div className="p-5 bg-white rounded-xl border border-slate-200 space-y-3 flex flex-col justify-between shadow-2xs">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <DollarSign className="w-4 h-4 text-amber-400" />
+                    <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                      <DollarSign className="w-4 h-4 text-amber-600" />
                       Razorpay Gateway
                     </span>
                     <span
                       className={`text-[10px] font-bold px-2 py-0.5 rounded ${
                         systemConfig?.razorpay_configured
-                          ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                          : 'bg-amber-950 text-amber-400 border border-amber-800'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border border-amber-200'
                       }`}
                     >
                       {systemConfig?.razorpay_configured ? 'LIVE VERIFIED' : 'TEST MODE'}
                     </span>
                   </div>
-                  <p className="text-xs text-stone-400 leading-relaxed">
-                    Server-side order creation at <code className="text-stone-300">/.netlify/functions/create-razorpay-order</code> and cryptographic HMAC-SHA256 signature verification.
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Server-side order creation at <code className="text-slate-800">/.netlify/functions/create-razorpay-order</code> and cryptographic HMAC-SHA256 signature verification.
                   </p>
                 </div>
-                <div className="pt-3 border-t border-stone-800 text-[11px] text-stone-500">
-                  Configure via <code className="text-stone-300">RAZORPAY_KEY_ID</code> & <code className="text-stone-300">RAZORPAY_KEY_SECRET</code>
+                <div className="pt-3 border-t border-slate-200 text-[11px] text-slate-500">
+                  Configure via <code className="text-slate-700">RAZORPAY_KEY_ID</code> &amp; <code className="text-slate-700">RAZORPAY_KEY_SECRET</code>
                 </div>
               </div>
 
               {/* WhatsApp Box */}
-              <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-3 flex flex-col justify-between">
+              <div className="p-5 bg-white rounded-xl border border-slate-200 space-y-3 flex flex-col justify-between shadow-2xs">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <MessageCircle className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                      <MessageCircle className="w-4 h-4 text-emerald-600" />
                       WhatsApp Business API
                     </span>
                     <span
                       className={`text-[10px] font-bold px-2 py-0.5 rounded ${
                         systemConfig?.whatsapp_configured
-                          ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                          : 'bg-stone-800 text-stone-400'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-slate-100 text-slate-600 border border-slate-200'
                       }`}
                     >
                       {systemConfig?.whatsapp_configured ? 'API ACTIVE' : 'MANUAL FALLBACK READY'}
                     </span>
                   </div>
-                  <p className="text-xs text-stone-400 leading-relaxed">
-                    Direct automated alerts to restaurant phone: <strong className="text-white">+91 97015 76804</strong>. Generates pre-formatted click-to-chat links with full order details.
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Direct automated alerts to restaurant phone: <strong className="text-slate-900">+91 97015 76804</strong>. Generates pre-formatted click-to-chat links with full order details.
                   </p>
                 </div>
-                <div className="pt-3 border-t border-stone-800 text-[11px] text-stone-500">
-                  Configure via <code className="text-stone-300">WHATSAPP_ACCESS_TOKEN</code> & <code className="text-stone-300">WHATSAPP_PHONE_NUMBER_ID</code>
+                <div className="pt-3 border-t border-slate-200 text-[11px] text-slate-500">
+                  Configure via <code className="text-slate-700">WHATSAPP_ACCESS_TOKEN</code> &amp; <code className="text-slate-700">WHATSAPP_PHONE_NUMBER_ID</code>
                 </div>
               </div>
             </div>
@@ -4559,19 +4929,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {/* Feedback Toast */}
             {reminderToast && (
               <div
-                className={`p-3.5 rounded-xl border text-xs flex items-center justify-between shadow-lg ${
+                className={`p-3.5 rounded-xl border text-xs flex items-center justify-between shadow-sm ${
                   reminderToast.type === 'success'
-                    ? 'bg-emerald-950/90 border-emerald-700 text-emerald-200'
-                    : 'bg-red-950/90 border-red-700 text-red-200'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-800'
                 }`}
               >
                 <div className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <CheckCircle2 className={`w-4 h-4 shrink-0 ${reminderToast.type === 'success' ? 'text-emerald-600' : 'text-red-600'}`} />
                   <span className="font-medium">{reminderToast.message}</span>
                 </div>
                 <button
                   onClick={() => setReminderToast(null)}
-                  className="text-emerald-400 hover:text-white p-1 rounded-sm cursor-pointer"
+                  className="text-slate-500 hover:text-slate-900 p-1 rounded-sm cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -4579,20 +4949,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
 
             {/* Header & Automated Daily Scan Control */}
-            <div className="p-5 bg-stone-950 rounded-2xl border border-stone-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="p-5 bg-slate-50 rounded-2xl border border-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="space-y-1">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                  <div className="w-9 h-9 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center text-[#C8792C]">
                     <Cake className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <h3 className="text-base font-bold text-slate-900 flex flex-wrap items-center gap-2">
                       <span>Customer Birthday Reminders</span>
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-800 text-emerald-400">
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700">
                         DAILY AUTOMATION ACTIVE
                       </span>
                     </h3>
-                    <p className="text-xs text-stone-400">
+                    <p className="text-xs text-slate-600">
                       Scans dates of birth daily. Exactly 3 days before a customer's birthday, generates an alert with a 1-click WhatsApp message.
                     </p>
                   </div>
@@ -4603,7 +4973,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   onClick={handleRunBirthdayScan}
                   disabled={isScanningBirthdays}
-                  className="w-full sm:w-auto px-4 py-2.5 bg-amber-500 hover:bg-amber-400 active:scale-95 text-stone-950 font-bold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  className="w-full sm:w-auto px-4 py-2.5 bg-[#C8792C] hover:bg-[#B46A21] active:scale-95 text-white font-bold text-xs rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   title="Run automated daily check right now"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isScanningBirthdays ? 'animate-spin' : ''}`} />
@@ -4614,64 +4984,64 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {/* KPI Metric Summary Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-              <div className="p-4 bg-orange-950/30 rounded-xl border border-orange-800/60">
-                <span className="text-[10px] uppercase font-bold text-orange-400 block tracking-wider">
+              <div className="p-4 bg-orange-50/70 rounded-xl border border-orange-200">
+                <span className="text-[10px] uppercase font-bold text-orange-700 block tracking-wider">
                   ⏳ 3-Days Before Alerts
                 </span>
-                <span className="text-2xl sm:text-3xl font-extrabold text-orange-200 tabular-nums block mt-1">
+                <span className="text-2xl sm:text-3xl font-extrabold text-orange-950 tabular-nums block mt-1">
                   {birthdayRemindersStats.upcoming_3days}
                 </span>
-                <span className="text-[11px] text-orange-300/80 block mt-0.5">
+                <span className="text-[11px] text-orange-700 block mt-0.5">
                   Advance greeting window
                 </span>
               </div>
 
-              <div className="p-4 bg-amber-950/30 rounded-xl border border-amber-800/60">
-                <span className="text-[10px] uppercase font-bold text-amber-400 block tracking-wider">
+              <div className="p-4 bg-amber-50/70 rounded-xl border border-amber-200">
+                <span className="text-[10px] uppercase font-bold text-amber-700 block tracking-wider">
                   🎂 Today's Birthdays
                 </span>
-                <span className="text-2xl sm:text-3xl font-extrabold text-amber-200 tabular-nums block mt-1">
+                <span className="text-2xl sm:text-3xl font-extrabold text-amber-950 tabular-nums block mt-1">
                   {birthdayRemindersStats.today}
                 </span>
-                <span className="text-[11px] text-amber-300/80 block mt-0.5">
+                <span className="text-[11px] text-amber-700 block mt-0.5">
                   Celebrations happening today
                 </span>
               </div>
 
-              <div className="p-4 bg-red-950/30 rounded-xl border border-red-800/60">
-                <span className="text-[10px] uppercase font-bold text-red-400 block tracking-wider">
+              <div className="p-4 bg-red-50/70 rounded-xl border border-red-200">
+                <span className="text-[10px] uppercase font-bold text-red-700 block tracking-wider">
                   🔔 Pending Reminders
                 </span>
-                <span className="text-2xl sm:text-3xl font-extrabold text-red-200 tabular-nums block mt-1">
+                <span className="text-2xl sm:text-3xl font-extrabold text-red-950 tabular-nums block mt-1">
                   {birthdayRemindersStats.pending}
                 </span>
-                <span className="text-[11px] text-red-300/80 block mt-0.5">
+                <span className="text-[11px] text-red-700 block mt-0.5">
                   Awaiting WhatsApp message
                 </span>
               </div>
 
-              <div className="p-4 bg-emerald-950/30 rounded-xl border border-emerald-800/60">
-                <span className="text-[10px] uppercase font-bold text-emerald-400 block tracking-wider">
+              <div className="p-4 bg-emerald-50/70 rounded-xl border border-emerald-200">
+                <span className="text-[10px] uppercase font-bold text-emerald-700 block tracking-wider">
                   ✅ Reminders Sent
                 </span>
-                <span className="text-2xl sm:text-3xl font-extrabold text-emerald-200 tabular-nums block mt-1">
+                <span className="text-2xl sm:text-3xl font-extrabold text-emerald-950 tabular-nums block mt-1">
                   {birthdayRemindersStats.sent}
                 </span>
-                <span className="text-[11px] text-emerald-300/80 block mt-0.5">
+                <span className="text-[11px] text-emerald-700 block mt-0.5">
                   Delivered greetings
                 </span>
               </div>
             </div>
 
             {/* Filter Pills and Search Bar */}
-            <div className="p-4 bg-stone-950 rounded-xl border border-stone-800 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   onClick={() => setRemindersFilter('all')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                     remindersFilter === 'all'
-                      ? 'bg-amber-500 text-stone-950'
-                      : 'bg-stone-850 hover:bg-stone-800 text-stone-300'
+                      ? 'bg-[#C8792C] text-white'
+                      : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
                   }`}
                 >
                   All ({birthdayReminders.length})
@@ -4681,12 +5051,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onClick={() => setRemindersFilter('upcoming_3days')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer ${
                     remindersFilter === 'upcoming_3days'
-                      ? 'bg-orange-500 text-stone-950'
-                      : 'bg-stone-850 hover:bg-stone-800 text-orange-400'
+                      ? 'bg-orange-600 text-white'
+                      : 'bg-white hover:bg-orange-50 text-orange-700 border border-orange-200'
                   }`}
                 >
                   <span>⏳ Upcoming Birthdays (3 Days Before)</span>
-                  <span className="px-1.5 py-0.2 bg-orange-400/20 text-orange-200 text-[10px] rounded-full">
+                  <span className={`px-1.5 py-0.2 text-[10px] rounded-full tabular-nums ${remindersFilter === 'upcoming_3days' ? 'bg-white/20 text-white' : 'bg-orange-100 text-orange-800'}`}>
                     {birthdayReminders.filter((r) => r.reminder_type === '3_days_before').length}
                   </span>
                 </button>
@@ -4695,12 +5065,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onClick={() => setRemindersFilter('today')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer ${
                     remindersFilter === 'today'
-                      ? 'bg-amber-500 text-stone-950'
-                      : 'bg-stone-850 hover:bg-stone-800 text-amber-400'
+                      ? 'bg-[#C8792C] text-white'
+                      : 'bg-white hover:bg-amber-50 text-amber-800 border border-amber-200'
                   }`}
                 >
                   <span>🎂 Today's Birthdays</span>
-                  <span className="px-1.5 py-0.2 bg-amber-400/20 text-amber-200 text-[10px] rounded-full">
+                  <span className={`px-1.5 py-0.2 text-[10px] rounded-full tabular-nums ${remindersFilter === 'today' ? 'bg-white/20 text-white' : 'bg-amber-100 text-amber-800'}`}>
                     {birthdayReminders.filter((r) => r.reminder_type === 'today').length}
                   </span>
                 </button>
@@ -4710,11 +5080,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer ${
                     remindersFilter === 'pending'
                       ? 'bg-red-600 text-white'
-                      : 'bg-stone-850 hover:bg-stone-800 text-red-400'
+                      : 'bg-white hover:bg-red-50 text-red-700 border border-red-200'
                   }`}
                 >
                   <span>🔔 Pending Reminders</span>
-                  <span className="px-1.5 py-0.2 bg-red-400/20 text-red-200 text-[10px] rounded-full">
+                  <span className={`px-1.5 py-0.2 text-[10px] rounded-full tabular-nums ${remindersFilter === 'pending' ? 'bg-white/20 text-white' : 'bg-red-100 text-red-800'}`}>
                     {birthdayReminders.filter((r) => r.status === 'pending').length}
                   </span>
                 </button>
@@ -4724,55 +5094,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer ${
                     remindersFilter === 'sent'
                       ? 'bg-emerald-600 text-white'
-                      : 'bg-stone-850 hover:bg-stone-800 text-emerald-400'
+                      : 'bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-200'
                   }`}
                 >
                   <span>✅ Reminder Sent</span>
-                  <span className="px-1.5 py-0.2 bg-emerald-400/20 text-emerald-200 text-[10px] rounded-full">
+                  <span className={`px-1.5 py-0.2 text-[10px] rounded-full tabular-nums ${remindersFilter === 'sent' ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-800'}`}>
                     {birthdayReminders.filter((r) => r.status === 'sent').length}
                   </span>
                 </button>
               </div>
 
               <div className="relative w-full md:w-64">
-                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
                   placeholder="Search name, phone, email..."
                   value={remindersSearch}
                   onChange={(e) => setRemindersSearch(e.target.value)}
-                  className="w-full pl-9 pr-3 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-xs text-white placeholder-stone-500 focus:outline-hidden focus:border-amber-500"
+                  className="w-full pl-9 pr-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-amber-500"
                 />
               </div>
             </div>
 
             {/* Birthday Reminders Table / Cards */}
-            <div className="bg-stone-950 rounded-xl border border-stone-800 overflow-hidden shadow-sm">
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-2xs">
               {isLoadingReminders ? (
-                <div className="p-12 text-center text-stone-500 flex flex-col items-center justify-center gap-2">
-                  <RefreshCw className="w-6 h-6 animate-spin text-amber-500" />
+                <div className="p-12 text-center text-slate-500 flex flex-col items-center justify-center gap-2">
+                  <RefreshCw className="w-6 h-6 animate-spin text-amber-600" />
                   <span className="text-xs">Loading customer birthday reminders...</span>
                 </div>
               ) : birthdayReminders.length === 0 ? (
-                <div className="p-12 text-center text-stone-400 space-y-3">
-                  <div className="w-12 h-12 mx-auto rounded-full bg-stone-900 flex items-center justify-center text-2xl">
+                <div className="p-12 text-center text-slate-600 space-y-3">
+                  <div className="w-12 h-12 mx-auto rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center text-2xl">
                     🎂
                   </div>
-                  <h4 className="text-sm font-bold text-white">No Birthday Reminders Right Now</h4>
-                  <p className="text-xs text-stone-400 max-w-sm mx-auto">
+                  <h4 className="text-sm font-bold text-slate-900">No Birthday Reminders Right Now</h4>
+                  <p className="text-xs text-slate-500 max-w-sm mx-auto">
                     When customers register their Date of Birth (DOB), this system automatically checks daily and prepares a 1-click WhatsApp message exactly 3 days before their birthday.
                   </p>
                   <button
                     onClick={handleRunBirthdayScan}
-                    className="px-3.5 py-2 bg-stone-850 hover:bg-stone-800 text-amber-400 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                    className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
                   >
                     Run Automated Check Now
                   </button>
                 </div>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs text-stone-300">
-                    <thead className="bg-stone-900 text-stone-400 uppercase text-[10px] tracking-wider border-b border-stone-800">
+                  <table className="w-full text-left text-xs text-slate-700">
+                    <thead className="bg-slate-50 text-slate-600 uppercase text-[10px] tracking-wider border-b border-slate-200">
                       <tr>
                         <th className="py-3 px-4">Customer Details</th>
                         <th className="py-3 px-4">WhatsApp Number</th>
@@ -4783,7 +5153,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <th className="py-3 px-4 text-right">One-Click WhatsApp Action</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-stone-850">
+                    <tbody className="divide-y divide-slate-200">
                       {birthdayReminders
                         .filter((rem) => {
                           if (remindersFilter === 'upcoming_3days' && rem.reminder_type !== '3_days_before') return false;
@@ -4808,13 +5178,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           return (
                             <tr
                               key={rem.id}
-                              className={`hover:bg-stone-900/60 transition-colors ${
-                                isToday ? 'bg-amber-950/20' : is3DaysBefore ? 'bg-orange-950/15' : ''
+                              className={`hover:bg-slate-50 transition-colors ${
+                                isToday ? 'bg-amber-50/50' : is3DaysBefore ? 'bg-orange-50/40' : ''
                               }`}
                             >
                               {/* Customer Details */}
                               <td className="py-3.5 px-4">
-                                <div className="font-bold text-white text-sm flex items-center gap-2">
+                                <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
                                   <span>{rem.customer_name}</span>
                                   {isToday && <span className="animate-bounce">🎂</span>}
                                   {is3DaysBefore && <span title="Birthday in 3 days">⏳</span>}
@@ -4823,39 +5193,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                               {/* WhatsApp Number */}
                               <td className="py-3.5 px-4">
-                                <div className="flex items-center gap-1.5 font-mono font-medium text-emerald-400">
+                                <div className="flex items-center gap-1.5 font-mono font-medium text-emerald-700 tabular-nums">
                                   <MessageCircle className="w-3.5 h-3.5 shrink-0" />
                                   <span>+91 {rem.whatsapp_number}</span>
                                 </div>
                               </td>
 
                               {/* Date of Birth */}
-                              <td className="py-3.5 px-4 font-mono text-stone-200">
+                              <td className="py-3.5 px-4 font-mono text-slate-700 tabular-nums">
                                 <div className="flex items-center gap-1">
-                                  <Calendar className="w-3.5 h-3.5 text-stone-400" />
+                                  <Calendar className="w-3.5 h-3.5 text-slate-400" />
                                   <span>{rem.date_of_birth}</span>
                                 </div>
                               </td>
 
                               {/* Birthday Date this Year */}
-                              <td className="py-3.5 px-4 font-semibold text-amber-300">
+                              <td className="py-3.5 px-4 font-semibold text-amber-800 tabular-nums">
                                 <span>{rem.birthday_date}</span>
                               </td>
 
                               {/* Reminder Trigger Type */}
                               <td className="py-3.5 px-4">
                                 {is3DaysBefore ? (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-orange-950/80 border border-orange-700 text-orange-300">
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-orange-50 border border-orange-200 text-orange-800">
                                     <span>⏳ In Exactly 3 Days</span>
                                   </span>
                                 ) : isToday ? (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-950/80 border border-amber-600 text-amber-200 animate-pulse">
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 border border-amber-300 text-amber-900 animate-pulse">
                                     <span>🎂 Birthday Today!</span>
                                   </span>
                                 ) : (
-                                  <span className="text-stone-400 text-xs">Upcoming</span>
+                                  <span className="text-slate-500 text-xs">Upcoming</span>
                                 )}
-                                <span className="text-[10px] text-stone-500 block mt-0.5 font-mono">
+                                <span className="text-[10px] text-slate-500 block mt-0.5 font-mono tabular-nums">
                                   Checked: {rem.reminder_date}
                                 </span>
                               </td>
@@ -4864,12 +5234,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <td className="py-3.5 px-4">
                                 {isSent ? (
                                   <div>
-                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-950 border border-emerald-700 text-emerald-300">
-                                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 border border-emerald-200 text-emerald-700">
+                                      <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                                       <span>Message Sent</span>
                                     </span>
                                     {rem.sent_at && (
-                                      <span className="text-[10px] text-stone-500 block mt-0.5 font-mono">
+                                      <span className="text-[10px] text-slate-500 block mt-0.5 font-mono tabular-nums">
                                         {new Date(rem.sent_at).toLocaleDateString([], {
                                           month: 'short',
                                           day: 'numeric',
@@ -4880,8 +5250,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     )}
                                   </div>
                                 ) : (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-red-950/80 border border-red-700 text-red-300">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-ping" />
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-red-50 border border-red-200 text-red-700">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping" />
                                     <span>Pending Greeting</span>
                                   </span>
                                 )}
@@ -4892,7 +5262,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <div className="flex items-center justify-end gap-2">
                                   <button
                                     onClick={() => handleSendWhatsAppGreeting(rem)}
-                                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs shadow-md transition-all flex items-center gap-1.5 cursor-pointer"
+                                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
                                     title="Open WhatsApp with personalized greeting message"
                                   >
                                     <MessageCircle className="w-3.5 h-3.5 fill-current" />
@@ -4903,7 +5273,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     onClick={() =>
                                       handleUpdateReminderStatus(rem.id, isSent ? 'pending' : 'sent')
                                     }
-                                    className="p-2 rounded-lg bg-stone-850 hover:bg-stone-800 text-stone-400 hover:text-white border border-stone-800 text-xs transition-colors cursor-pointer"
+                                    className="p-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 border border-slate-200 text-xs transition-colors cursor-pointer"
                                     title={isSent ? 'Mark as Pending' : 'Mark as Sent'}
                                   >
                                     {isSent ? 'Mark Pending' : 'Mark Sent'}
@@ -4958,31 +5328,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           return (
           <div className="space-y-5">
             {/* Section Title Header */}
-            <div className="p-4 sm:p-5 bg-stone-950 rounded-xl border border-[#C8792C]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="p-4 sm:p-5 bg-slate-50 rounded-xl border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#F4D9A0] block">
+                <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-amber-700 block">
                   Permanent Customer Registry
                 </span>
-                <h2 className="text-lg sm:text-xl font-serif font-bold text-white tracking-tight mt-0.5">
+                <h2 className="text-lg sm:text-xl font-serif font-bold text-slate-900 tracking-tight mt-0.5">
                   CUSTOMER MANAGEMENT
                 </h2>
-                <p className="text-xs text-stone-400 mt-0.5">
+                <p className="text-xs text-slate-600 mt-0.5">
                   Sorted by latest registrations first · Timestamps in Indian Standard Time (Asia/Kolkata) · Click any customer row for complete profile &amp; orders.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
                 <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
                   isSseConnected
-                    ? 'bg-emerald-950/60 border-emerald-700 text-emerald-300'
-                    : 'bg-stone-900 border-stone-700 text-stone-300'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-white border-slate-300 text-slate-600'
                 }`}>
-                  <span className={`w-2 h-2 rounded-full ${isSseConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
-                  <span>{isSseConnected ? 'Live Auto-Sync' : 'Auto-Polling (10s)'}</span>
+                  <span className={`w-2 h-2 rounded-full ${isSseConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
+                  <span>{isSseConnected ? 'Realtime Live Sync' : 'Realtime Reconnecting'}</span>
                 </span>
                 <button
                   type="button"
                   onClick={() => fetchCustomers()}
-                  className="px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-xs font-semibold text-[#F4D9A0] flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-xs font-semibold text-amber-800 flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Refresh</span>
@@ -4991,12 +5361,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {offerSuccessToast && (
-              <div className="p-3 bg-emerald-950/80 border border-emerald-700 text-emerald-200 rounded-xl text-xs flex items-center justify-between">
+              <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs flex items-center justify-between">
                 <span className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                   {offerSuccessToast}
                 </span>
-                <button onClick={() => setOfferSuccessToast(null)} className="text-emerald-400 hover:text-white">
+                <button onClick={() => setOfferSuccessToast(null)} className="text-emerald-600 hover:text-emerald-900 cursor-pointer">
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -5004,33 +5374,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {/* Customers KPI Cards */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[10px] uppercase font-bold text-stone-400 block">Total Customers</span>
-                <span className="text-2xl font-bold text-white tabular-nums">{adminCustomers.length}</span>
-                <span className="text-[10px] text-stone-500 block mt-1">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
+                <span className="text-[10px] uppercase font-bold text-slate-500 block">Total Customers</span>
+                <span className="text-2xl font-bold text-slate-900 tabular-nums">{adminCustomers.length}</span>
+                <span className="text-[10px] text-slate-500 block mt-1">
                   {adminCustomers.filter((c) => (c.account_status || 'active') !== 'inactive').length} Active accounts
                 </span>
               </div>
 
-              <div className="p-4 bg-amber-950/40 rounded-xl border border-amber-800/80">
-                <span className="text-[10px] uppercase font-bold text-amber-400 block">🎂 Birthdays Today</span>
-                <span className="text-2xl font-bold text-amber-200 tabular-nums">
+              <div className="p-4 bg-amber-50/70 rounded-xl border border-amber-200">
+                <span className="text-[10px] uppercase font-bold text-amber-700 block">🎂 Birthdays Today</span>
+                <span className="text-2xl font-bold text-amber-950 tabular-nums">
                   {adminCustomers.filter((c) => c.birthday_status?.isToday).length}
                 </span>
-                <span className="text-[10px] text-amber-300/80 block mt-1">Active birthday celebrations</span>
+                <span className="text-[10px] text-amber-700 block mt-1">Active birthday celebrations</span>
               </div>
 
-              <div className="p-4 bg-orange-950/40 rounded-xl border border-orange-800/80">
-                <span className="text-[10px] uppercase font-bold text-orange-400 block">⏳ Upcoming (in 3 Days)</span>
-                <span className="text-2xl font-bold text-orange-200 tabular-nums">
+              <div className="p-4 bg-orange-50/70 rounded-xl border border-orange-200">
+                <span className="text-[10px] uppercase font-bold text-orange-700 block">⏳ Upcoming (in 3 Days)</span>
+                <span className="text-2xl font-bold text-orange-950 tabular-nums">
                   {adminCustomers.filter((c) => c.birthday_status?.isUpcoming3Days).length}
                 </span>
-                <span className="text-[10px] text-orange-300/80 block mt-1">Approaching celebrations</span>
+                <span className="text-[10px] text-orange-700 block mt-1">Approaching celebrations</span>
               </div>
 
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[10px] uppercase font-bold text-emerald-400 block">Active Birthday Offer</span>
-                <span className="text-sm font-bold text-white block mt-1">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
+                <span className="text-[10px] uppercase font-bold text-emerald-700 block">Active Birthday Offer</span>
+                <span className="text-sm font-bold text-slate-900 block mt-1">
                   {birthdayConfig?.is_active ? (
                     birthdayConfig.offer_type === 'percentage'
                       ? `${birthdayConfig.discount_percentage}% OFF`
@@ -5039,21 +5409,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     'Paused'
                   )}
                 </span>
-                <span className="text-[10px] text-stone-500 block">
+                <span className="text-[10px] text-slate-500 block">
                   Min order: ₹{birthdayConfig?.min_order_value || 0}
                 </span>
               </div>
             </div>
 
             {/* Filter and Search Bar */}
-            <div className="p-4 bg-stone-950 rounded-xl border border-stone-800 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   onClick={() => setCustomerBirthdayFilter('all')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                     customerBirthdayFilter === 'all'
-                      ? 'bg-amber-500 text-stone-950'
-                      : 'bg-stone-850 hover:bg-stone-800 text-stone-300'
+                      ? 'bg-[#C8792C] text-white'
+                      : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
                   }`}
                 >
                   All ({adminCustomers.length})
@@ -5062,12 +5432,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onClick={() => setCustomerBirthdayFilter('today')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer ${
                     customerBirthdayFilter === 'today'
-                      ? 'bg-amber-500 text-stone-950'
-                      : 'bg-stone-850 hover:bg-stone-800 text-amber-400'
+                      ? 'bg-[#C8792C] text-white'
+                      : 'bg-white hover:bg-amber-50 text-amber-800 border border-amber-200'
                   }`}
                 >
                   <span>🎂 Today&apos;s Birthdays</span>
-                  <span className="px-1.5 py-0.2 bg-amber-400/20 text-amber-200 text-[10px] rounded-full">
+                  <span className={`px-1.5 py-0.2 text-[10px] rounded-full tabular-nums ${customerBirthdayFilter === 'today' ? 'bg-white/20 text-white' : 'bg-amber-100 text-amber-800'}`}>
                     {adminCustomers.filter((c) => c.birthday_status?.isToday).length}
                   </span>
                 </button>
@@ -5075,12 +5445,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onClick={() => setCustomerBirthdayFilter('upcoming')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer ${
                     customerBirthdayFilter === 'upcoming'
-                      ? 'bg-amber-500 text-stone-950'
-                      : 'bg-stone-850 hover:bg-stone-800 text-orange-400'
+                      ? 'bg-[#C8792C] text-white'
+                      : 'bg-white hover:bg-orange-50 text-orange-700 border border-orange-200'
                   }`}
                 >
                   <span>⏳ Approaching in 3 Days</span>
-                  <span className="px-1.5 py-0.2 bg-orange-400/20 text-orange-200 text-[10px] rounded-full">
+                  <span className={`px-1.5 py-0.2 text-[10px] rounded-full tabular-nums ${customerBirthdayFilter === 'upcoming' ? 'bg-white/20 text-white' : 'bg-orange-100 text-orange-800'}`}>
                     {adminCustomers.filter((c) => c.birthday_status?.isUpcoming3Days).length}
                   </span>
                 </button>
@@ -5088,7 +5458,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <select
                   value={customerStatusFilter}
                   onChange={(e) => setCustomerStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
-                  className="px-2.5 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-xs text-stone-200 focus:outline-hidden focus:border-amber-500"
+                  className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-hidden focus:border-amber-500"
                   aria-label="Filter by account status"
                 >
                   <option value="all">All Statuses</option>
@@ -5098,21 +5468,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1.5 bg-stone-900 border border-stone-800 rounded-lg px-2.5 py-1">
-                  <Calendar className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span className="text-[11px] text-stone-400 whitespace-nowrap">Reg. Date:</span>
+                <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-lg px-2.5 py-1">
+                  <Calendar className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span className="text-[11px] text-slate-500 whitespace-nowrap">Reg. Date:</span>
                   <input
                     type="date"
                     value={customerDateFilter}
                     onChange={(e) => setCustomerDateFilter(e.target.value)}
-                    className="bg-transparent text-xs text-white focus:outline-hidden"
+                    className="bg-transparent text-xs text-slate-900 focus:outline-hidden [color-scheme:light]"
                     aria-label="Filter customers by registration date"
                   />
                   {customerDateFilter && (
                     <button
                       type="button"
                       onClick={() => setCustomerDateFilter('')}
-                      className="text-stone-400 hover:text-white p-0.5 cursor-pointer"
+                      className="text-slate-400 hover:text-slate-900 p-0.5 cursor-pointer"
                       title="Clear registration date filter"
                     >
                       <X className="w-3 h-3" />
@@ -5121,23 +5491,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 <div className="relative w-full sm:w-64">
-                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
+                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     placeholder="Search name, mobile, ID..."
                     value={customerSearchQuery}
                     onChange={(e) => setCustomerSearchQuery(e.target.value)}
-                    className="w-full pl-9 pr-3 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-xs text-white placeholder-stone-500 focus:outline-hidden focus:border-amber-500"
+                    className="w-full pl-9 pr-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 placeholder-slate-400 focus:outline-hidden focus:border-amber-500"
                   />
                 </div>
               </div>
             </div>
 
             {/* Customers Table */}
-            <div className="bg-stone-950 rounded-xl border border-stone-800 overflow-hidden">
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-2xs">
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-stone-300">
-                  <thead className="bg-stone-900 text-stone-400 uppercase text-[10px] tracking-wider border-b border-stone-800">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-50 text-slate-600 uppercase text-[10px] tracking-wider border-b border-slate-200">
                     <tr>
                       <th className="py-3 px-4 whitespace-nowrap">Customer ID</th>
                       <th className="py-3 px-4 whitespace-nowrap">Customer Name</th>
@@ -5153,10 +5523,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-3 px-4 text-right whitespace-nowrap">Owner Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-stone-850">
+                  <tbody className="divide-y divide-slate-200">
                     {filteredAdminCustomers.length === 0 ? (
                       <tr>
-                        <td colSpan={12} className="py-10 text-center text-stone-500">
+                        <td colSpan={12} className="py-10 text-center text-slate-500">
                           No matching customer records found for the current filters.
                         </td>
                       </tr>
@@ -5175,14 +5545,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <tr
                             key={customer.id}
                             onClick={() => handleOpenCustomerOrders(customer.id)}
-                            className={`hover:bg-stone-900/75 transition-colors cursor-pointer ${
-                              isInactive ? 'opacity-65 bg-red-950/10' : isToday ? 'bg-amber-950/20' : isUpcoming ? 'bg-orange-950/10' : ''
+                            className={`hover:bg-slate-50 transition-colors cursor-pointer ${
+                              isInactive ? 'opacity-70 bg-red-50/40' : isToday ? 'bg-amber-50/50' : isUpcoming ? 'bg-orange-50/40' : ''
                             }`}
                           >
-                            <td className="py-3.5 px-4 font-mono text-[11px] text-stone-400 whitespace-nowrap" title={displayCustomerId}>
+                            <td className="py-3.5 px-4 font-mono text-[11px] text-slate-600 whitespace-nowrap" title={displayCustomerId}>
                               <span
                                 onClick={(e) => e.stopPropagation()}
-                                className="px-2 py-1 rounded bg-stone-900 border border-stone-800 text-stone-300 select-all"
+                                className="px-2 py-1 rounded bg-slate-100 border border-slate-200 text-slate-700 select-all"
                               >
                                 {displayCustomerId.length > 14 ? `${displayCustomerId.slice(0, 8)}...${displayCustomerId.slice(-4)}` : displayCustomerId}
                               </span>
@@ -5197,51 +5567,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     loading="lazy"
                                     onError={handleImgError}
                                     referrerPolicy="no-referrer"
-                                    className="w-8 h-8 rounded-full object-cover border border-stone-700 shrink-0"
+                                    className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
                                   />
                                 ) : (
-                                  <div className="w-8 h-8 rounded-full bg-amber-900/40 border border-amber-700/50 text-amber-300 flex items-center justify-center font-bold text-xs shrink-0">
+                                  <div className="w-8 h-8 rounded-full bg-amber-100 border border-amber-200 text-amber-800 flex items-center justify-center font-bold text-xs shrink-0">
                                     {(customer.full_name || 'C').charAt(0).toUpperCase()}
                                   </div>
                                 )}
-                                <div className="font-bold text-white text-sm flex items-center gap-1.5">
+                                <div className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
                                   <span>{customer.full_name}</span>
                                   {isToday && <span className="text-base animate-bounce">🎂</span>}
                                 </div>
                               </div>
                             </td>
 
-                            <td className="py-3.5 px-4 font-mono font-medium text-stone-200 whitespace-nowrap">
+                            <td className="py-3.5 px-4 font-mono font-medium text-slate-800 whitespace-nowrap tabular-nums">
                               {displayPhone ? (
                                 <a
                                   href={`tel:${displayPhone}`}
                                   onClick={(e) => e.stopPropagation()}
-                                  className="hover:text-amber-400 hover:underline flex items-center gap-1"
+                                  className="hover:text-amber-700 hover:underline flex items-center gap-1"
                                 >
-                                  <Phone className="w-3 h-3 text-amber-500" />
+                                  <Phone className="w-3 h-3 text-amber-600" />
                                   +91 {displayPhone}
                                 </a>
                               ) : (
-                                <span className="text-stone-500 italic font-sans">Pending</span>
+                                <span className="text-slate-400 italic font-sans">Pending</span>
                               )}
                             </td>
 
-                            <td className="py-3.5 px-4 font-mono whitespace-nowrap">
-                              <span className="flex items-center gap-1.5 text-stone-200 font-semibold">
-                                <Calendar className="w-3.5 h-3.5 text-amber-400" />
+                            <td className="py-3.5 px-4 font-mono whitespace-nowrap tabular-nums">
+                              <span className="flex items-center gap-1.5 text-slate-800 font-semibold">
+                                <Calendar className="w-3.5 h-3.5 text-amber-600" />
                                 {formatDobDDMMYYYY(customer.date_of_birth)}
                               </span>
                             </td>
 
-                            <td className="py-3.5 px-4 whitespace-nowrap font-mono text-[11px] text-stone-200">
+                            <td className="py-3.5 px-4 whitespace-nowrap font-mono text-[11px] text-slate-700 tabular-nums">
                               {formatISTDateDDMMYYYY(regTimestamp)}
                             </td>
 
-                            <td className="py-3.5 px-4 whitespace-nowrap font-mono text-[11px] text-stone-400">
+                            <td className="py-3.5 px-4 whitespace-nowrap font-mono text-[11px] text-slate-500 tabular-nums">
                               {formatISTTime(regTimestamp)}
                             </td>
 
-                            <td className="py-3.5 px-4 whitespace-nowrap font-mono text-[11px] text-emerald-300">
+                            <td className="py-3.5 px-4 whitespace-nowrap font-mono text-[11px] text-emerald-700 tabular-nums">
                               {formatISTDateTime(lastLoginTimestamp)}
                             </td>
 
@@ -5257,8 +5627,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 }
                                 className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-wider border transition cursor-pointer disabled:opacity-50 ${
                                   isInactive
-                                    ? 'bg-red-950/70 text-red-300 border-red-700 hover:bg-red-900'
-                                    : 'bg-emerald-950/70 text-emerald-300 border-emerald-700 hover:bg-emerald-900'
+                                    ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                                 }`}
                                 title="Click to toggle Active / Inactive status"
                               >
@@ -5270,31 +5640,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </button>
                             </td>
 
-                            <td className="py-3.5 px-4 font-bold text-white tabular-nums whitespace-nowrap">
+                            <td className="py-3.5 px-4 font-bold text-slate-900 tabular-nums whitespace-nowrap">
                               {customer.total_orders || 0} orders
                             </td>
 
-                            <td className="py-3.5 px-4 font-bold text-amber-400 tabular-nums whitespace-nowrap">
+                            <td className="py-3.5 px-4 font-bold text-amber-700 tabular-nums whitespace-nowrap">
                               ₹{customer.total_spent || 0}
                             </td>
 
                             <td className="py-3.5 px-4 whitespace-nowrap">
                               {!customer.date_of_birth ? (
-                                <span className="text-[11px] text-stone-500 italic">DOB pending</span>
+                                <span className="text-[11px] text-slate-400 italic">DOB pending</span>
                               ) : isToday ? (
-                                <span className="px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-amber-500 text-stone-950 flex items-center gap-1 w-max animate-pulse">
+                                <span className="px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-[#C8792C] text-white flex items-center gap-1 w-max animate-pulse">
                                   🎂 BIRTHDAY TODAY!
                                 </span>
                               ) : isUpcoming ? (
-                                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-orange-950 text-orange-300 border border-orange-700 flex items-center gap-1 w-max">
+                                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-orange-50 text-orange-800 border border-orange-200 flex items-center gap-1 w-max">
                                   ⏳ In 3 Days ({customer.birthday_status?.birthdayThisYear})
                                 </span>
                               ) : isWithinWeek ? (
-                                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-700 flex items-center gap-1 w-max">
+                                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1 w-max">
                                   ✨ Birthday Week
                                 </span>
                               ) : (
-                                <span className="text-[11px] text-stone-500">
+                                <span className="text-[11px] text-slate-500 tabular-nums">
                                   In {customer.birthday_status?.daysUntilBirthday} days
                                 </span>
                               )}
@@ -5306,16 +5676,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             >
                               <button
                                 onClick={() => handleOpenCustomerOrders(customer.id)}
-                                className="px-2.5 py-1.5 rounded-lg bg-stone-850 hover:bg-stone-800 text-stone-300 hover:text-white text-[11px] font-semibold transition cursor-pointer inline-flex items-center gap-1"
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-[11px] font-semibold transition cursor-pointer inline-flex items-center gap-1"
                               >
-                                <Eye className="w-3 h-3" />
+                                <Eye className="w-3 h-3 text-amber-600" />
                                 <span>View Customer</span>
                               </button>
 
                               <button
                                 onClick={() => handleSendManualBirthdayOffer(customer.id)}
                                 disabled={sendingOfferForId === customer.id || !customer.date_of_birth}
-                                className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold transition inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                                className="px-2.5 py-1.5 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white text-[11px] font-bold transition inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
                                 title="Send celebratory birthday offer coupon via WhatsApp & Email"
                               >
                                 {sendingOfferForId === customer.id ? (
@@ -5335,7 +5705,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     email: customer.email,
                                   })
                                 }
-                                className="p-1.5 rounded-lg bg-red-950/60 hover:bg-red-800 text-red-300 hover:text-white border border-red-800/60 transition cursor-pointer inline-flex items-center"
+                                className="p-1.5 rounded-lg bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 transition cursor-pointer inline-flex items-center"
                                 title="Delete customer record permanently"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
@@ -5359,12 +5729,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {activeTab === 'birthday-offers' && (
           <div className="space-y-6">
             {birthdayConfigToast && (
-              <div className="p-3 bg-emerald-950/80 border border-emerald-700 text-emerald-200 rounded-xl text-xs flex items-center justify-between">
+              <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs flex items-center justify-between">
                 <span className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                   {birthdayConfigToast}
                 </span>
-                <button onClick={() => setBirthdayConfigToast(null)} className="text-emerald-400 hover:text-white">
+                <button onClick={() => setBirthdayConfigToast(null)} className="text-emerald-600 hover:text-emerald-900 cursor-pointer">
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -5372,61 +5742,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {/* Birthday Stats Overview */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[10px] uppercase font-bold text-stone-400 block">Total Issued Coupons</span>
-                <span className="text-2xl font-bold text-amber-400 tabular-nums">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
+                <span className="text-[10px] uppercase font-bold text-slate-500 block">Total Issued Coupons</span>
+                <span className="text-2xl font-bold text-amber-700 tabular-nums">
                   {birthdayStats?.total_coupons_issued || birthdayCoupons.length}
                 </span>
-                <span className="text-[10px] text-stone-500 block">Annual celebratory coupons</span>
+                <span className="text-[10px] text-slate-500 block">Annual celebratory coupons</span>
               </div>
 
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[10px] uppercase font-bold text-stone-400 block">Redeemed Coupons</span>
-                <span className="text-2xl font-bold text-emerald-400 tabular-nums">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
+                <span className="text-[10px] uppercase font-bold text-slate-500 block">Redeemed Coupons</span>
+                <span className="text-2xl font-bold text-emerald-700 tabular-nums">
                   {birthdayStats?.total_coupons_redeemed || birthdayCoupons.filter((c) => c.status === 'redeemed').length}
                 </span>
-                <span className="text-[10px] text-stone-500 block">Single-use redemptions</span>
+                <span className="text-[10px] text-slate-500 block">Single-use redemptions</span>
               </div>
 
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[10px] uppercase font-bold text-stone-400 block">Redemption Rate</span>
-                <span className="text-2xl font-bold text-white tabular-nums">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
+                <span className="text-[10px] uppercase font-bold text-slate-500 block">Redemption Rate</span>
+                <span className="text-2xl font-bold text-slate-900 tabular-nums">
                   {birthdayStats?.redemption_rate || '0%'}
                 </span>
-                <span className="text-[10px] text-stone-500 block">Customer birthday engagement</span>
+                <span className="text-[10px] text-slate-500 block">Customer birthday engagement</span>
               </div>
 
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[10px] uppercase font-bold text-stone-400 block">Upcoming Birthdays</span>
-                <span className="text-2xl font-bold text-orange-400 tabular-nums">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
+                <span className="text-[10px] uppercase font-bold text-slate-500 block">Upcoming Birthdays</span>
+                <span className="text-2xl font-bold text-orange-700 tabular-nums">
                   {birthdayStats?.birthdays_upcoming_3days_count || 0}
                 </span>
-                <span className="text-[10px] text-stone-500 block">Next 3 days celebrations</span>
+                <span className="text-[10px] text-slate-500 block">Next 3 days celebrations</span>
               </div>
             </div>
 
             {/* Birthday Offer Settings Form */}
             {birthdayConfig && (
-              <div className="p-6 bg-stone-950 rounded-2xl border border-stone-800 space-y-5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-stone-850 pb-4">
+              <div className="p-6 bg-slate-50 rounded-2xl border border-slate-200 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-4">
                   <div>
-                    <h3 className="font-serif text-lg font-bold text-white flex items-center gap-2">
-                      <Gift className="w-5 h-5 text-amber-400" />
+                    <h3 className="font-serif text-lg font-bold text-slate-900 flex items-center gap-2">
+                      <Gift className="w-5 h-5 text-amber-600" />
                       Automatic Birthday Offer Rules
                     </h3>
-                    <p className="text-xs text-stone-400 mt-0.5">
+                    <p className="text-xs text-slate-600 mt-0.5">
                       Configure celebratory discounts, validity windows, and terms automatically granted to patrons.
                     </p>
                   </div>
 
-                  <label className="flex items-center gap-2 cursor-pointer bg-stone-900 border border-stone-800 px-3 py-1.5 rounded-xl">
+                  <label className="flex items-center gap-2 cursor-pointer bg-white border border-slate-300 px-3 py-1.5 rounded-xl">
                     <input
                       type="checkbox"
                       checked={birthdayConfig.is_active}
                       onChange={(e) => setBirthdayConfig({ ...birthdayConfig, is_active: e.target.checked })}
-                      className="rounded text-amber-500"
+                      className="rounded accent-amber-600"
                     />
-                    <span className="text-xs font-bold text-white">
+                    <span className="text-xs font-bold text-slate-900">
                       {birthdayConfig.is_active ? 'Status: Active ✓' : 'Status: Disabled'}
                     </span>
                   </label>
@@ -5435,7 +5805,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <form onSubmit={handleSaveBirthdayConfig} className="space-y-4 text-xs">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div>
-                      <label className="block text-stone-400 font-bold mb-1 uppercase tracking-wider text-[10px]">
+                      <label className="block text-slate-600 font-bold mb-1 uppercase tracking-wider text-[10px]">
                         Offer Type
                       </label>
                       <select
@@ -5446,7 +5816,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             offer_type: e.target.value as any,
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-stone-800 rounded-lg text-white"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-hidden focus:border-amber-500"
                       >
                         <option value="percentage">Percentage Discount (% OFF)</option>
                         <option value="fixed">Fixed Rupee Discount (₹ OFF)</option>
@@ -5456,7 +5826,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                     {birthdayConfig.offer_type === 'percentage' && (
                       <div>
-                        <label className="block text-stone-400 font-bold mb-1 uppercase tracking-wider text-[10px]">
+                        <label className="block text-slate-600 font-bold mb-1 uppercase tracking-wider text-[10px]">
                           Discount Percentage (%)
                         </label>
                         <input
@@ -5470,14 +5840,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               discount_percentage: Number(e.target.value),
                             })
                           }
-                          className="w-full px-3 py-2 bg-stone-900 border border-stone-800 rounded-lg text-white font-mono"
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono tabular-nums focus:outline-hidden focus:border-amber-500"
                         />
                       </div>
                     )}
 
                     {birthdayConfig.offer_type === 'fixed' && (
                       <div>
-                        <label className="block text-stone-400 font-bold mb-1 uppercase tracking-wider text-[10px]">
+                        <label className="block text-slate-600 font-bold mb-1 uppercase tracking-wider text-[10px]">
                           Fixed Discount Amount (₹)
                         </label>
                         <input
@@ -5490,13 +5860,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               fixed_discount_amount: Number(e.target.value),
                             })
                           }
-                          className="w-full px-3 py-2 bg-stone-900 border border-stone-800 rounded-lg text-white font-mono"
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono tabular-nums focus:outline-hidden focus:border-amber-500"
                         />
                       </div>
                     )}
 
                     <div>
-                      <label className="block text-stone-400 font-bold mb-1 uppercase tracking-wider text-[10px]">
+                      <label className="block text-slate-600 font-bold mb-1 uppercase tracking-wider text-[10px]">
                         Minimum Order Value (₹)
                       </label>
                       <input
@@ -5509,14 +5879,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             min_order_value: Number(e.target.value),
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-stone-800 rounded-lg text-white font-mono"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono tabular-nums focus:outline-hidden focus:border-amber-500"
                       />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div>
-                      <label className="block text-stone-400 font-bold mb-1 uppercase tracking-wider text-[10px]">
+                      <label className="block text-slate-600 font-bold mb-1 uppercase tracking-wider text-[10px]">
                         Max Discount Cap (₹)
                       </label>
                       <input
@@ -5529,12 +5899,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             max_discount_cap: Number(e.target.value),
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-stone-800 rounded-lg text-white font-mono"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono tabular-nums focus:outline-hidden focus:border-amber-500"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-stone-400 font-bold mb-1 uppercase tracking-wider text-[10px]">
+                      <label className="block text-slate-600 font-bold mb-1 uppercase tracking-wider text-[10px]">
                         Validity Days Before Birthday
                       </label>
                       <input
@@ -5548,12 +5918,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             validity_days_before: Number(e.target.value),
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-stone-800 rounded-lg text-white font-mono"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono tabular-nums focus:outline-hidden focus:border-amber-500"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-stone-400 font-bold mb-1 uppercase tracking-wider text-[10px]">
+                      <label className="block text-slate-600 font-bold mb-1 uppercase tracking-wider text-[10px]">
                         Validity Days After Birthday
                       </label>
                       <input
@@ -5567,13 +5937,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             validity_days_after: Number(e.target.value),
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-stone-800 rounded-lg text-white font-mono"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono tabular-nums focus:outline-hidden focus:border-amber-500"
                       />
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-stone-400 font-bold mb-1 uppercase tracking-wider text-[10px]">
+                    <label className="block text-slate-600 font-bold mb-1 uppercase tracking-wider text-[10px]">
                       Complimentary Free Item Name
                     </label>
                     <input
@@ -5585,7 +5955,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           free_item_name: e.target.value,
                         })
                       }
-                      className="w-full px-3 py-2 bg-stone-900 border border-stone-800 rounded-lg text-white"
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-hidden focus:border-amber-500"
                     />
                   </div>
 
@@ -5593,7 +5963,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <button
                       type="submit"
                       disabled={savingBirthdayConfig}
-                      className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold rounded-xl transition shadow-md flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                      className="px-5 py-2.5 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold rounded-xl transition shadow-xs flex items-center gap-2 cursor-pointer disabled:opacity-50"
                     >
                       {savingBirthdayConfig ? 'Saving Settings...' : 'Save Birthday Offer Rules'}
                     </button>
@@ -5603,20 +5973,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
 
             {/* Issued Birthday Coupons & Redemption History Table */}
-            <div className="bg-stone-950 rounded-xl border border-stone-800 overflow-hidden space-y-3 p-5">
+            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden space-y-3 p-5 shadow-2xs">
               <div className="flex items-center justify-between">
                 <div>
-                  <h4 className="font-serif font-bold text-white text-base">Issued Birthday Coupons & Redemption Log</h4>
-                  <p className="text-xs text-stone-500">Every coupon is single-use and prevented from duplicate redemption.</p>
+                  <h4 className="font-serif font-bold text-slate-900 text-base">Issued Birthday Coupons &amp; Redemption Log</h4>
+                  <p className="text-xs text-slate-500">Every coupon is single-use and prevented from duplicate redemption.</p>
                 </div>
-                <span className="text-xs text-stone-400 font-mono">
+                <span className="text-xs text-slate-600 font-mono tabular-nums">
                   {birthdayCoupons.length} coupons recorded
                 </span>
               </div>
 
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-stone-300">
-                  <thead className="bg-stone-900 text-stone-400 uppercase text-[10px] tracking-wider border-b border-stone-800">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-50 text-slate-600 uppercase text-[10px] tracking-wider border-b border-slate-200">
                     <tr>
                       <th className="py-3 px-3">Coupon Code</th>
                       <th className="py-3 px-3">Customer</th>
@@ -5626,15 +5996,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-3 px-3">Valid Until</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-stone-850">
+                  <tbody className="divide-y divide-slate-200">
                     {birthdayCoupons.map((coupon) => (
-                      <tr key={coupon.id} className="hover:bg-stone-900/60">
-                        <td className="py-3 px-3 font-mono font-bold text-amber-400">
+                      <tr key={coupon.id} className="hover:bg-slate-50">
+                        <td className="py-3 px-3 font-mono font-bold text-amber-700">
                           {coupon.code}
                         </td>
                         <td className="py-3 px-3">
-                          <span className="font-semibold text-white block">{coupon.customer_name}</span>
-                          <span className="text-[10px] text-stone-500 font-mono">+91 {coupon.customer_phone}</span>
+                          <span className="font-semibold text-slate-900 block">{coupon.customer_name}</span>
+                          <span className="text-[10px] text-slate-500 font-mono tabular-nums">+91 {coupon.customer_phone}</span>
                         </td>
                         <td className="py-3 px-3 capitalize">
                           {coupon.offer_type === 'percentage'
@@ -5645,25 +6015,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
                               coupon.status === 'redeemed'
-                                ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-800'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                 : coupon.status === 'expired'
-                                ? 'bg-stone-850 text-stone-500'
-                                : 'bg-amber-950/80 text-amber-300 border border-amber-800'
+                                ? 'bg-slate-100 text-slate-500 border border-slate-200'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
                             }`}
                           >
                             {coupon.status.toUpperCase()}
                           </span>
                         </td>
-                        <td className="py-3 px-3 font-mono">
+                        <td className="py-3 px-3 font-mono tabular-nums">
                           {coupon.redeemed_order_number ? (
-                            <span className="text-emerald-400 font-bold">
+                            <span className="text-emerald-700 font-bold">
                               #{coupon.redeemed_order_number}
                             </span>
                           ) : (
-                            <span className="text-stone-600">—</span>
+                            <span className="text-slate-400">—</span>
                           )}
                         </td>
-                        <td className="py-3 px-3 text-stone-400 text-[11px]">
+                        <td className="py-3 px-3 text-slate-600 text-[11px] tabular-nums">
                           {new Date(coupon.valid_until).toLocaleDateString()}
                         </td>
                       </tr>
@@ -5683,23 +6053,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {/* Toast Alert */}
             {apiToast && (
               <div
-                className={`p-3.5 rounded-xl border text-xs flex items-center justify-between shadow-md animate-fade-in ${
+                className={`p-3.5 rounded-xl border text-xs flex items-center justify-between shadow-sm animate-fade-in ${
                   apiToast.type === 'success'
-                    ? 'bg-emerald-950/80 border-emerald-700 text-emerald-200'
-                    : 'bg-red-950/80 border-red-700 text-red-200'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-800'
                 }`}
               >
                 <div className="flex items-center gap-2.5">
                   {apiToast.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   ) : (
-                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
                   )}
                   <span className="font-medium">{apiToast.message}</span>
                 </div>
                 <button
                   onClick={() => setApiToast(null)}
-                  className="text-stone-400 hover:text-white p-1 rounded hover:bg-white/10"
+                  className="text-slate-500 hover:text-slate-900 p-1 rounded hover:bg-slate-200/60"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -5707,22 +6077,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
 
             {/* Header & Security Guarantee Banner */}
-            <div className="p-5 bg-gradient-to-r from-stone-950 via-stone-900 to-stone-950 rounded-2xl border border-amber-600/40 shadow-xl space-y-4">
+            <div className="p-5 bg-white rounded-2xl border border-slate-200 shadow-sm space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-400 flex items-center justify-center shrink-0 shadow-inner">
+                  <div className="w-12 h-12 rounded-xl bg-amber-50 border border-amber-200 text-[#C8792C] flex items-center justify-center shrink-0">
                     <KeyRound className="w-6 h-6" />
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
-                      <h3 className="text-base sm:text-lg font-bold font-serif text-white tracking-wide">
+                      <h3 className="text-base sm:text-lg font-bold font-serif text-slate-900 tracking-wide">
                         Owner API Key & Secret Management
                       </h3>
-                      <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-50 text-amber-800 border border-amber-200">
                         Owner Only
                       </span>
                     </div>
-                    <p className="text-xs text-stone-400 mt-0.5">
+                    <p className="text-xs text-slate-500 mt-0.5">
                       Encrypted server-side storage with AES-256-GCM. Live payment, WhatsApp, and database keys.
                     </p>
                   </div>
@@ -5732,34 +6102,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <button
                     onClick={fetchApiSettings}
                     disabled={loadingApiSettings}
-                    className="px-3 py-1.5 bg-stone-850 hover:bg-stone-800 text-stone-300 rounded-lg text-xs font-semibold border border-stone-700 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold border border-slate-200 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${loadingApiSettings ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`w-3.5 h-3.5 text-[#C8792C] ${loadingApiSettings ? 'animate-spin' : ''}`} />
                     <span>Refresh Status</span>
                   </button>
                 </div>
               </div>
 
               {/* Security Shield Note */}
-              <div className="p-3 bg-amber-950/20 border border-amber-500/30 rounded-xl flex items-start gap-3 text-xs text-amber-200/90 leading-relaxed">
-                <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3 text-xs text-amber-900 leading-relaxed">
+                <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <div>
-                  <strong className="text-white">Security Guarantee: </strong>
-                  API keys and secrets are encrypted on the server using AES-256-GCM with SHA-256 authenticated tags. Raw secrets are never sent to browser clients, stored in local storage, or printed in application logs. Masked placeholders (<code className="text-amber-300 font-mono">••••</code>) prevent shoulder-surfing. Only verified owners can view or update these settings.
+                  <strong className="text-slate-900">Security Guarantee: </strong>
+                  API keys and secrets are encrypted on the server using AES-256-GCM with SHA-256 authenticated tags. Raw secrets are never sent to browser clients, stored in local storage, or printed in application logs. Masked placeholders (<code className="text-amber-800 font-mono">••••</code>) prevent shoulder-surfing. Only verified owners can view or update these settings.
                 </div>
               </div>
 
               {/* Zero API Keys Needed Reassurance Banner */}
-              <div className="p-4 bg-gradient-to-r from-emerald-950/70 via-stone-900 to-emerald-950/70 border border-emerald-500/50 rounded-2xl text-xs text-emerald-200 flex items-start gap-3 shadow-md">
-                <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+              <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl text-xs text-emerald-900 flex items-start gap-3">
+                <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <p className="font-bold text-sm text-emerald-300 flex items-center gap-1.5">
+                  <p className="font-bold text-sm text-emerald-800 flex items-center gap-1.5">
                     <span>Zero API Keys Needed • Ready to Use Immediately</span>
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold uppercase border border-emerald-500/40">
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold uppercase border border-emerald-300">
                       100% Working
                     </span>
                   </p>
-                  <p className="text-stone-300 leading-relaxed text-xs">
+                  <p className="text-slate-700 leading-relaxed text-xs">
                     You do not need to configure any API keys. Your Sri Sathya Sai Mess website is 100% fully active right now. Customers can place Cash on Delivery orders, sign in with Google, track their food, and all orders appear live in your dashboard without needing any payment gateway or third-party keys.
                   </p>
                 </div>
@@ -5817,47 +6187,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     }}
                     className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
                       isSelected
-                        ? 'bg-stone-900 border-amber-500 shadow-md ring-1 ring-amber-500/40'
-                        : 'bg-stone-950/80 border-stone-850 hover:border-stone-700 hover:bg-stone-900/60'
+                        ? 'bg-amber-50 border-[#C8792C] shadow-sm ring-1 ring-[#C8792C]/40'
+                        : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 mb-2">
                       <div className="flex items-center gap-2">
-                        <p.icon className={`w-4 h-4 ${isSelected ? 'text-amber-400' : 'text-stone-400'}`} />
-                        <span className={`text-xs font-bold ${isSelected ? 'text-white' : 'text-stone-200'}`}>
+                        <p.icon className={`w-4 h-4 ${isSelected ? 'text-[#C8792C]' : 'text-slate-500'}`} />
+                        <span className={`text-xs font-bold ${isSelected ? 'text-slate-900' : 'text-slate-700'}`}>
                           {p.name}
                         </span>
                       </div>
                     </div>
 
                     <div className="space-y-1.5">
-                      <p className="text-[11px] text-stone-400 line-clamp-1">{p.desc}</p>
+                      <p className="text-[11px] text-slate-500 line-clamp-1">{p.desc}</p>
                       <div className="flex items-center gap-1.5 flex-wrap pt-1">
                         {/* Enabled / Disabled status */}
                         {isConfigured ? (
                           isEnabled ? (
-                            <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-emerald-950 text-emerald-400 border border-emerald-800">
+                            <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                               ENABLED
                             </span>
                           ) : (
-                            <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-amber-950 text-amber-400 border border-amber-800">
+                            <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
                               DISABLED
                             </span>
                           )
                         ) : (
-                          <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-stone-900 text-stone-500 border border-stone-800">
+                          <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
                             UNCONFIGURED
                           </span>
                         )}
 
                         {/* Test Status Pill */}
                         {testStatus === 'success' && (
-                          <span className="text-[10px] text-emerald-400 flex items-center gap-0.5">
+                          <span className="text-[10px] text-emerald-700 flex items-center gap-0.5 font-semibold">
                             ✓ Verified
                           </span>
                         )}
                         {testStatus === 'failed' && (
-                          <span className="text-[10px] text-red-400 flex items-center gap-0.5">
+                          <span className="text-[10px] text-red-700 flex items-center gap-0.5 font-semibold">
                             ✗ Failed
                           </span>
                         )}
@@ -5945,7 +6315,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {
                     key: 'smtp_user',
                     label: 'SMTP Username / Email',
-                    placeholder: 'ranjithlakkakula2006@gmail.com',
+                    placeholder: 'owner@gmail.com',
                     isSecret: false,
                     help: 'Email address used to authenticate with the SMTP server.',
                   },
@@ -5999,25 +6369,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }[selectedApiProvider] || [];
 
               return (
-                <div className="bg-stone-950 rounded-2xl border border-stone-800 p-6 space-y-6 shadow-xl">
+                <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-6 shadow-sm">
                   {/* Provider Header Toolbar */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-stone-850 gap-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-200 gap-4">
                     <div>
-                      <h4 className="font-serif font-bold text-white text-base sm:text-lg capitalize flex items-center gap-2">
+                      <h4 className="font-serif font-bold text-slate-900 text-base sm:text-lg capitalize flex items-center gap-2">
                         <span>{selectedApiProvider.replace(/_/g, ' ').toUpperCase()} Configuration</span>
                         {currentConfig.is_enabled ? (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-950 text-emerald-400 border border-emerald-800">
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">
                             Active & Enabled
                           </span>
                         ) : (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-stone-800 text-stone-400 border border-stone-700">
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-slate-100 text-slate-600 border border-slate-200">
                             Disabled / Inactive
                           </span>
                         )}
                       </h4>
-                      <p className="text-xs text-stone-400 mt-1">
+                      <p className="text-xs text-slate-500 mt-1">
                         Last updated:{' '}
-                        <span className="text-stone-300 font-mono">
+                        <span className="text-slate-700 font-mono">
                           {currentConfig.updated_at
                             ? new Date(currentConfig.updated_at).toLocaleString('en-IN', {
                                 month: 'short',
@@ -6039,8 +6409,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         disabled={isTogglingApi}
                         className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
                           currentConfig.is_enabled
-                            ? 'bg-amber-950/60 hover:bg-amber-900 border border-amber-700 text-amber-200'
-                            : 'bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-700 text-emerald-200'
+                            ? 'bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-800'
+                            : 'bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-800'
                         }`}
                       >
                         <Power className="w-3.5 h-3.5" />
@@ -6052,9 +6422,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         type="button"
                         onClick={() => handleTestApi(selectedApiProvider)}
                         disabled={isTestingApi}
-                        className="px-3.5 py-2 bg-stone-850 hover:bg-stone-800 border border-stone-700 hover:border-amber-500/60 text-white rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                        className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 hover:border-[#C8792C] text-slate-800 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer disabled:opacity-50"
                       >
-                        <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${isTestingApi ? 'animate-spin' : ''}`} />
+                        <RefreshCw className={`w-3.5 h-3.5 text-[#C8792C] ${isTestingApi ? 'animate-spin' : ''}`} />
                         <span>{isTestingApi ? 'Testing Connection...' : 'Test Connection'}</span>
                       </button>
                     </div>
@@ -6065,8 +6435,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div
                       className={`p-3.5 rounded-xl border text-xs space-y-2 ${
                         googleOAuthStatus.google_oauth_enabled
-                          ? 'bg-emerald-950/40 border-emerald-800 text-emerald-200'
-                          : 'bg-amber-950/40 border-amber-800 text-amber-200'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -6078,7 +6448,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </span>
                       </div>
                       {!googleOAuthStatus.google_oauth_enabled && googleOAuthStatus.supabase_callback_url && (
-                        <div className="text-[11px] text-amber-100/90 space-y-1 font-mono break-all">
+                        <div className="text-[11px] text-amber-900 space-y-1 font-mono break-all">
                           <p className="font-sans">
                             Enable Google under Supabase Dashboard &rarr; Authentication &rarr; Providers &rarr; Google using your Google Client ID &amp; Secret:
                           </p>
@@ -6096,14 +6466,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div
                       className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
                         (apiTestResult ? apiTestResult.success : currentConfig.test_status === 'success')
-                          ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
-                          : 'bg-red-950/50 border-red-800 text-red-200'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-red-50 border-red-200 text-red-800'
                       }`}
                     >
                       {(apiTestResult ? apiTestResult.success : currentConfig.test_status === 'success') ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                       ) : (
-                        <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                        <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                       )}
                       <div className="space-y-0.5">
                         <span className="font-bold block">
@@ -6129,12 +6499,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         return (
                           <div key={f.key} className="space-y-1.5">
                             <div className="flex items-center justify-between">
-                              <label className="block text-xs font-bold text-stone-200">
+                              <label className="block text-xs font-bold text-slate-800">
                                 {f.label}
                               </label>
                               {hasExisting && (
-                                <span className="text-[11px] text-amber-300 font-mono bg-stone-900 px-2 py-0.5 rounded border border-stone-800 flex items-center gap-1">
-                                  <Lock className="w-3 h-3 text-emerald-400" />
+                                <span className="text-[11px] text-amber-800 font-mono bg-amber-50 px-2 py-0.5 rounded border border-amber-200 flex items-center gap-1">
+                                  <Lock className="w-3 h-3 text-emerald-600" />
                                   <span>Saved: {maskedVal}</span>
                                 </span>
                               )}
@@ -6155,7 +6525,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     ? 'Leave blank to keep existing encrypted secret'
                                     : f.placeholder
                                 }
-                                className="w-full px-3.5 py-2.5 bg-stone-900 border border-stone-800 focus:border-amber-500 rounded-xl text-white text-xs font-mono placeholder:text-stone-500 transition-colors pr-10"
+                                className="w-full px-3.5 py-2.5 bg-white border border-slate-300 focus:border-[#C8792C] outline-none rounded-xl text-slate-900 text-xs font-mono placeholder:text-slate-400 transition-colors pr-10"
                               />
 
                               {f.isSecret && (
@@ -6167,7 +6537,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                       [f.key]: !showSecret,
                                     })
                                   }
-                                  className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-white p-1 rounded"
+                                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-900 p-1 rounded"
                                   title={showSecret ? 'Hide secret' : 'Show secret'}
                                 >
                                   {showSecret ? (
@@ -6179,20 +6549,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               )}
                             </div>
 
-                            <p className="text-[11px] text-stone-400">{f.help}</p>
+                            <p className="text-[11px] text-slate-500">{f.help}</p>
                           </div>
                         );
                       })}
                     </div>
 
                     {/* Action Buttons */}
-                    <div className="pt-4 border-t border-stone-850 flex flex-col sm:flex-row items-center justify-between gap-3">
+                    <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
                       <div>
                         {Object.values(currentConfig.has_credentials || {}).some(Boolean) && (
                           <button
                             type="button"
                             onClick={() => setApiDeleteConfirmProvider(selectedApiProvider)}
-                            className="text-xs font-bold text-red-400 hover:text-red-300 hover:bg-red-950/40 px-3 py-2 rounded-lg border border-red-900/60 transition flex items-center gap-1.5 cursor-pointer"
+                            className="text-xs font-bold text-red-700 hover:text-red-800 hover:bg-red-50 px-3 py-2 rounded-lg border border-red-200 transition flex items-center gap-1.5 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                             <span>Delete Stored Configuration</span>
@@ -6204,7 +6574,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <button
                           type="submit"
                           disabled={isSavingApi}
-                          className="px-6 py-2.5 bg-amber-500 hover:bg-amber-400 active:scale-95 text-stone-950 font-bold text-xs rounded-xl shadow-md transition flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                          className="px-6 py-2.5 bg-[#C8792C] hover:bg-[#B46A21] active:scale-95 text-white font-bold text-xs rounded-xl shadow-sm transition flex items-center gap-2 cursor-pointer disabled:opacity-50"
                         >
                           {isSavingApi ? (
                             <>
@@ -6233,14 +6603,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {activeTab === 'delivery-settings' && (
           <div className="space-y-6">
             {/* Section A: Fixed Restaurant Location Setup */}
-            <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-stone-800">
+            <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200">
                 <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <MapPin className="w-4 h-4 text-amber-400" />
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <MapPin className="w-4 h-4 text-[#C8792C]" />
                     <span>Fixed Restaurant Location (Google Maps Origin)</span>
                   </h3>
-                  <p className="text-xs text-stone-400 mt-0.5">
+                  <p className="text-xs text-slate-500 mt-0.5">
                     Every delivery route starts strictly from this saved restaurant pin — customer GPS is never used as origin.
                   </p>
                 </div>
@@ -6249,7 +6619,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     href={restaurantConfig.maps_url}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stone-900 border border-stone-700 hover:border-amber-500/60 text-amber-300 text-xs font-semibold shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 hover:border-[#C8792C] text-[#C8792C] text-xs font-semibold shrink-0"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     <span>Open Official Link</span>
@@ -6261,14 +6631,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div
                   className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
                     originToast.type === 'success'
-                      ? 'bg-emerald-950/70 border-emerald-700 text-emerald-200'
-                      : 'bg-red-950/70 border-red-700 text-red-200'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-red-50 border-red-200 text-red-800'
                   }`}
                 >
                   {originToast.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   ) : (
-                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
                   )}
                   <span>{originToast.message}</span>
                 </div>
@@ -6277,31 +6647,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <form onSubmit={handleSaveRestaurantOrigin} className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
                 <div className="space-y-3">
                   <div>
-                    <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                    <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                       Restaurant Name
                     </label>
                     <input
                       type="text"
                       value={restaurantConfig.name}
                       onChange={(e) => setRestaurantConfig({ ...restaurantConfig, name: e.target.value })}
-                      className="w-full px-3 py-2 bg-stone-900 border border-stone-700 rounded-lg text-white text-xs"
+                      className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] outline-none rounded-lg text-slate-900 text-xs"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                    <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                       Restaurant Address
                     </label>
                     <textarea
                       rows={2}
                       value={restaurantConfig.address}
                       onChange={(e) => setRestaurantConfig({ ...restaurantConfig, address: e.target.value })}
-                      className="w-full px-3 py-2 bg-stone-900 border border-stone-700 rounded-lg text-white text-xs"
+                      className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] outline-none rounded-lg text-slate-900 text-xs"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                    <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                       Official Google Maps Location Link
                     </label>
                     <div className="flex gap-2">
@@ -6310,13 +6680,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         value={restaurantConfig.maps_url}
                         onChange={(e) => setRestaurantConfig({ ...restaurantConfig, maps_url: e.target.value })}
                         placeholder="https://maps.app.goo.gl/..."
-                        className="flex-1 px-3 py-2 bg-stone-900 border border-stone-700 rounded-lg text-amber-200 font-mono text-xs"
+                        className="flex-1 px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] outline-none rounded-lg text-amber-800 font-mono text-xs"
                       />
                       <button
                         type="button"
                         onClick={handleResolveMapsLink}
                         disabled={isResolvingLink}
-                        className="px-3 py-2 bg-stone-800 hover:bg-stone-700 border border-stone-600 text-amber-300 font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                        className="px-3 py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 text-amber-800 font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
                       >
                         {isResolvingLink ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -6330,7 +6700,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                      <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                         Latitude
                       </label>
                       <input
@@ -6343,11 +6713,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             latitude: Number(e.target.value),
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-stone-700 rounded-lg text-white font-mono text-xs tabular-nums"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] outline-none rounded-lg text-slate-900 font-mono text-xs tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                      <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                         Longitude
                       </label>
                       <input
@@ -6360,7 +6730,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             longitude: Number(e.target.value),
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-stone-700 rounded-lg text-white font-mono text-xs tabular-nums"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] outline-none rounded-lg text-slate-900 font-mono text-xs tabular-nums"
                       />
                     </div>
                   </div>
@@ -6369,7 +6739,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <button
                       type="submit"
                       disabled={isSavingOrigin}
-                      className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      className="px-4 py-2.5 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       {isSavingOrigin ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -6385,7 +6755,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <GoogleDeliveryMap
                     mode="admin-restaurant-picker"
                     restaurantLocation={restaurantConfig}
-                    darkTheme={true}
+                    darkTheme={false}
                     height="265px"
                     interactive={true}
                     onRestaurantPinMove={(nextCoords) =>
@@ -6401,14 +6771,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Section B: Proportional Delivery Rate & Unlimited Distance Delivery */}
-            <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-stone-800">
+            <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200">
                 <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <DollarSign className="w-4 h-4 text-amber-400" />
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <DollarSign className="w-4 h-4 text-[#C8792C]" />
                     <span>Delivery Charge Per KM &amp; Unlimited Distance Delivery</span>
                   </h3>
-                  <p className="text-xs text-stone-400 mt-0.5">
+                  <p className="text-xs text-slate-500 mt-0.5">
                     Configure per-kilometer delivery pricing (default ₹7/km). Customers can order from any kilometer distance with no radius limit.
                   </p>
                 </div>
@@ -6418,14 +6788,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div
                   className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
                     pricingToast.type === 'success'
-                      ? 'bg-emerald-950/70 border-emerald-700 text-emerald-200'
-                      : 'bg-red-950/70 border-red-700 text-red-200'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-red-50 border-red-200 text-red-800'
                   }`}
                 >
                   {pricingToast.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   ) : (
-                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
                   )}
                   <span>{pricingToast.message}</span>
                 </div>
@@ -6435,7 +6805,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="space-y-4 text-xs">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
                     <div>
-                      <label className="block text-[10px] text-stone-400 uppercase font-bold mb-1">
+                      <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
                         Calculation Formula
                       </label>
                       <select
@@ -6446,7 +6816,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             pricing_mode: e.target.value as 'per_km_round' | 'per_km_ceil' | 'slabs',
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-stone-700 rounded-lg text-white text-xs"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] outline-none rounded-lg text-slate-900 text-xs"
                       >
                         <option value="per_km_round">Exact Proportional (₹/km Rounded)</option>
                         <option value="per_km_ceil">Round Up Whole KM (Ceil)</option>
@@ -6455,7 +6825,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
 
                     <div>
-                      <label className="block text-[10px] text-amber-400 uppercase font-bold mb-1">
+                      <label className="block text-[10px] text-[#C8792C] uppercase font-bold mb-1">
                         Delivery Rate (₹ per km)
                       </label>
                       <input
@@ -6469,25 +6839,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             rate_per_km: Math.max(0, Number(e.target.value)),
                           })
                         }
-                        className="w-full px-3 py-2 bg-stone-900 border border-amber-600/50 rounded-lg text-amber-300 font-bold text-xs tabular-nums"
+                        className="w-full px-3 py-2 bg-white border border-amber-300 focus:border-[#C8792C] outline-none rounded-lg text-amber-800 font-bold text-xs tabular-nums"
                       />
                     </div>
                   </div>
 
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-stone-900 border border-stone-800 rounded-xl p-3.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
                     <div>
-                      <span className="font-bold text-emerald-300 block">
+                      <span className="font-bold text-emerald-700 block">
                         Unlimited Delivery Distance Active (No KM Cap)
                       </span>
-                      <span className="text-[11px] text-stone-400">
+                      <span className="text-[11px] text-slate-600">
                         All customers can place orders from any kilometer distance, charged proportionally at ₹{deliveryPricing.rate_per_km ?? 7}/km.
                       </span>
                     </div>
 
                     <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
-                      <div className="text-[11px] text-stone-300">
-                        <span className="text-stone-400 block text-[10px]">Sample (4.5 km):</span>
-                        <strong className="text-amber-300 tabular-nums">
+                      <div className="text-[11px] text-slate-700">
+                        <span className="text-slate-500 block text-[10px]">Sample (4.5 km):</span>
+                        <strong className="text-amber-800 tabular-nums">
                           ₹{Math.round(4.5 * (deliveryPricing.rate_per_km ?? 7))}
                         </strong>
                       </div>
@@ -6495,7 +6865,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         type="button"
                         onClick={handleSaveDeliveryPricing}
                         disabled={isSavingPricing}
-                        className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="px-4 py-2 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isSavingPricing ? 'animate-spin' : ''}`} />
                         <span>{isSavingPricing ? 'Saving...' : 'Save Delivery Settings'}</span>
@@ -6507,14 +6877,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Section C: Customer Saved Delivery Addresses & GPS Locations */}
-            <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-3">
-              <div className="flex items-center justify-between gap-2 pb-2 border-b border-stone-800">
+            <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm space-y-3">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
                 <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <Users className="w-4 h-4 text-emerald-400" />
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <Users className="w-4 h-4 text-emerald-600" />
                     <span>Customer Saved GPS Locations ({adminCustomerLocations.length})</span>
                   </h3>
-                  <p className="text-xs text-stone-400 mt-0.5">
+                  <p className="text-xs text-slate-500 mt-0.5">
                     Live GPS &amp; searched delivery pins persisted across customer sessions.
                   </p>
                 </div>
@@ -6522,16 +6892,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="button"
                   onClick={fetchAdminLocations}
                   disabled={isLoadingLocations}
-                  className="px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-stone-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLocations ? 'animate-spin text-amber-400' : ''}`} />
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLocations ? 'animate-spin text-[#C8792C]' : ''}`} />
                   <span>Refresh</span>
                 </button>
               </div>
 
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-stone-300">
-                  <thead className="bg-stone-900 border-b border-stone-800 text-[11px] uppercase tracking-wider text-stone-400">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-100 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-600">
                     <tr>
                       <th className="py-2.5 px-3">Customer</th>
                       <th className="py-2.5 px-3">Delivery Address &amp; City/PIN</th>
@@ -6541,37 +6911,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-2.5 px-3 text-right">Maps</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-stone-850">
+                  <tbody className="divide-y divide-slate-200">
                     {adminCustomerLocations.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-8 text-center text-stone-500">
+                        <td colSpan={6} className="py-8 text-center text-slate-500">
                           No customer GPS locations recorded yet.
                         </td>
                       </tr>
                     ) : (
                       adminCustomerLocations.slice(0, 50).map((loc) => (
-                        <tr key={loc.id} className="hover:bg-stone-900/50">
+                        <tr key={loc.id} className="hover:bg-slate-50">
                           <td className="py-2.5 px-3">
-                            <span className="font-bold text-white block">{loc.customer_name || 'Guest Customer'}</span>
-                            <span className="text-[11px] text-stone-400 font-mono">{loc.mobile_number || '—'}</span>
+                            <span className="font-bold text-slate-900 block">{loc.customer_name || 'Guest Customer'}</span>
+                            <span className="text-[11px] text-slate-500 font-mono">{loc.mobile_number || '—'}</span>
                           </td>
                           <td className="py-2.5 px-3 max-w-xs">
-                            <span className="text-stone-200 block break-words">{loc.delivery_address}</span>
+                            <span className="text-slate-800 block break-words">{loc.delivery_address}</span>
                             {(loc.city || loc.pincode) && (
-                              <span className="text-[10px] text-amber-300">
+                              <span className="text-[10px] text-amber-800">
                                 {[loc.city, loc.pincode ? `PIN ${loc.pincode}` : null].filter(Boolean).join(' • ')}
                               </span>
                             )}
                           </td>
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-stone-300 tabular-nums whitespace-nowrap">
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700 tabular-nums whitespace-nowrap">
                             {Number(loc.latitude).toFixed(5)}, {Number(loc.longitude).toFixed(5)}
                           </td>
                           <td className="py-2.5 px-3">
-                            <span className="px-2 py-0.5 rounded bg-stone-800 text-stone-300 text-[10px] font-bold uppercase">
+                            <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-bold uppercase">
                               {loc.source || 'gps'}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-[11px] text-stone-400 whitespace-nowrap">
+                          <td className="py-2.5 px-3 text-[11px] text-slate-500 whitespace-nowrap">
                             {formatISTDateTime(loc.location_updated_at)}
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap">
@@ -6579,7 +6949,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               href={`https://www.google.com/maps?q=${loc.latitude},${loc.longitude}`}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-950/70 border border-emerald-800 text-emerald-300 hover:text-emerald-200 text-[11px] font-bold"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 text-[11px] font-bold"
                             >
                               <MapPin className="w-3 h-3" />
                               <span>Open Pin</span>
@@ -6594,19 +6964,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Section D: Orders Distance & Delivery Charge Audit */}
-            <div className="p-5 bg-stone-950 rounded-xl border border-stone-800 space-y-3">
+            <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm space-y-3">
               <div>
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Package className="w-4 h-4 text-amber-400" />
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <Package className="w-4 h-4 text-[#C8792C]" />
                   <span>Orders Delivery Distance &amp; Fee Breakdown</span>
                 </h3>
-                <p className="text-xs text-stone-400 mt-0.5">
+                <p className="text-xs text-slate-500 mt-0.5">
                   Verified road distances (km &amp; miles), proportional delivery charges, and totals across orders.
                 </p>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-stone-300">
-                  <thead className="bg-stone-900 border-b border-stone-800 text-[11px] uppercase tracking-wider text-stone-400">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-100 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-600">
                     <tr>
                       <th className="py-2.5 px-3">Order #</th>
                       <th className="py-2.5 px-3">Customer</th>
@@ -6618,43 +6988,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-2.5 px-3">Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-stone-850">
+                  <tbody className="divide-y divide-slate-200">
                     {orders.slice(0, 50).map((ord) => {
                       const dKm = ord.distance_km;
                       const dMi =
                         ord.distance_miles ??
                         (dKm !== null && dKm !== undefined ? Number((dKm * 0.621371).toFixed(2)) : null);
                       return (
-                        <tr key={ord.id} className="hover:bg-stone-900/50">
-                          <td className="py-2.5 px-3 font-mono font-bold text-amber-400 whitespace-nowrap">
+                        <tr key={ord.id} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-3 font-mono font-bold text-[#C8792C] whitespace-nowrap">
                             #{ord.order_number}
                           </td>
                           <td className="py-2.5 px-3">
-                            <span className="font-semibold text-white block">{ord.customer_name}</span>
-                            <span className="text-[11px] text-stone-400 font-mono">{ord.customer_phone}</span>
+                            <span className="font-semibold text-slate-900 block">{ord.customer_name}</span>
+                            <span className="text-[11px] text-slate-500 font-mono">{ord.customer_phone}</span>
                           </td>
-                          <td className="py-2.5 px-3 max-w-xs text-[11px] text-stone-300 break-words">
+                          <td className="py-2.5 px-3 max-w-xs text-[11px] text-slate-700 break-words">
                             {ord.delivery_address}
                           </td>
                           <td className="py-2.5 px-3 tabular-nums whitespace-nowrap">
                             {dKm !== null && dKm !== undefined ? (
-                              <span className="text-amber-300 font-bold">
+                              <span className="text-amber-800 font-bold">
                                 {Number(dKm).toFixed(2)} km / {Number(dMi ?? 0).toFixed(2)} mi
                               </span>
                             ) : (
                               '—'
                             )}
                           </td>
-                          <td className="py-2.5 px-3 font-bold text-emerald-300 tabular-nums whitespace-nowrap">
+                          <td className="py-2.5 px-3 font-bold text-emerald-700 tabular-nums whitespace-nowrap">
                             ₹{ord.delivery_fee ?? 0}
                           </td>
                           <td className="py-2.5 px-3 tabular-nums whitespace-nowrap">
                             ₹{ord.subtotal}
                           </td>
-                          <td className="py-2.5 px-3 font-bold text-white tabular-nums whitespace-nowrap">
+                          <td className="py-2.5 px-3 font-bold text-slate-900 tabular-nums whitespace-nowrap">
                             ₹{ord.final_total}
                           </td>
-                          <td className="py-2.5 px-3 uppercase text-[10px] font-bold text-stone-300">
+                          <td className="py-2.5 px-3 uppercase text-[10px] font-bold text-slate-700">
                             {ord.order_status}
                           </td>
                         </tr>
@@ -6672,30 +7042,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* ------------------------------------------------------------- */}
         {activeTab === 'admin-account' && (
           <div className="max-w-2xl mx-auto space-y-6">
-            <div className="p-6 bg-stone-950 rounded-2xl border border-stone-800 space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-stone-800">
+            <div className="p-6 bg-white rounded-2xl border border-slate-200 shadow-sm space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
                 <div>
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    <ShieldCheck className="w-5 h-5 text-amber-400" />
+                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                    <ShieldCheck className="w-5 h-5 text-[#C8792C]" />
                     <span>Admin Gmail &amp; Password Settings</span>
                   </h3>
-                  <p className="text-xs text-stone-400 mt-1">
+                  <p className="text-xs text-slate-500 mt-1">
                     Update your restaurant Admin Gmail address or change your login password securely via Supabase Auth.
                   </p>
                 </div>
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-amber-500/10 border border-amber-500/30 text-amber-300 shrink-0">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-amber-50 border border-amber-200 text-amber-800 shrink-0">
                   {isSlotClaimed ? 'Single Admin Locked' : 'Supabase Auth Active'}
                 </span>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-stone-900 border border-stone-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                 <div>
-                  <span className="text-stone-400 block text-[11px]">Current Admin Gmail</span>
-                  <span className="font-bold text-white font-mono">
+                  <span className="text-slate-500 block text-[11px]">Current Admin Gmail</span>
+                  <span className="font-bold text-slate-900 font-mono">
                     {user?.email || claimedAdminEmail || 'Not set'}
                   </span>
                 </div>
-                <span className="text-[11px] text-emerald-400 font-semibold">
+                <span className="text-[11px] text-emerald-700 font-semibold">
                   Verified Owner Session
                 </span>
               </div>
@@ -6704,14 +7074,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div
                   className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
                     adminCredsFeedback.type === 'success'
-                      ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-200'
-                      : 'bg-red-950/70 border-red-500/40 text-red-200'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-red-50 border-red-200 text-red-800'
                   }`}
                 >
                   {adminCredsFeedback.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                   ) : (
-                    <ShieldAlert className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                   )}
                   <span className="leading-relaxed">{adminCredsFeedback.message}</span>
                 </div>
@@ -6752,11 +7122,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 className="space-y-4"
               >
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-bold text-stone-300 uppercase tracking-wider">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
                     Current Password (Required to Verify)
                   </label>
                   <div className="relative">
-                    <Lock className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-amber-400/70" />
+                    <Lock className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#C8792C]" />
                     <input
                       type={showAdminCurrentPw ? 'text' : 'password'}
                       required
@@ -6764,12 +7134,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       value={adminCurrentPassword}
                       onChange={(e) => setAdminCurrentPassword(e.target.value)}
                       disabled={isUpdatingAdminCreds}
-                      className="w-full pl-10 pr-10 py-2.5 text-xs sm:text-sm bg-stone-900 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:border-amber-500 outline-none"
+                      className="w-full pl-10 pr-10 py-2.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:border-[#C8792C] outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setShowAdminCurrentPw(!showAdminCurrentPw)}
-                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-stone-500 hover:text-stone-300 cursor-pointer"
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-900 cursor-pointer"
                     >
                       {showAdminCurrentPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
@@ -6777,44 +7147,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-bold text-amber-300 uppercase tracking-wider">
+                  <label className="block text-xs font-bold text-amber-800 uppercase tracking-wider">
                     New Admin Gmail (Optional)
                   </label>
                   <div className="relative">
-                    <Mail className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-amber-400/70" />
+                    <Mail className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#C8792C]" />
                     <input
                       type="email"
                       placeholder="newadmin@gmail.com (leave blank to keep current Gmail)"
                       value={adminNewEmail}
                       onChange={(e) => setAdminNewEmail(e.target.value)}
                       disabled={isUpdatingAdminCreds}
-                      className="w-full pl-10 pr-3.5 py-2.5 text-xs sm:text-sm bg-stone-900 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:border-amber-500 outline-none"
+                      className="w-full pl-10 pr-3.5 py-2.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:border-[#C8792C] outline-none"
                     />
                   </div>
-                  <p className="text-[11px] text-stone-500">
+                  <p className="text-[11px] text-slate-500">
                     When changing Gmail, Supabase sends a confirmation email to your new Gmail address to finalize the switch.
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-bold text-amber-300 uppercase tracking-wider">
+                    <label className="block text-xs font-bold text-amber-800 uppercase tracking-wider">
                       New Password (Optional)
                     </label>
                     <div className="relative">
-                      <Key className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-amber-400/70" />
+                      <Key className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#C8792C]" />
                       <input
                         type={showAdminNewPw ? 'text' : 'password'}
                         placeholder="Min 6 characters"
                         value={adminNewPassword}
                         onChange={(e) => setAdminNewPassword(e.target.value)}
                         disabled={isUpdatingAdminCreds}
-                        className="w-full pl-10 pr-10 py-2.5 text-xs sm:text-sm bg-stone-900 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:border-amber-500 outline-none"
+                        className="w-full pl-10 pr-10 py-2.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:border-[#C8792C] outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => setShowAdminNewPw(!showAdminNewPw)}
-                        className="absolute right-3.5 top-1/2 -translate-y-1/2 text-stone-500 hover:text-stone-300 cursor-pointer"
+                        className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-900 cursor-pointer"
                       >
                         {showAdminNewPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
@@ -6822,18 +7192,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-bold text-stone-300 uppercase tracking-wider">
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
                       Confirm New Password
                     </label>
                     <div className="relative">
-                      <Key className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-amber-400/70" />
+                      <Key className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#C8792C]" />
                       <input
                         type={showAdminNewPw ? 'text' : 'password'}
                         placeholder="Re-enter new password"
                         value={adminConfirmPassword}
                         onChange={(e) => setAdminConfirmPassword(e.target.value)}
                         disabled={isUpdatingAdminCreds || !adminNewPassword}
-                        className="w-full pl-10 pr-3.5 py-2.5 text-xs sm:text-sm bg-stone-900 border border-stone-800 rounded-xl text-white placeholder:text-stone-600 focus:border-amber-500 outline-none disabled:opacity-50"
+                        className="w-full pl-10 pr-3.5 py-2.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:border-[#C8792C] outline-none disabled:opacity-50 disabled:bg-slate-50"
                       />
                     </div>
                   </div>
@@ -6846,7 +7216,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     !adminCurrentPassword ||
                     (!adminNewEmail && !adminNewPassword)
                   }
-                  className="w-full sm:w-auto px-6 py-3 bg-gradient-to-r from-amber-400 via-amber-500 to-amber-600 hover:from-amber-300 hover:to-amber-500 text-stone-950 font-bold text-xs rounded-xl shadow-md transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="w-full sm:w-auto px-6 py-3 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-xs rounded-xl shadow-sm transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isUpdatingAdminCreds ? (
                     <>
@@ -6871,13 +7241,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {activeTab === 'coupons' && (
           <div className="space-y-6">
             {/* Top Banner & Action */}
-            <div className="p-5 sm:p-6 bg-stone-950 rounded-2xl border border-stone-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="p-5 sm:p-6 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
-                <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
-                  <Ticket className="w-5 h-5 text-amber-400" />
+                <h3 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
+                  <Ticket className="w-5 h-5 text-[#C8792C]" />
                   <span>Owner Coupon Generator &amp; Discount Offers</span>
                 </h3>
-                <p className="text-xs text-stone-400 mt-1">
+                <p className="text-xs text-slate-500 mt-1">
                   Create discount coupons valid for selected days with exact Date, Month &amp; Year calculation. Customers enter the coupon code in the coupon blank while ordering.
                 </p>
               </div>
@@ -6886,7 +7256,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="button"
                   onClick={() => fetchPromoCoupons(true)}
                   disabled={loadingPromoCoupons}
-                  className="px-3 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingPromoCoupons ? 'animate-spin' : ''}`} />
                   <span>Refresh</span>
@@ -6894,7 +7264,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={openCreateCouponModal}
-                  className="px-4 py-2 rounded-lg bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-stone-950 text-xs font-extrabold flex items-center gap-1.5 shadow-md cursor-pointer"
+                  className="px-4 py-2 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
                   <span>New Coupon</span>
@@ -6906,14 +7276,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div
                 className={`p-3.5 rounded-xl border text-xs flex items-center gap-2.5 ${
                   couponActionToast.type === 'success'
-                    ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-200'
-                    : 'bg-red-950/70 border-red-500/40 text-red-200'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-800'
                 }`}
               >
                 {couponActionToast.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 ) : (
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
                 )}
                 <span>{couponActionToast.message}</span>
               </div>
@@ -6921,61 +7291,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {/* KPI Summary */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[11px] uppercase tracking-wider text-stone-400 font-semibold block">
+              <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-sm">
+                <span className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold block">
                   Active Coupons
                 </span>
-                <span className="text-2xl font-bold text-emerald-400 font-mono mt-1 block">
+                <span className="text-2xl font-bold text-emerald-700 font-mono mt-1 block">
                   {promoCoupons.filter((c) => c.status === 'active').length}
                 </span>
               </div>
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[11px] uppercase tracking-wider text-stone-400 font-semibold block">
+              <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-sm">
+                <span className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold block">
                   Total Customer Uses
                 </span>
-                <span className="text-2xl font-bold text-amber-400 font-mono mt-1 block">
+                <span className="text-2xl font-bold text-[#C8792C] font-mono mt-1 block">
                   {promoCoupons.reduce((acc, c) => acc + Number(c.usage_count || 0), 0)}
                 </span>
               </div>
-              <div className="p-4 bg-stone-950 rounded-xl border border-stone-800">
-                <span className="text-[11px] uppercase tracking-wider text-stone-400 font-semibold block">
+              <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-sm">
+                <span className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold block">
                   Paused / Expired
                 </span>
-                <span className="text-2xl font-bold text-stone-300 font-mono mt-1 block">
+                <span className="text-2xl font-bold text-slate-700 font-mono mt-1 block">
                   {promoCoupons.filter((c) => c.status !== 'active').length}
                 </span>
               </div>
             </div>
 
             {/* Coupons List Table */}
-            <div className="bg-stone-950 rounded-2xl border border-stone-800 overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-stone-800 flex items-center justify-between">
-                <span className="text-xs font-bold text-white uppercase tracking-wider">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+                <span className="text-xs font-bold text-slate-900 uppercase tracking-wider">
                   Generated Coupons ({promoCoupons.length})
                 </span>
-                <span className="text-[11px] text-stone-400">
+                <span className="text-[11px] text-slate-500">
                   Only the Owner can create, pause, or delete coupons
                 </span>
               </div>
 
               {loadingPromoCoupons && promoCoupons.length === 0 ? (
-                <div className="p-10 text-center text-stone-400 text-xs flex items-center justify-center gap-2">
-                  <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                <div className="p-10 text-center text-slate-500 text-xs flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#C8792C]" />
                   <span>Loading coupons...</span>
                 </div>
               ) : promoCoupons.length === 0 ? (
                 <div className="p-10 text-center space-y-3">
-                  <Ticket className="w-10 h-10 text-stone-600 mx-auto" />
+                  <Ticket className="w-10 h-10 text-slate-400 mx-auto" />
                   <div>
-                    <p className="text-sm font-bold text-white">No Coupons Created Yet</p>
-                    <p className="text-xs text-stone-400 mt-1">
-                      Click <strong className="text-amber-300">New Coupon</strong> to create an offer coupon with validity days and Date/Month/Year expiry calculation.
+                    <p className="text-sm font-bold text-slate-900">No Coupons Created Yet</p>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Click <strong className="text-[#C8792C]">New Coupon</strong> to create an offer coupon with validity days and Date/Month/Year expiry calculation.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={openCreateCouponModal}
-                    className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Plus className="w-4 h-4" />
                     <span>Create First Coupon</span>
@@ -6984,7 +7354,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
-                    <thead className="bg-stone-900/90 text-stone-400 border-b border-stone-800 uppercase text-[10px] tracking-wider">
+                    <thead className="bg-slate-100 text-slate-600 border-b border-slate-200 uppercase text-[10px] tracking-wider">
                       <tr>
                         <th className="py-3 px-4">Coupon Code</th>
                         <th className="py-3 px-4">Offer</th>
@@ -6994,42 +7364,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-stone-800/80">
+                    <tbody className="divide-y divide-slate-200">
                       {promoCoupons.map((cp) => {
                         const startInfo = parseDateBreakdown(cp.valid_from);
                         const endInfo = parseDateBreakdown(cp.valid_until);
                         return (
-                          <tr key={cp.id} className="hover:bg-stone-900/50 transition-colors">
+                          <tr key={cp.id} className="hover:bg-slate-50 transition-colors">
                             <td className="py-3.5 px-4">
                               <div className="flex items-center gap-2">
-                                <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 font-mono font-bold tracking-wider">
+                                <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 font-mono font-bold tracking-wider">
                                   {cp.code}
                                 </span>
                                 <button
                                   type="button"
                                   onClick={() => handleCopyCouponCode(cp.code)}
-                                  className="p-1.5 rounded-md bg-stone-800 hover:bg-stone-700 text-stone-300 cursor-pointer"
+                                  className="p-1.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-600 cursor-pointer"
                                   title="Copy coupon code"
                                 >
                                   {copiedCouponCode === cp.code ? (
-                                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
                                   ) : (
                                     <Copy className="w-3.5 h-3.5" />
                                   )}
                                 </button>
                               </div>
                               {cp.description && (
-                                <p className="text-[11px] text-stone-400 mt-1">{cp.description}</p>
+                                <p className="text-[11px] text-slate-500 mt-1">{cp.description}</p>
                               )}
                             </td>
 
                             <td className="py-3.5 px-4">
-                              <span className="font-bold text-white text-sm">
+                              <span className="font-bold text-slate-900 text-sm">
                                 {cp.offer_type === 'percentage'
                                   ? `${cp.discount_value}% OFF`
                                   : `₹${cp.discount_value} OFF`}
                               </span>
-                              <div className="text-[11px] text-stone-400 space-y-0.5 mt-0.5">
+                              <div className="text-[11px] text-slate-500 space-y-0.5 mt-0.5">
                                 {Number(cp.min_order_value || 0) > 0 && (
                                   <div>Min Order: ₹{cp.min_order_value}</div>
                                 )}
@@ -7040,19 +7410,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </td>
 
                             <td className="py-3.5 px-4">
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-stone-800 text-amber-300 font-bold text-[11px] mb-1">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-bold text-[11px] mb-1">
                                 <Calendar className="w-3 h-3" />
                                 <span>{cp.valid_days} {cp.valid_days === 1 ? 'Day' : 'Days'}</span>
                               </span>
-                              <div className="text-[11px] text-stone-300">
-                                <span className="text-stone-500">From:</span> {startInfo.fullFormatted}
+                              <div className="text-[11px] text-slate-700">
+                                <span className="text-slate-500">From:</span> {startInfo.fullFormatted}
                               </div>
-                              <div className="text-[11px] text-emerald-300 font-semibold">
-                                <span className="text-stone-500 font-normal">Until:</span> {endInfo.fullFormatted} ({endInfo.ddmmyyyy})
+                              <div className="text-[11px] text-emerald-700 font-semibold">
+                                <span className="text-slate-500 font-normal">Until:</span> {endInfo.fullFormatted} ({endInfo.ddmmyyyy})
                               </div>
                             </td>
 
-                            <td className="py-3.5 px-4 font-mono text-stone-200">
+                            <td className="py-3.5 px-4 font-mono text-slate-700">
                               {cp.usage_count || 0}
                               {cp.max_uses ? ` / ${cp.max_uses}` : ' uses'}
                             </td>
@@ -7061,10 +7431,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <span
                                 className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
                                   cp.status === 'active'
-                                    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                     : cp.status === 'expired'
-                                    ? 'bg-red-950/70 text-red-300 border-red-800'
-                                    : 'bg-amber-950/70 text-amber-300 border-amber-700'
+                                    ? 'bg-red-50 text-red-700 border-red-200'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200'
                                 }`}
                               >
                                 {cp.status}
@@ -7079,8 +7449,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     onClick={() => handleTogglePromoCouponStatus(cp)}
                                     className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
                                       cp.status === 'active'
-                                        ? 'bg-stone-800 hover:bg-stone-700 border-stone-700 text-amber-300'
-                                        : 'bg-emerald-950 hover:bg-emerald-900 border-emerald-700 text-emerald-300'
+                                        ? 'bg-amber-50 hover:bg-amber-100 border-amber-200 text-amber-800'
+                                        : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
                                     }`}
                                   >
                                     {cp.status === 'active' ? 'Pause' : 'Activate'}
@@ -7089,7 +7459,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => setDeletingCouponConfirm(cp)}
-                                  className="p-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 border border-red-800/60 text-red-300 cursor-pointer"
+                                  className="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 cursor-pointer"
                                   title="Delete coupon"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -7114,37 +7484,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {selectedOrder && (
         <div className="fixed inset-0 z-60 overflow-hidden">
           <div
-            className="absolute inset-0 bg-stone-950/70 backdrop-blur-xs"
+            className="absolute inset-0 bg-slate-900/50 backdrop-blur-xs"
             onClick={() => setSelectedOrder(null)}
           />
           <div className="fixed inset-y-0 right-0 max-w-full flex pl-10">
-            <div className="w-screen max-w-lg bg-stone-900 border-l border-stone-800 text-stone-100 flex flex-col justify-between shadow-2xl">
+            <div className="w-screen max-w-lg bg-white border-l border-slate-200 text-slate-900 flex flex-col justify-between shadow-2xl">
               {/* Header */}
-              <div className="p-5 border-b border-stone-800 bg-stone-950 flex items-center justify-between">
+              <div className="p-5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
                 <div>
-                  <span className="text-[10px] uppercase font-bold text-amber-400 block">
+                  <span className="text-[10px] uppercase font-bold text-[#C8792C] block">
                     Order Details
                   </span>
-                  <h3 className="text-lg font-bold font-mono text-white">
+                  <h3 className="text-lg font-bold font-mono text-slate-900">
                     #{selectedOrder.order_number}
                   </h3>
-                  <span className="text-[11px] text-stone-300 font-mono block mt-0.5">
+                  <span className="text-[11px] text-slate-500 font-mono block mt-0.5">
                     {formatISTDate(selectedOrder.created_at)} ({formatISTDateDDMMYYYY(selectedOrder.created_at)}) &bull; {formatISTTime(selectedOrder.created_at)}
                   </span>
                 </div>
-                <button
-                  onClick={() => setSelectedOrder(null)}
-                  className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-850 cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openPrintReceipt(selectedOrder, 'kot')}
+                    className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    title="Print Kitchen Order Ticket"
+                  >
+                    <Printer className="w-3.5 h-3.5 text-[#C8792C]" />
+                    <span>KOT</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openPrintReceipt(selectedOrder, 'bill')}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    title="Print Customer Bill Receipt"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Bill</span>
+                  </button>
+                  <button
+                    onClick={() => setSelectedOrder(null)}
+                    className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
               </div>
 
               {/* Content */}
               <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
                 {/* Status Switcher Action Buttons */}
-                <div className="space-y-2 p-3 bg-stone-950 rounded-xl border border-stone-800">
-                  <span className="font-bold text-stone-400 uppercase tracking-wider text-[10px] block">
+                <div className="space-y-2 p-3 bg-slate-50 rounded-xl border border-slate-200">
+                  <span className="font-bold text-slate-600 uppercase tracking-wider text-[10px] block">
                     Update Kitchen Lifecycle Status
                   </span>
                   <div className="grid grid-cols-2 gap-2">
@@ -7153,8 +7543,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'confirmed')}
                       className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
                         selectedOrder.order_status === 'confirmed'
-                          ? 'bg-amber-500 text-stone-950 font-black'
-                          : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
+                          ? 'bg-[#C8792C] text-white font-black'
+                          : 'bg-white border border-slate-200 hover:bg-slate-100 text-slate-700'
                       }`}
                     >
                       Confirm Order
@@ -7164,8 +7554,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'preparing')}
                       className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
                         selectedOrder.order_status === 'preparing'
-                          ? 'bg-amber-500 text-stone-950 font-black'
-                          : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
+                          ? 'bg-[#C8792C] text-white font-black'
+                          : 'bg-white border border-slate-200 hover:bg-slate-100 text-slate-700'
                       }`}
                     >
                       Mark Preparing
@@ -7175,8 +7565,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'out_for_delivery')}
                       className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
                         selectedOrder.order_status === 'out_for_delivery'
-                          ? 'bg-blue-500 text-white font-black'
-                          : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
+                          ? 'bg-blue-600 text-white font-black'
+                          : 'bg-white border border-slate-200 hover:bg-slate-100 text-slate-700'
                       }`}
                     >
                       Out for Delivery
@@ -7187,7 +7577,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       className={`p-2 rounded-lg font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
                         selectedOrder.order_status === 'delivered'
                           ? 'bg-emerald-600 text-white font-black'
-                          : 'bg-stone-800 hover:bg-stone-700 text-stone-200'
+                          : 'bg-white border border-slate-200 hover:bg-slate-100 text-slate-700'
                       }`}
                     >
                       Mark Delivered
@@ -7196,7 +7586,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <button
                     disabled={isUpdatingOrderStatus}
                     onClick={() => handleUpdateOrderStatus(selectedOrder.id, 'cancelled')}
-                    className="w-full mt-1 py-1.5 text-center text-red-400 hover:text-red-300 text-xs font-semibold hover:bg-red-950/20 rounded cursor-pointer transition-colors disabled:opacity-50"
+                    className="w-full mt-1 py-1.5 text-center text-red-600 hover:text-red-700 text-xs font-semibold hover:bg-red-50 rounded cursor-pointer transition-colors disabled:opacity-50"
                   >
                     Reject / Cancel Order
                   </button>
@@ -7204,8 +7594,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div
                       className={`mt-2 p-2 rounded-lg text-[11px] font-semibold border ${
                         orderStatusFeedback.type === 'success'
-                          ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
-                          : 'bg-red-950/70 border-red-700 text-red-300'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-red-50 border-red-200 text-red-800'
                       }`}
                     >
                       {orderStatusFeedback.message}
@@ -7214,27 +7604,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 {/* Customer Contact */}
-                <div className="p-3 bg-stone-950 rounded-xl border border-stone-800 space-y-2">
-                  <span className="font-bold text-stone-400 uppercase tracking-wider text-[10px] block">
+                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                  <span className="font-bold text-slate-600 uppercase tracking-wider text-[10px] block">
                     Customer Information
                   </span>
                   <div className="space-y-1">
-                    <p className="font-bold text-white text-sm">{selectedOrder.customer_name}</p>
+                    <p className="font-bold text-slate-900 text-sm">{selectedOrder.customer_name}</p>
                     <div className="flex items-center gap-3 pt-1">
                       <a
                         href={`tel:${selectedOrder.customer_phone}`}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-stone-800 hover:bg-stone-700 text-stone-200 rounded-md text-xs"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-slate-200 hover:bg-slate-100 text-slate-800 rounded-md text-xs font-semibold"
                       >
-                        <Phone className="w-3.5 h-3.5 text-amber-400" />
+                        <Phone className="w-3.5 h-3.5 text-[#C8792C]" />
                         <span>Call Customer</span>
                       </a>
                       <a
                         href={`https://api.whatsapp.com/send?phone=91${selectedOrder.customer_phone.replace(/\D/g, '')}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-950 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 rounded-md text-xs"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 rounded-md text-xs font-semibold"
                       >
-                        <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
+                        <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
                         <span>WhatsApp Chat</span>
                       </a>
                     </div>
@@ -7242,9 +7632,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 {/* Delivery Location & Map Pin */}
-                <div className="p-3 bg-stone-950 rounded-xl border border-stone-800 space-y-2">
+                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-stone-400 uppercase tracking-wider text-[10px]">
+                    <span className="font-bold text-slate-600 uppercase tracking-wider text-[10px]">
                       Delivery Location &amp; GPS Distance
                     </span>
                     {selectedOrder.google_maps_url ||
@@ -7256,67 +7646,67 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         }
                         target="_blank"
                         rel="noreferrer"
-                        className="px-2.5 py-1 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 font-bold hover:bg-amber-500/25 flex items-center gap-1"
+                        className="px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-[#C8792C] font-bold hover:bg-amber-100 flex items-center gap-1"
                       >
                         <MapPin className="w-3.5 h-3.5" />
                         <span>Navigate in Google Maps</span>
                         <ExternalLink className="w-3 h-3" />
                       </a>
                     ) : (
-                      <span className="text-[10px] text-stone-500">
+                      <span className="text-[10px] text-slate-500">
                         GPS coordinates unavailable
                       </span>
                     )}
                   </div>
-                  <p className="text-stone-300 leading-relaxed">
+                  <p className="text-slate-700 leading-relaxed">
                     {selectedOrder.delivery_address}
                   </p>
                   <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
-                    <div className="p-2 bg-stone-900 rounded border border-stone-800">
-                      <span className="text-stone-500 block text-[10px]">Distance &amp; Tier</span>
-                      <span className="font-bold text-amber-300 tabular-nums">
+                    <div className="p-2 bg-white rounded border border-slate-200">
+                      <span className="text-slate-500 block text-[10px]">Distance &amp; Tier</span>
+                      <span className="font-bold text-amber-800 tabular-nums">
                         {selectedOrder.distance_km !== null && selectedOrder.distance_km !== undefined
                           ? `${Number(selectedOrder.distance_km).toFixed(1)} KM`
                           : 'N/A'}
                         {selectedOrder.delivery_tier_label ? ` (${selectedOrder.delivery_tier_label})` : ''}
                       </span>
                     </div>
-                    <div className="p-2 bg-stone-900 rounded border border-stone-800">
-                      <span className="text-stone-500 block text-[10px]">Delivery Charge</span>
-                      <span className="font-bold text-white tabular-nums">
+                    <div className="p-2 bg-white rounded border border-slate-200">
+                      <span className="text-slate-500 block text-[10px]">Delivery Charge</span>
+                      <span className="font-bold text-slate-900 tabular-nums">
                         {selectedOrder.delivery_fee === 0 ? 'FREE' : `₹${selectedOrder.delivery_fee}`}
                       </span>
                     </div>
                   </div>
                   {selectedOrder.customer_latitude && selectedOrder.customer_longitude && (
-                    <p className="text-[10px] text-stone-400 tabular-nums">
+                    <p className="text-[10px] text-slate-500 tabular-nums">
                       GPS: {selectedOrder.customer_latitude.toFixed(6)}, {selectedOrder.customer_longitude.toFixed(6)}
                       {selectedOrder.gps_accuracy ? ` (±${Math.round(selectedOrder.gps_accuracy)} m)` : ''}
                     </p>
                   )}
                   {selectedOrder.notes && (
-                    <div className="mt-2 p-2 bg-stone-900 rounded border border-stone-800 text-amber-200">
+                    <div className="mt-2 p-2 bg-amber-50 rounded border border-amber-200 text-amber-900">
                       <strong>Cooking Note:</strong> {selectedOrder.notes}
                     </div>
                   )}
                 </div>
 
                 {/* Owner WhatsApp Notification Status & Retry */}
-                <div className="p-3 bg-stone-950 rounded-xl border border-stone-800 space-y-2.5">
+                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-stone-400 uppercase tracking-wider text-[10px] flex items-center gap-1.5">
-                      <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="font-bold text-slate-600 uppercase tracking-wider text-[10px] flex items-center gap-1.5">
+                      <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
                       <span>Owner WhatsApp Notification</span>
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                         selectedOrder.whatsapp_status === 'sent'
-                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-700'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                           : selectedOrder.whatsapp_status === 'failed'
-                          ? 'bg-red-950 text-red-300 border border-red-700'
+                          ? 'bg-red-50 text-red-700 border border-red-200'
                           : selectedOrder.whatsapp_status === 'skipped_no_consent'
-                          ? 'bg-stone-800 text-stone-400 border border-stone-700'
-                          : 'bg-amber-950 text-amber-300 border border-amber-700'
+                          ? 'bg-slate-100 text-slate-600 border border-slate-200'
+                          : 'bg-amber-50 text-amber-800 border border-amber-200'
                       }`}
                     >
                       {selectedOrder.whatsapp_status === 'sent'
@@ -7333,8 +7723,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div
                       className={`p-2 rounded border text-[11px] ${
                         whatsappRetryToast.type === 'success'
-                          ? 'bg-emerald-950/70 border-emerald-700 text-emerald-200'
-                          : 'bg-red-950/70 border-red-700 text-red-200'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-red-50 border-red-200 text-red-800'
                       }`}
                     >
                       {whatsappRetryToast.message}
@@ -7342,14 +7732,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   )}
 
                   {selectedOrder.whatsapp_sent_at && (
-                    <p className="text-[10px] text-stone-400">
+                    <p className="text-[10px] text-slate-500">
                       Sent at: {new Date(selectedOrder.whatsapp_sent_at).toLocaleString()}
                       {selectedOrder.whatsapp_message_id ? ` • ID: ${selectedOrder.whatsapp_message_id}` : ''}
                     </p>
                   )}
 
                   {selectedOrder.whatsapp_error && (
-                    <p className="text-[11px] text-red-300 bg-red-950/30 border border-red-900/50 rounded p-2">
+                    <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded p-2">
                       {selectedOrder.whatsapp_error}
                     </p>
                   )}
@@ -7360,7 +7750,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         type="button"
                         onClick={() => handleRetryWhatsApp(selectedOrder.id)}
                         disabled={isRetryingWhatsAppId === selectedOrder.id}
-                        className="px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-amber-800 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw
                           className={`w-3.5 h-3.5 ${isRetryingWhatsAppId === selectedOrder.id ? 'animate-spin' : ''}`}
@@ -7378,7 +7768,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         href={buildOwnerWhatsAppOrderUrl(selectedOrder)}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-3 py-1.5 rounded-lg bg-emerald-950 hover:bg-emerald-900 border border-emerald-700 text-emerald-300 font-bold text-[11px] flex items-center gap-1.5"
+                        className="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 font-bold text-[11px] flex items-center gap-1.5"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
                         <span>Open in WhatsApp</span>
@@ -7388,19 +7778,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 {/* Payment & Transaction Verification */}
-                <div className="p-3.5 bg-stone-950 rounded-xl border border-stone-800 space-y-3">
+                <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-3">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-stone-400 uppercase tracking-wider text-[10px] flex items-center gap-1.5">
-                      <CreditCard className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="font-bold text-slate-600 uppercase tracking-wider text-[10px] flex items-center gap-1.5">
+                      <CreditCard className="w-3.5 h-3.5 text-[#C8792C]" />
                       Payment & Transaction Details
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
                         selectedOrder.payment_status === 'paid'
-                          ? 'bg-emerald-950/80 text-emerald-400 border border-emerald-800'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                           : selectedOrder.payment_status === 'failed'
-                          ? 'bg-red-950/80 text-red-400 border border-red-800'
-                          : 'bg-amber-950/80 text-amber-400 border border-amber-800'
+                          ? 'bg-red-50 text-red-700 border border-red-200'
+                          : 'bg-amber-50 text-amber-800 border border-amber-200'
                       }`}
                     >
                       {selectedOrder.payment_status === 'paid'
@@ -7410,52 +7800,52 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
 
                   <div className="grid grid-cols-2 gap-2 text-[11px]">
-                    <div className="p-2 bg-stone-900 rounded border border-stone-800">
-                      <span className="text-stone-500 block text-[10px]">Payment Method</span>
-                      <span className="font-bold text-white">
+                    <div className="p-2 bg-white rounded border border-slate-200">
+                      <span className="text-slate-500 block text-[10px]">Payment Method</span>
+                      <span className="font-bold text-slate-900">
                         {selectedOrder.payment_method === 'razorpay_online'
                           ? 'Razorpay Online (UPI/Cards)'
                           : 'Cash on Delivery (COD)'}
                       </span>
                     </div>
 
-                    <div className="p-2 bg-stone-900 rounded border border-stone-800">
-                      <span className="text-stone-500 block text-[10px]">Amount Paid / Payable</span>
-                      <span className="font-bold text-amber-400 font-mono">₹{selectedOrder.final_total}.00</span>
+                    <div className="p-2 bg-white rounded border border-slate-200">
+                      <span className="text-slate-500 block text-[10px]">Amount Paid / Payable</span>
+                      <span className="font-bold text-[#C8792C] font-mono">₹{selectedOrder.final_total}.00</span>
                     </div>
                   </div>
 
                   {/* Razorpay Transaction IDs if available */}
                   {selectedOrder.razorpay_payment_id && (
-                    <div className="space-y-1.5 pt-1 border-t border-stone-850 text-[11px]">
-                      <div className="flex items-center justify-between bg-stone-900/90 p-2 rounded border border-stone-800">
+                    <div className="space-y-1.5 pt-1 border-t border-slate-200 text-[11px]">
+                      <div className="flex items-center justify-between bg-white p-2 rounded border border-slate-200">
                         <div>
-                          <span className="text-stone-500 text-[10px] block">Razorpay Payment ID</span>
-                          <span className="font-mono text-emerald-400 font-bold text-xs select-all">
+                          <span className="text-slate-500 text-[10px] block">Razorpay Payment ID</span>
+                          <span className="font-mono text-emerald-700 font-bold text-xs select-all">
                             {selectedOrder.razorpay_payment_id}
                           </span>
                         </div>
                         <button
                           type="button"
                           onClick={() => handleCopyId(selectedOrder.razorpay_payment_id!)}
-                          className="px-2 py-1 bg-stone-800 hover:bg-stone-700 text-stone-300 rounded text-[10px] font-semibold cursor-pointer"
+                          className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[10px] font-semibold cursor-pointer"
                         >
                           {copiedId === selectedOrder.razorpay_payment_id ? 'Copied!' : 'Copy'}
                         </button>
                       </div>
 
                       {selectedOrder.razorpay_order_id && (
-                        <div className="flex items-center justify-between bg-stone-900/90 p-2 rounded border border-stone-800">
+                        <div className="flex items-center justify-between bg-white p-2 rounded border border-slate-200">
                           <div>
-                            <span className="text-stone-500 text-[10px] block">Razorpay Order ID</span>
-                            <span className="font-mono text-blue-400 font-bold text-xs select-all">
+                            <span className="text-slate-500 text-[10px] block">Razorpay Order ID</span>
+                            <span className="font-mono text-blue-700 font-bold text-xs select-all">
                               {selectedOrder.razorpay_order_id}
                             </span>
                           </div>
                           <button
                             type="button"
                             onClick={() => handleCopyId(selectedOrder.razorpay_order_id!)}
-                            className="px-2 py-1 bg-stone-800 hover:bg-stone-700 text-stone-300 rounded text-[10px] font-semibold cursor-pointer"
+                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[10px] font-semibold cursor-pointer"
                           >
                             {copiedId === selectedOrder.razorpay_order_id ? 'Copied!' : 'Copy'}
                           </button>
@@ -7465,13 +7855,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   )}
 
                   {/* Owner Payment Status Control (e.g. mark COD as Paid) */}
-                  <div className="pt-2 border-t border-stone-850 flex items-center justify-between">
-                    <span className="text-stone-400 text-[10px]">Change Payment Status:</span>
+                  <div className="pt-2 border-t border-slate-200 flex items-center justify-between">
+                    <span className="text-slate-500 text-[10px]">Change Payment Status:</span>
                     <div className="flex items-center gap-1.5">
                       {selectedOrder.payment_status !== 'paid' && (
                         <button
                           onClick={() => handleUpdatePaymentStatus(selectedOrder.id, 'paid')}
-                          className="px-2.5 py-1 bg-emerald-950 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 rounded text-[10px] font-bold cursor-pointer"
+                          className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 rounded text-[10px] font-bold cursor-pointer"
                         >
                           {selectedOrder.payment_method === 'cash_on_delivery'
                             ? 'Confirm COD Cash Collected ✓'
@@ -7481,7 +7871,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {selectedOrder.payment_status !== 'pending' && (
                         <button
                           onClick={() => handleUpdatePaymentStatus(selectedOrder.id, 'pending')}
-                          className="px-2.5 py-1 bg-stone-850 hover:bg-stone-800 border border-stone-700 text-stone-300 rounded text-[10px] font-bold cursor-pointer"
+                          className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded text-[10px] font-bold cursor-pointer"
                         >
                           Mark as Pending
                         </button>
@@ -7489,7 +7879,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {selectedOrder.payment_status !== 'refunded' && (
                         <button
                           onClick={() => handleUpdatePaymentStatus(selectedOrder.id, 'refunded')}
-                          className="px-2.5 py-1 bg-red-950 hover:bg-red-900 border border-red-800 text-red-300 rounded text-[10px] font-bold cursor-pointer"
+                          className="px-2.5 py-1 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded text-[10px] font-bold cursor-pointer"
                         >
                           Refund
                         </button>
@@ -7499,30 +7889,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 {/* Ordered Items List */}
-                <div className="p-3 bg-stone-950 rounded-xl border border-stone-800 space-y-2">
-                  <span className="font-bold text-stone-400 uppercase tracking-wider text-[10px] block">
+                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                  <span className="font-bold text-slate-600 uppercase tracking-wider text-[10px] block">
                     Food Items ({selectedOrder.items.length})
                   </span>
-                  <div className="divide-y divide-stone-800">
+                  <div className="divide-y divide-slate-200">
                     {selectedOrder.items.map((i, idx) => (
                       <div key={idx} className="py-2 flex justify-between items-center">
                         <div>
-                          <span className="font-bold text-white block">{i.item_name}</span>
-                          <span className="text-stone-400 text-[11px]">
+                          <span className="font-bold text-slate-900 block">{i.item_name}</span>
+                          <span className="text-slate-500 text-[11px]">
                             ₹{i.unit_price} × {i.quantity}
                           </span>
                         </div>
-                        <span className="font-bold text-white tabular-nums">
+                        <span className="font-bold text-slate-900 tabular-nums">
                           ₹{i.total_price}
                         </span>
                       </div>
                     ))}
                   </div>
 
-                  <div className="pt-2 border-t border-stone-800 space-y-1 text-stone-400">
+                  <div className="pt-2 border-t border-slate-200 space-y-1 text-slate-600">
                     <div className="flex justify-between">
                       <span>Food Subtotal</span>
-                      <span className="tabular-nums text-white">₹{selectedOrder.subtotal}</span>
+                      <span className="tabular-nums text-slate-900 font-semibold">₹{selectedOrder.subtotal}</span>
                     </div>
                     <div className="flex justify-between">
                       <span>
@@ -7532,117 +7922,256 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           : ''}
                         )
                       </span>
-                      <span className="tabular-nums text-white">
+                      <span className="tabular-nums text-slate-900 font-semibold">
                         {selectedOrder.delivery_fee === 0 ? 'FREE' : `₹${selectedOrder.delivery_fee}`}
                       </span>
                     </div>
-                    <div className="flex justify-between text-base font-bold text-amber-400 pt-1 border-t border-stone-800">
+                    <div className="flex justify-between text-base font-bold text-[#C8792C] pt-1 border-t border-slate-200">
                       <span>Total</span>
                       <span className="tabular-nums">₹{selectedOrder.final_total}</span>
                     </div>
                   </div>
                 </div>
 
-                {/* Owner-only Print Customer Details Button */}
-                <div className="pt-3 flex justify-end">
+                {/* Owner Printable KOT & Customer Bill Actions */}
+                <div className="pt-3 flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      const itemsHtml = selectedOrder.items
-                        .map(
-                          (item) =>
-                            `<tr>
-                              <td style="padding:6px 0;border-bottom:1px solid #eee;">${item.quantity}x ${item.item_name}</td>
-                              <td style="padding:6px 0;border-bottom:1px solid #eee;text-align:right;">₹${item.total_price}</td>
-                            </tr>`
-                        )
-                        .join('');
-
-                      const mapsPin =
-                        selectedOrder.google_maps_url ||
-                        (selectedOrder.customer_latitude && selectedOrder.customer_longitude
-                          ? `https://www.google.com/maps?q=${selectedOrder.customer_latitude},${selectedOrder.customer_longitude}`
-                          : '');
-
-                      const receiptHtml = `<!DOCTYPE html>
-<html>
-<head>
-  <title>Order #${selectedOrder.order_number} - Customer Details</title>
-  <style>
-    body { font-family: Arial, sans-serif; color: #1c1917; padding: 24px; max-width: 480px; margin: 0 auto; }
-    h1 { font-size: 18px; margin: 0 0 4px; }
-    .sub { font-size: 12px; color: #57534e; margin-bottom: 16px; }
-    .box { border: 1px solid #d6d3d1; border-radius: 8px; padding: 12px; margin-bottom: 14px; font-size: 13px; line-height: 1.5; }
-    .label { font-weight: bold; color: #44403c; font-size: 11px; text-transform: uppercase; margin-bottom: 4px; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 12px; }
-    .total { font-size: 15px; font-weight: bold; border-top: 2px solid #1c1917; padding-top: 8px; display: flex; justify-content: space-between; }
-  </style>
-</head>
-<body>
-  <h1>Sri Sathya Sai Mess</h1>
-  <div class="sub">Order #${selectedOrder.order_number} &bull; ${new Date(selectedOrder.created_at).toLocaleString()}</div>
-
-  <div class="box">
-    <div class="label">Customer Details</div>
-    <div><strong>Name:</strong> ${selectedOrder.customer_name}</div>
-    <div><strong>Phone:</strong> ${selectedOrder.customer_phone}</div>
-    ${selectedOrder.customer_email && !isSyntheticPhoneEmail(selectedOrder.customer_email) ? `<div><strong>Email:</strong> ${selectedOrder.customer_email}</div>` : ''}
-    <div><strong>Address:</strong> ${selectedOrder.delivery_address}</div>
-    ${selectedOrder.distance_km !== null && selectedOrder.distance_km !== undefined ? `<div><strong>Distance:</strong> ${Number(selectedOrder.distance_km).toFixed(1)} KM (${selectedOrder.delivery_tier_label || 'Distance Based'})</div>` : ''}
-    ${mapsPin ? `<div><strong>GPS Map:</strong> ${mapsPin}</div>` : ''}
-    <div><strong>Payment:</strong> ${selectedOrder.payment_method === 'cash_on_delivery' ? 'Cash on Delivery' : 'Online Payment'} (${selectedOrder.payment_status.toUpperCase()})</div>
-  </div>
-
-  <div class="label">Order Items</div>
-  <table>
-    <tbody>
-      ${itemsHtml}
-      <tr>
-        <td style="padding:6px 0;">Food Subtotal</td>
-        <td style="padding:6px 0;text-align:right;">₹${selectedOrder.subtotal}</td>
-      </tr>
-      <tr>
-        <td style="padding:6px 0;">Delivery Charge (${selectedOrder.delivery_tier_label || 'Distance Based'})</td>
-        <td style="padding:6px 0;text-align:right;">${selectedOrder.delivery_fee === 0 ? 'FREE' : `₹${selectedOrder.delivery_fee}`}</td>
-      </tr>
-    </tbody>
-  </table>
-
-  <div class="total">
-    <span>Total Amount</span>
-    <span>₹${selectedOrder.final_total}</span>
-  </div>
-</body>
-</html>`;
-
-                      const iframe = document.createElement('iframe');
-                      iframe.style.position = 'fixed';
-                      iframe.style.right = '0';
-                      iframe.style.bottom = '0';
-                      iframe.style.width = '0';
-                      iframe.style.height = '0';
-                      iframe.style.border = '0';
-                      document.body.appendChild(iframe);
-
-                      const doc = iframe.contentWindow?.document;
-                      if (doc) {
-                        doc.open();
-                        doc.write(receiptHtml);
-                        doc.close();
-                        iframe.contentWindow?.focus();
-                        iframe.contentWindow?.print();
-                      }
-                      setTimeout(() => {
-                        document.body.removeChild(iframe);
-                      }, 1500);
-                    }}
-                    className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold rounded-xl text-xs transition-colors flex items-center gap-2 cursor-pointer shadow-sm"
+                    onClick={() => openPrintReceipt(selectedOrder, 'kot')}
+                    className="px-4 py-2.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-bold rounded-xl text-xs transition-colors flex items-center gap-1.5 cursor-pointer"
                   >
-                    <span>Print Customer Details</span>
+                    <Printer className="w-4 h-4 text-[#C8792C]" />
+                    <span>Print Kitchen KOT</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openPrintReceipt(selectedOrder, 'bill')}
+                    className="px-4 py-2.5 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold rounded-xl text-xs transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm"
+                  >
+                    <FileText className="w-4 h-4" />
+                    <span>Print Customer Bill</span>
                   </button>
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ------------------------------------------------------------- */}
+      {/* MODAL: PRINTABLE KOT & CUSTOMER BILL RECEIPT PREVIEW */}
+      {/* ------------------------------------------------------------- */}
+      {printReceiptState && (
+        <div className="fixed inset-0 z-[80] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto print-receipt-root">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden my-auto">
+            {/* Non-printable Mode Switcher & Controls */}
+            <div className="no-print px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrintReceiptState((prev) => (prev ? { ...prev, mode: 'kot' } : prev))
+                  }
+                  className={`px-3 py-1 rounded-md text-xs font-bold cursor-pointer transition-colors ${
+                    printReceiptState.mode === 'kot'
+                      ? 'bg-[#C8792C] text-white'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  Kitchen KOT
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrintReceiptState((prev) => (prev ? { ...prev, mode: 'bill' } : prev))
+                  }
+                  className={`px-3 py-1 rounded-md text-xs font-bold cursor-pointer transition-colors ${
+                    printReceiptState.mode === 'bill'
+                      ? 'bg-[#C8792C] text-white'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  Customer Bill
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-3 py-1.5 bg-[#C8792C] hover:bg-[#B46A21] text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print Now</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintReceiptState(null)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200 cursor-pointer"
+                  aria-label="Close receipt preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Printable Receipt Body */}
+            {(() => {
+              const receiptOrder = printReceiptState.order;
+              const isKot = printReceiptState.mode === 'kot';
+              const discountAmt = Number(receiptOrder.discount_amount || 0);
+              return (
+                <div className="p-5 sm:p-6 bg-white text-slate-900 font-mono text-xs space-y-4">
+                  <div className="text-center border-b border-dashed border-slate-400 pb-3 space-y-1">
+                    <h4 className="text-base font-bold uppercase tracking-wide font-sans">
+                      {restaurantConfig.name || 'Sri Sathya Sai Mess'}
+                    </h4>
+                    {!isKot && (
+                      <p className="text-[11px] text-slate-600 font-sans">
+                        {restaurantConfig.address}
+                      </p>
+                    )}
+                    <div className="inline-block mt-1 px-2.5 py-0.5 border border-slate-800 font-bold text-[11px] uppercase tracking-wider">
+                      {isKot ? 'KITCHEN ORDER TICKET (KOT)' : 'TAX / ORDER BILL RECEIPT'}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 border-b border-dashed border-slate-400 pb-3 tabular-nums">
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Order No:</span>
+                      <span className="font-bold">#{receiptOrder.order_number}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Date &amp; Time:</span>
+                      <span>
+                        {formatISTDateDDMMYYYY(receiptOrder.created_at)} &bull;{' '}
+                        {formatISTTime(receiptOrder.created_at)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Customer:</span>
+                      <span className="font-bold text-right">{receiptOrder.customer_name}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Phone:</span>
+                      <span>{receiptOrder.customer_phone}</span>
+                    </div>
+                    {!isKot && receiptOrder.delivery_address && (
+                      <div className="pt-1 text-[11px] text-slate-700 font-sans">
+                        <span className="font-bold">Address:</span> {receiptOrder.delivery_address}
+                      </div>
+                    )}
+                  </div>
+
+                  {isKot ? (
+                    <div className="space-y-2 border-b border-dashed border-slate-400 pb-3">
+                      <div className="flex justify-between font-bold text-[11px] uppercase text-slate-600 border-b border-slate-200 pb-1">
+                        <span>Dish</span>
+                        <span>Qty</span>
+                      </div>
+                      {receiptOrder.items.map((item, idx) => (
+                        <div key={idx} className="flex justify-between items-start gap-3 py-1 border-b border-slate-100 last:border-b-0">
+                          <span className="font-bold text-sm font-sans leading-snug">
+                            [ ] {item.item_name}
+                          </span>
+                          <span className="font-bold text-base tabular-nums shrink-0">
+                            ×{item.quantity}
+                          </span>
+                        </div>
+                      ))}
+                      {receiptOrder.notes && (
+                        <div className="mt-2 p-2.5 border border-slate-800 rounded bg-slate-50 font-sans">
+                          <span className="font-bold uppercase text-[10px] block">
+                            Kitchen / Cooking Note:
+                          </span>
+                          <span className="text-xs font-semibold">{receiptOrder.notes}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="border-b border-dashed border-slate-400 pb-3">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-300 text-[10px] uppercase text-slate-600">
+                              <th className="py-1 font-bold">Item</th>
+                              <th className="py-1 font-bold text-center">Qty</th>
+                              <th className="py-1 font-bold text-right">Rate</th>
+                              <th className="py-1 font-bold text-right">Amt</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 tabular-nums">
+                            {receiptOrder.items.map((item, idx) => (
+                              <tr key={idx}>
+                                <td className="py-1.5 pr-2 font-sans font-semibold">
+                                  {item.item_name}
+                                </td>
+                                <td className="py-1.5 text-center">{item.quantity}</td>
+                                <td className="py-1.5 text-right">₹{item.unit_price}</td>
+                                <td className="py-1.5 text-right font-bold">
+                                  ₹{item.total_price}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div className="space-y-1 border-b border-dashed border-slate-400 pb-3 tabular-nums">
+                        <div className="flex justify-between">
+                          <span>Food Subtotal</span>
+                          <span>₹{receiptOrder.subtotal}</span>
+                        </div>
+                        {discountAmt > 0 && (
+                          <div className="flex justify-between text-emerald-700 font-semibold">
+                            <span>
+                              Discount
+                              {receiptOrder.coupon_code ? ` (${receiptOrder.coupon_code})` : ''}
+                            </span>
+                            <span>-₹{discountAmt}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between">
+                          <span>
+                            Delivery
+                            {receiptOrder.distance_km !== null &&
+                            receiptOrder.distance_km !== undefined
+                              ? ` (${Number(receiptOrder.distance_km).toFixed(1)} km)`
+                              : ''}
+                          </span>
+                          <span>
+                            {receiptOrder.delivery_fee === 0
+                              ? 'FREE'
+                              : `₹${receiptOrder.delivery_fee}`}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-sm font-bold pt-1.5 border-t border-slate-300">
+                          <span>GRAND TOTAL</span>
+                          <span>₹{receiptOrder.final_total}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex justify-between text-[11px] pt-0.5">
+                        <span>
+                          Payment:{' '}
+                          <strong>
+                            {receiptOrder.payment_method === 'razorpay_online' ? 'Online' : 'COD'}
+                          </strong>
+                        </span>
+                        <span className="font-bold uppercase">
+                          {receiptOrder.payment_status === 'paid'
+                            ? 'PAID'
+                            : receiptOrder.payment_status.toUpperCase()}
+                        </span>
+                      </div>
+                    </>
+                  )}
+
+                  <p className="text-center text-[11px] text-slate-500 pt-2 border-t border-dashed border-slate-300 font-sans">
+                    Thank you for ordering from Sri Sathya Sai Mess!
+                  </p>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -7692,9 +8221,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* MODAL: CUSTOMER DETAILS & ORDER HISTORY (ADMIN VIEW) */}
       {/* ------------------------------------------------------------- */}
       {selectedCustomerOrdersModal && (
-        <div className="fixed inset-0 z-70 bg-stone-950/80 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-stone-800 rounded-2xl w-full max-w-3xl max-h-[88vh] flex flex-col text-stone-100 shadow-2xl overflow-hidden">
-            <div className="p-4 sm:p-5 bg-stone-950 border-b border-stone-800 flex items-center justify-between">
+        <div className="fixed inset-0 z-70 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-3xl max-h-[88vh] flex flex-col text-slate-900 shadow-2xl overflow-hidden">
+            <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-3">
                 {selectedCustomerOrdersModal.customer.avatar_url ? (
                   <img
@@ -7706,17 +8235,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="w-11 h-11 rounded-full border border-[#C8792C]/60 object-cover shrink-0"
                   />
                 ) : (
-                  <div className="w-11 h-11 rounded-full bg-amber-900/40 border border-amber-700/50 text-amber-300 flex items-center justify-center font-bold text-base shrink-0">
+                  <div className="w-11 h-11 rounded-full bg-amber-50 border border-amber-200 text-[#C8792C] flex items-center justify-center font-bold text-base shrink-0">
                     {(selectedCustomerOrdersModal.customer.full_name || 'C').charAt(0).toUpperCase()}
                   </div>
                 )}
                 <div>
-                  <span className="text-[10px] uppercase font-bold tracking-wider text-amber-400 block">
+                  <span className="text-[10px] uppercase font-bold tracking-wider text-[#C8792C] block">
                     Customer Management &bull; Customer Details
                   </span>
-                  <h3 className="text-base sm:text-lg font-bold text-white flex flex-wrap items-center gap-2">
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900 flex flex-wrap items-center gap-2">
                     <span>{selectedCustomerOrdersModal.customer.full_name}</span>
-                    <span className="text-xs font-mono text-stone-400">
+                    <span className="text-xs font-mono text-slate-500">
                       (+91 {(selectedCustomerOrdersModal.customer.phone || selectedCustomerOrdersModal.customer.whatsapp_number || '').replace(/\D/g, '').slice(-10) || '—'})
                     </span>
                   </h3>
@@ -7724,7 +8253,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
               <button
                 onClick={() => setSelectedCustomerOrdersModal(null)}
-                className="p-1.5 text-stone-400 hover:text-white rounded-lg hover:bg-stone-800 cursor-pointer"
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-200/70 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -7732,73 +8261,73 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <div className="p-4 sm:p-5 overflow-y-auto space-y-4 flex-1 text-xs">
               {/* Complete Customer Details Card */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 bg-stone-950 p-4 rounded-xl border border-stone-800">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Full Name</span>
-                  <span className="text-sm font-bold text-white mt-0.5 block">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 block font-semibold">Full Name</span>
+                  <span className="text-sm font-bold text-slate-900 mt-0.5 block">
                     {selectedCustomerOrdersModal.customer.full_name}
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Mobile Number</span>
-                  <span className="text-xs font-mono font-bold text-stone-200 mt-0.5 block">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 block font-semibold">Mobile Number</span>
+                  <span className="text-xs font-mono font-bold text-slate-800 mt-0.5 block">
                     {(selectedCustomerOrdersModal.customer.phone || selectedCustomerOrdersModal.customer.whatsapp_number)
                       ? `+91 ${String(selectedCustomerOrdersModal.customer.phone || selectedCustomerOrdersModal.customer.whatsapp_number).replace(/\D/g, '').slice(-10)}`
                       : '—'}
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Date of Birth</span>
-                  <span className="text-xs font-mono font-bold text-amber-400 mt-0.5 block">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 block font-semibold">Date of Birth</span>
+                  <span className="text-xs font-mono font-bold text-[#C8792C] mt-0.5 block">
                     🎂 {formatDobDDMMYYYY(selectedCustomerOrdersModal.customer.date_of_birth)}
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Registration Date (IST)</span>
-                  <span className="text-xs font-mono text-stone-200 mt-0.5 block">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 block font-semibold">Registration Date (IST)</span>
+                  <span className="text-xs font-mono text-slate-800 mt-0.5 block">
                     {formatISTDate(selectedCustomerOrdersModal.customer.registration_date || selectedCustomerOrdersModal.customer.created_at)}
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Registration Time (IST)</span>
-                  <span className="text-xs font-mono text-stone-300 mt-0.5 block">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 block font-semibold">Registration Time (IST)</span>
+                  <span className="text-xs font-mono text-slate-700 mt-0.5 block">
                     {formatISTTime(selectedCustomerOrdersModal.customer.registration_date || selectedCustomerOrdersModal.customer.created_at)}
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Last Login (IST)</span>
-                  <span className="text-xs font-mono text-emerald-300 mt-0.5 block">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 block font-semibold">Last Login (IST)</span>
+                  <span className="text-xs font-mono text-emerald-700 mt-0.5 block">
                     {formatISTDateTime(selectedCustomerOrdersModal.customer.last_login || selectedCustomerOrdersModal.customer.last_login_at)}
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Total Number of Orders</span>
-                  <span className="text-sm font-bold text-white mt-0.5 block tabular-nums">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 block font-semibold">Total Number of Orders</span>
+                  <span className="text-sm font-bold text-slate-900 mt-0.5 block tabular-nums">
                     {selectedCustomerOrdersModal.orders.length} order{selectedCustomerOrdersModal.orders.length === 1 ? '' : 's'}
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-stone-500 block font-semibold">Total Amount Spent</span>
-                  <span className="text-sm font-bold text-amber-400 mt-0.5 block tabular-nums">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 block font-semibold">Total Amount Spent</span>
+                  <span className="text-sm font-bold text-[#C8792C] mt-0.5 block tabular-nums">
                     ₹
                     {selectedCustomerOrdersModal.orders
                       .filter((o) => o.order_status !== 'cancelled')
                       .reduce((sum, o) => sum + (o.final_total || 0), 0)}
                   </span>
                 </div>
-                <div className="sm:col-span-2 lg:col-span-3 pt-2 border-t border-stone-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
+                <div className="sm:col-span-2 lg:col-span-3 pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
                   <div className="flex flex-wrap items-center gap-3">
                     <span>
                       Customer ID:{' '}
-                      <strong className="text-stone-300 font-mono">
+                      <strong className="text-slate-800 font-mono">
                         {selectedCustomerOrdersModal.customer.auth_user_id || selectedCustomerOrdersModal.customer.id}
                       </strong>
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase border ${
                         (selectedCustomerOrdersModal.customer.account_status || 'active') === 'inactive'
-                          ? 'bg-red-950/70 text-red-300 border-red-700'
-                          : 'bg-emerald-950/70 text-emerald-300 border-emerald-700'
+                          ? 'bg-red-50 text-red-700 border-red-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
                       }`}
                     >
                       {(selectedCustomerOrdersModal.customer.account_status || 'active') === 'inactive' ? 'Inactive' : 'Active'}
@@ -7816,7 +8345,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             : 'inactive'
                         )
                       }
-                      className="px-2.5 py-1 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-200 font-semibold text-[11px] cursor-pointer disabled:opacity-50"
+                      className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 font-semibold text-[11px] cursor-pointer disabled:opacity-50"
                     >
                       {(selectedCustomerOrdersModal.customer.account_status || 'active') === 'inactive'
                         ? 'Activate Account'
@@ -7831,7 +8360,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           email: selectedCustomerOrdersModal.customer.email,
                         })
                       }
-                      className="px-2.5 py-1 rounded-lg bg-red-900/70 hover:bg-red-700 text-red-100 font-semibold text-[11px] cursor-pointer flex items-center gap-1"
+                      className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold text-[11px] cursor-pointer flex items-center gap-1"
                     >
                       <Trash2 className="w-3 h-3" />
                       <span>Delete Customer</span>
@@ -7841,38 +8370,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="flex items-center justify-between pt-1">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[#C8792C]">
                   Customer Order History ({selectedCustomerOrdersModal.orders.length})
                 </h4>
               </div>
 
               {selectedCustomerOrdersModal.orders.length === 0 ? (
-                <div className="p-8 text-center text-stone-500 bg-stone-950 rounded-xl border border-stone-800">
+                <div className="p-8 text-center text-slate-500 bg-slate-50 rounded-xl border border-slate-200">
                   This customer has not placed any orders yet.
                 </div>
               ) : (
                 selectedCustomerOrdersModal.orders.map((ord) => (
-                  <div key={ord.id} className="p-3.5 bg-stone-950 rounded-xl border border-stone-800 space-y-2">
+                  <div key={ord.id} className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-amber-400">#{ord.order_number}</span>
-                        <span className="text-stone-500 text-[11px]">
+                        <span className="font-mono font-bold text-[#C8792C]">#{ord.order_number}</span>
+                        <span className="text-slate-500 text-[11px]">
                           {formatISTDateTime(ord.created_at)}
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-stone-800 text-stone-300">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-white border border-slate-200 text-slate-700">
                           {ord.order_status.replace(/_/g, ' ')}
                         </span>
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                          ord.payment_status === 'paid' ? 'bg-emerald-950 text-emerald-400' : 'bg-stone-800 text-stone-400'
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                          ord.payment_status === 'paid' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'
                         }`}>
                           {ord.payment_status}
                         </span>
                       </div>
                     </div>
 
-                    <div className="space-y-1 text-stone-300">
+                    <div className="space-y-1 text-slate-700">
                       {ord.items.map((it, idx) => (
                         <div key={idx} className="flex justify-between text-[11px]">
                           <span>{it.quantity}x {it.item_name}</span>
@@ -7881,10 +8410,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       ))}
                     </div>
 
-                    <div className="pt-2 border-t border-stone-850 flex justify-between items-center text-xs">
-                      <span className="text-stone-500 truncate max-w-xs">{ord.delivery_address}</span>
-                      <span className="font-bold text-white">
-                        Total: <span className="font-mono text-amber-400">₹{ord.final_total}</span>
+                    <div className="pt-2 border-t border-slate-200 flex justify-between items-center text-xs">
+                      <span className="text-slate-500 truncate max-w-xs">{ord.delivery_address}</span>
+                      <span className="font-bold text-slate-900">
+                        Total: <span className="font-mono text-[#C8792C]">₹{ord.final_total}</span>
                       </span>
                     </div>
                   </div>
@@ -7897,15 +8426,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* CONFIRMATION MODAL: DELETE CUSTOMER RECORD */}
       {deleteCustomerConfirm && (
-        <div className="fixed inset-0 z-80 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-red-700/80 rounded-2xl w-full max-w-md p-6 text-stone-100 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-80 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-red-200 rounded-2xl w-full max-w-md p-6 text-slate-900 shadow-2xl space-y-4">
             <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-xl bg-red-600/20 border border-red-600/40 text-red-400 flex items-center justify-center shrink-0">
+              <div className="w-11 h-11 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
                 <Trash2 className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-white">Delete Customer Permanently?</h3>
-                <p className="text-xs text-stone-400 mt-0.5">
+                <h3 className="text-base font-bold text-slate-900">Delete Customer Permanently?</h3>
+                <p className="text-xs text-slate-600 mt-0.5">
                   This removes <strong>{deleteCustomerConfirm.fullName}</strong> from permanent storage and revokes active sessions.
                 </p>
               </div>
@@ -7915,7 +8444,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 disabled={isDeletingCustomer}
                 onClick={() => setDeleteCustomerConfirm(null)}
-                className="px-4 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-xs font-semibold text-stone-200 cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
               >
                 Cancel
               </button>
@@ -7923,7 +8452,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 disabled={isDeletingCustomer}
                 onClick={handleConfirmDeleteCustomer}
-                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
               >
                 {isDeletingCustomer ? 'Deleting...' : 'Delete Permanently'}
               </button>
@@ -7935,28 +8464,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* CONFIRMATION MODAL: CLOSE RESTAURANT TODAY */}
       {/* ------------------------------------------------------------- */}
       {isCloseConfirmOpen && (
-        <div className="fixed inset-0 z-70 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-red-700/80 rounded-2xl w-full max-w-md p-6 text-stone-100 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-70 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-red-200 rounded-2xl w-full max-w-md p-6 text-slate-900 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl bg-red-600/20 border border-red-600/40 text-red-400 flex items-center justify-center shrink-0">
+              <div className="w-12 h-12 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
                 <AlertTriangle className="w-6 h-6" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-white font-serif">
+                <h3 className="text-base font-bold text-slate-900 font-serif">
                   Close Restaurant Today
                 </h3>
-                <span className="text-[11px] text-red-300 font-mono">
+                <span className="text-[11px] text-red-700 font-mono">
                   Date: {statusData?.today_ist || 'Today'} (Asia/Kolkata IST)
                 </span>
               </div>
             </div>
 
-            <div className="p-3.5 bg-red-950/40 border border-red-800/60 rounded-xl space-y-2">
-              <p className="text-sm font-semibold text-white">
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl space-y-2">
+              <p className="text-sm font-semibold text-slate-900">
                 Are you sure you want to close the restaurant for today?
               </p>
-              <ul className="text-xs text-stone-300 space-y-1.5 list-disc list-inside">
-                <li>Immediately displays <strong className="text-amber-300">"Restaurant Will Be Closed Today"</strong> announcement across homepage, menu, and checkout.</li>
+              <ul className="text-xs text-slate-700 space-y-1.5 list-disc list-inside">
+                <li>Immediately displays <strong className="text-amber-800">"Restaurant Will Be Closed Today"</strong> announcement across homepage, menu, and checkout.</li>
                 <li>Disables "Add to Cart" and "Place Order" buttons for all customers.</li>
                 <li>Shows "Closed Today" in place of the Order button on all menu items.</li>
                 <li>Stays closed until you manually click "Reopen Today" in the Admin Dashboard.</li>
@@ -7964,7 +8493,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {closureActionError && (
-              <div className="p-2.5 bg-red-950 border border-red-700 rounded-lg text-xs text-red-200">
+              <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
                 {closureActionError}
               </div>
             )}
@@ -7974,7 +8503,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={() => setIsCloseConfirmOpen(false)}
                 disabled={isTogglingClosure}
-                className="px-4 py-2 text-xs font-semibold text-stone-300 hover:text-white hover:bg-stone-800 rounded-lg transition cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition cursor-pointer"
               >
                 Cancel
               </button>
@@ -7982,7 +8511,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={handleConfirmCloseToday}
                 disabled={isTogglingClosure}
-                className="px-5 py-2.5 bg-red-600 hover:bg-red-500 active:scale-95 text-white font-bold text-xs rounded-lg shadow-sm transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-5 py-2.5 bg-red-600 hover:bg-red-700 active:scale-95 text-white font-bold text-xs rounded-lg shadow-sm transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {isTogglingClosure ? (
                   <>
@@ -8005,27 +8534,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* CONFIRMATION MODAL: REOPEN RESTAURANT TODAY */}
       {/* ------------------------------------------------------------- */}
       {isReopenConfirmOpen && (
-        <div className="fixed inset-0 z-70 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-emerald-700/80 rounded-2xl w-full max-w-md p-6 text-stone-100 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-70 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-emerald-200 rounded-2xl w-full max-w-md p-6 text-slate-900 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl bg-emerald-600/20 border border-emerald-600/40 text-emerald-400 flex items-center justify-center shrink-0">
+              <div className="w-12 h-12 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0">
                 <CheckCircle2 className="w-6 h-6" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-white font-serif">
+                <h3 className="text-base font-bold text-slate-900 font-serif">
                   Reopen Restaurant Today
                 </h3>
-                <span className="text-[11px] text-emerald-300 font-mono">
+                <span className="text-[11px] text-emerald-700 font-mono">
                   Date: {statusData?.today_ist || 'Today'} (Asia/Kolkata IST)
                 </span>
               </div>
             </div>
 
-            <div className="p-3.5 bg-emerald-950/30 border border-emerald-800/60 rounded-xl space-y-2">
-              <p className="text-sm font-semibold text-white">
+            <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2">
+              <p className="text-sm font-semibold text-slate-900">
                 Are you sure you want to reopen the restaurant for today?
               </p>
-              <ul className="text-xs text-stone-300 space-y-1.5 list-disc list-inside">
+              <ul className="text-xs text-slate-700 space-y-1.5 list-disc list-inside">
                 <li>Removes the closure announcement across all customer screens.</li>
                 <li>Re-enables "Add to Cart" and checkout buttons immediately.</li>
                 <li>Allows customers to place online orders and use payment methods.</li>
@@ -8033,7 +8562,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {closureActionError && (
-              <div className="p-2.5 bg-red-950 border border-red-700 rounded-lg text-xs text-red-200">
+              <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
                 {closureActionError}
               </div>
             )}
@@ -8043,7 +8572,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={() => setIsReopenConfirmOpen(false)}
                 disabled={isTogglingClosure}
-                className="px-4 py-2 text-xs font-semibold text-stone-300 hover:text-white hover:bg-stone-800 rounded-lg transition cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition cursor-pointer"
               >
                 Cancel
               </button>
@@ -8051,7 +8580,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={handleConfirmReopenToday}
                 disabled={isTogglingClosure}
-                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs rounded-lg shadow-sm transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-lg shadow-sm transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {isTogglingClosure ? (
                   <>
@@ -8073,27 +8602,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* MODAL: DELETE API CONFIGURATION CONFIRMATION */}
       {/* ------------------------------------------------------------- */}
       {apiDeleteConfirmProvider && (
-        <div className="fixed inset-0 z-70 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-red-700/80 rounded-2xl w-full max-w-md p-6 text-stone-100 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-70 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-red-200 rounded-2xl w-full max-w-md p-6 text-slate-900 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl bg-red-600/20 border border-red-600/40 text-red-400 flex items-center justify-center shrink-0">
+              <div className="w-12 h-12 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
                 <Trash2 className="w-6 h-6" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-white font-serif">
+                <h3 className="text-base font-bold text-slate-900 font-serif">
                   Delete {apiDeleteConfirmProvider.toUpperCase()} Credentials?
                 </h3>
-                <span className="text-[11px] text-red-300">
+                <span className="text-[11px] text-red-700">
                   Permanent removal from encrypted vault
                 </span>
               </div>
             </div>
 
-            <div className="p-3.5 bg-red-950/40 border border-red-800/60 rounded-xl space-y-2">
-              <p className="text-sm font-semibold text-white">
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl space-y-2">
+              <p className="text-sm font-semibold text-slate-900">
                 Are you sure you want to delete this integration's API configuration?
               </p>
-              <ul className="text-xs text-stone-300 space-y-1.5 list-disc list-inside">
+              <ul className="text-xs text-slate-700 space-y-1.5 list-disc list-inside">
                 <li>Permanently wipes encrypted keys from server-side vault storage.</li>
                 <li>Reverts this provider to unconfigured / sandbox mode.</li>
                 <li>Cannot be undone without re-entering the original credentials.</li>
@@ -8105,7 +8634,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={() => setApiDeleteConfirmProvider(null)}
                 disabled={isDeletingApi}
-                className="px-4 py-2 text-xs font-semibold text-stone-300 hover:text-white hover:bg-stone-800 rounded-lg transition cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition cursor-pointer"
               >
                 Cancel
               </button>
@@ -8113,7 +8642,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={handleDeleteApi}
                 disabled={isDeletingApi}
-                className="px-5 py-2.5 bg-red-600 hover:bg-red-500 active:scale-95 text-white font-bold text-xs rounded-lg shadow-sm transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-5 py-2.5 bg-red-600 hover:bg-red-700 active:scale-95 text-white font-bold text-xs rounded-lg shadow-sm transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {isDeletingApi ? (
                   <>
@@ -8136,27 +8665,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* MODAL: DELETE FOOD ITEM PERMANENT CONFIRMATION */}
       {/* ------------------------------------------------------------- */}
       {deleteConfirmItem && (
-        <div className="fixed inset-0 z-70 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-red-700/80 rounded-2xl w-full max-w-md p-6 text-stone-100 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-70 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-red-200 rounded-2xl w-full max-w-md p-6 text-slate-900 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl bg-red-600/20 border border-red-600/40 text-red-400 flex items-center justify-center shrink-0">
+              <div className="w-12 h-12 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
                 <Trash2 className="w-6 h-6" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-white font-serif">
+                <h3 className="text-base font-bold text-slate-900 font-serif">
                   Delete "{deleteConfirmItem.name}"?
                 </h3>
-                <span className="text-[11px] text-red-300">
+                <span className="text-[11px] text-red-700">
                   Permanent removal from database
                 </span>
               </div>
             </div>
 
-            <div className="p-3.5 bg-red-950/40 border border-red-800/60 rounded-xl space-y-2">
-              <p className="text-sm font-semibold text-white">
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl space-y-2">
+              <p className="text-sm font-semibold text-slate-900">
                 Are you sure you want to permanently delete this item?
               </p>
-              <ul className="text-xs text-stone-300 space-y-1.5 list-disc list-inside">
+              <ul className="text-xs text-slate-700 space-y-1.5 list-disc list-inside">
                 <li>Permanently removes this food item from the cloud database and customer menu.</li>
                 <li>Current price: ₹{deleteConfirmItem.price} · Category: {deleteConfirmItem.category_name}.</li>
                 <li>Existing past completed orders will continue to retain the order record.</li>
@@ -8168,7 +8697,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={() => setDeleteConfirmItem(null)}
                 disabled={isDeletingItem}
-                className="px-4 py-2 text-xs font-semibold text-stone-300 hover:text-white hover:bg-stone-800 rounded-lg transition cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition cursor-pointer"
               >
                 Cancel
               </button>
@@ -8176,7 +8705,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={handleConfirmDeleteItem}
                 disabled={isDeletingItem}
-                className="px-5 py-2.5 bg-red-600 hover:bg-red-500 active:scale-95 text-white font-bold text-xs rounded-lg shadow-sm transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-5 py-2.5 bg-red-600 hover:bg-red-700 active:scale-95 text-white font-bold text-xs rounded-lg shadow-sm transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {isDeletingItem ? (
                   <>
@@ -8199,18 +8728,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* MODAL: CREATE NEW COUPON (OWNER ONLY)                         */}
       {/* ------------------------------------------------------------- */}
       {isCreateCouponModalOpen && (
-        <div className="fixed inset-0 z-80 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-stone-900 border border-amber-500/40 rounded-2xl w-full max-w-xl text-stone-100 shadow-2xl overflow-hidden my-auto animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-4 sm:p-5 bg-stone-950 border-b border-stone-800 flex items-center justify-between">
+        <div className="fixed inset-0 z-80 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl text-slate-900 shadow-2xl overflow-hidden my-auto animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-400">
+                <div className="p-2 rounded-xl bg-amber-50 border border-amber-200 text-[#C8792C]">
                   <Ticket className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white font-serif">
+                  <h3 className="text-base font-bold text-slate-900 font-serif">
                     Create New Coupon
                   </h3>
-                  <p className="text-[11px] text-amber-300/90">
+                  <p className="text-[11px] text-amber-800">
                     Owner Only · Set validity days &amp; offer for customers
                   </p>
                 </div>
@@ -8218,7 +8747,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setIsCreateCouponModalOpen(false)}
-                className="p-1.5 text-stone-400 hover:text-white rounded-lg hover:bg-stone-800 cursor-pointer"
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-200/70 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -8226,15 +8755,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <form onSubmit={handleCreatePromoCoupon} className="p-4 sm:p-5 space-y-4 max-h-[80vh] overflow-y-auto text-xs">
               {couponModalError && (
-                <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                   <span>{couponModalError}</span>
                 </div>
               )}
 
               {/* Coupon Code Blank */}
               <div className="space-y-1.5">
-                <label className="block font-bold text-stone-300 uppercase tracking-wider text-[11px]">
+                <label className="block font-bold text-slate-700 uppercase tracking-wider text-[11px]">
                   Coupon Code
                 </label>
                 <input
@@ -8248,17 +8777,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     }))
                   }
                   placeholder="e.g. SAIMESS20"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-stone-950 border border-stone-700 text-amber-300 font-mono font-bold tracking-wider text-sm focus:border-amber-500 outline-none uppercase"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-300 text-amber-800 font-mono font-bold tracking-wider text-sm placeholder:text-slate-400 focus:border-[#C8792C] outline-none uppercase"
                 />
               </div>
 
               {/* Offer Selection & Offer Blank */}
-              <div className="p-4 rounded-xl bg-stone-950 border border-stone-800 space-y-3">
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="font-bold text-amber-300 uppercase tracking-wider text-[11px]">
+                  <label className="font-bold text-amber-800 uppercase tracking-wider text-[11px]">
                     Select Offer &amp; Enter Offer Amount
                   </label>
-                  <div className="inline-flex rounded-lg bg-stone-900 p-0.5 border border-stone-800">
+                  <div className="inline-flex rounded-lg bg-white p-0.5 border border-slate-200">
                     <button
                       type="button"
                       onClick={() =>
@@ -8266,8 +8795,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }
                       className={`px-3 py-1 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
                         couponForm.offer_type === 'percentage'
-                          ? 'bg-amber-500 text-stone-950'
-                          : 'text-stone-400 hover:text-white'
+                          ? 'bg-[#C8792C] text-white'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       % Percentage Off
@@ -8279,8 +8808,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }
                       className={`px-3 py-1 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
                         couponForm.offer_type === 'fixed'
-                          ? 'bg-amber-500 text-stone-950'
-                          : 'text-stone-400 hover:text-white'
+                          ? 'bg-[#C8792C] text-white'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       ₹ Flat Off
@@ -8305,16 +8834,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         ? 'Enter percentage offer (e.g. 20)'
                         : 'Enter flat discount amount in ₹ (e.g. 50)'
                     }
-                    className="w-full pl-4 pr-14 py-2.5 rounded-xl bg-stone-900 border border-stone-700 text-white font-bold text-sm focus:border-amber-500 outline-none"
+                    className="w-full pl-4 pr-14 py-2.5 rounded-xl bg-white border border-slate-300 text-slate-900 placeholder:text-slate-400 font-bold text-sm focus:border-[#C8792C] outline-none"
                   />
-                  <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-extrabold text-amber-400">
+                  <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-extrabold text-[#C8792C]">
                     {couponForm.offer_type === 'percentage' ? '% OFF' : '₹ OFF'}
                   </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
                   <div>
-                    <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                    <label className="block text-[10px] text-slate-600 uppercase font-semibold mb-1">
                       Min Order (₹)
                     </label>
                     <input
@@ -8325,12 +8854,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setCouponForm((prev) => ({ ...prev, min_order_value: e.target.value }))
                       }
                       placeholder="0 (No min)"
-                      className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-800 text-white text-xs focus:border-amber-500 outline-none"
+                      className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-slate-900 placeholder:text-slate-400 text-xs focus:border-[#C8792C] outline-none"
                     />
                   </div>
                   {couponForm.offer_type === 'percentage' && (
                     <div>
-                      <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                      <label className="block text-[10px] text-slate-600 uppercase font-semibold mb-1">
                         Max Discount Cap (₹)
                       </label>
                       <input
@@ -8341,12 +8870,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           setCouponForm((prev) => ({ ...prev, max_discount_cap: e.target.value }))
                         }
                         placeholder="No cap"
-                        className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-800 text-white text-xs focus:border-amber-500 outline-none"
+                        className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-slate-900 placeholder:text-slate-400 text-xs focus:border-[#C8792C] outline-none"
                       />
                     </div>
                   )}
                   <div>
-                    <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                    <label className="block text-[10px] text-slate-600 uppercase font-semibold mb-1">
                       Max Uses (Optional)
                     </label>
                     <input
@@ -8357,21 +8886,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setCouponForm((prev) => ({ ...prev, max_uses: e.target.value }))
                       }
                       placeholder="Unlimited"
-                      className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-800 text-white text-xs focus:border-amber-500 outline-none"
+                      className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-slate-900 placeholder:text-slate-400 text-xs focus:border-[#C8792C] outline-none"
                     />
                   </div>
                 </div>
               </div>
 
               {/* Select Valid Days + Live Date, Month & Year Calculation */}
-              <div className="p-4 rounded-xl bg-stone-950 border border-stone-800 space-y-3">
-                <label className="block font-bold text-amber-300 uppercase tracking-wider text-[11px]">
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <label className="block font-bold text-amber-800 uppercase tracking-wider text-[11px]">
                   Select How Many Days Valid (Auto-Calculates Date, Month &amp; Year)
                 </label>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                    <label className="block text-[10px] text-slate-600 uppercase font-semibold mb-1">
                       Validity Days
                     </label>
                     <input
@@ -8386,11 +8915,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           valid_days: Math.max(1, Number(e.target.value) || 1),
                         }))
                       }
-                      className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-700 text-white font-bold text-xs focus:border-amber-500 outline-none"
+                      className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-slate-900 font-bold text-xs focus:border-[#C8792C] outline-none"
                     />
                   </div>
                   <div>
-                    <label className="block text-[10px] text-stone-400 uppercase font-semibold mb-1">
+                    <label className="block text-[10px] text-slate-600 uppercase font-semibold mb-1">
                       Start Date
                     </label>
                     <input
@@ -8400,50 +8929,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onChange={(e) =>
                         setCouponForm((prev) => ({ ...prev, valid_from: e.target.value }))
                       }
-                      className="w-full px-3 py-2 rounded-lg bg-stone-900 border border-stone-700 text-white font-mono text-xs focus:border-amber-500 outline-none"
+                      className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-slate-900 font-mono text-xs focus:border-[#C8792C] outline-none [color-scheme:light]"
                     />
                   </div>
                 </div>
 
                 {/* Live Calculated Date, Month & Year Display */}
-                <div className="p-3.5 rounded-xl bg-emerald-950/30 border border-emerald-700/50 space-y-2.5">
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2.5">
                   <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-emerald-300 font-bold uppercase tracking-wider flex items-center gap-1.5">
+                    <span className="text-emerald-800 font-bold uppercase tracking-wider flex items-center gap-1.5">
                       <Calendar className="w-3.5 h-3.5" />
                       <span>Calculated Coupon Expiry</span>
                     </span>
-                    <span className="text-stone-300">
-                      Duration: <strong className="text-white">{couponForm.valid_days} {couponForm.valid_days === 1 ? 'Day' : 'Days'}</strong>
+                    <span className="text-slate-600">
+                      Duration: <strong className="text-slate-900">{couponForm.valid_days} {couponForm.valid_days === 1 ? 'Day' : 'Days'}</strong>
                     </span>
                   </div>
 
                   <div className="grid grid-cols-3 gap-2 text-center">
-                    <div className="p-2 rounded-lg bg-stone-900/90 border border-stone-800">
-                      <span className="text-[10px] text-stone-400 uppercase block">Date</span>
-                      <span className="text-sm font-extrabold text-white font-mono">
+                    <div className="p-2 rounded-lg bg-white border border-emerald-200">
+                      <span className="text-[10px] text-slate-500 uppercase block">Date</span>
+                      <span className="text-sm font-extrabold text-slate-900 font-mono">
                         {calculatedExpiryBreakdown.day}
                       </span>
                     </div>
-                    <div className="p-2 rounded-lg bg-stone-900/90 border border-stone-800">
-                      <span className="text-[10px] text-stone-400 uppercase block">Month</span>
-                      <span className="text-sm font-extrabold text-amber-300">
+                    <div className="p-2 rounded-lg bg-white border border-emerald-200">
+                      <span className="text-[10px] text-slate-500 uppercase block">Month</span>
+                      <span className="text-sm font-extrabold text-[#C8792C]">
                         {calculatedExpiryBreakdown.monthName} ({calculatedExpiryBreakdown.monthNumber})
                       </span>
                     </div>
-                    <div className="p-2 rounded-lg bg-stone-900/90 border border-stone-800">
-                      <span className="text-[10px] text-stone-400 uppercase block">Year</span>
-                      <span className="text-sm font-extrabold text-emerald-300 font-mono">
+                    <div className="p-2 rounded-lg bg-white border border-emerald-200">
+                      <span className="text-[10px] text-slate-500 uppercase block">Year</span>
+                      <span className="text-sm font-extrabold text-emerald-700 font-mono">
                         {calculatedExpiryBreakdown.year}
                       </span>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-stone-300 border-t border-emerald-800/40">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-700 border-t border-emerald-200">
                     <span>
-                      Starts: <strong className="text-white">{calculatedStartBreakdown.fullFormatted}</strong>
+                      Starts: <strong className="text-slate-900">{calculatedStartBreakdown.fullFormatted}</strong>
                     </span>
                     <span>
-                      Expires On: <strong className="text-emerald-300">{calculatedExpiryBreakdown.fullFormatted} ({calculatedExpiryBreakdown.ddmmyyyy})</strong>
+                      Expires On: <strong className="text-emerald-700">{calculatedExpiryBreakdown.fullFormatted} ({calculatedExpiryBreakdown.ddmmyyyy})</strong>
                     </span>
                   </div>
                 </div>
@@ -8454,14 +8983,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="button"
                   onClick={() => setIsCreateCouponModalOpen(false)}
                   disabled={creatingCoupon}
-                  className="px-4 py-2 rounded-xl bg-stone-800 hover:bg-stone-700 text-stone-300 font-semibold text-xs cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={creatingCoupon}
-                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-stone-950 font-extrabold text-xs shadow-md flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-5 py-2.5 rounded-xl bg-[#C8792C] hover:bg-[#B46A21] text-white font-extrabold text-xs shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {creatingCoupon ? (
                     <>
@@ -8485,17 +9014,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* MODAL: DELETE PROMO COUPON CONFIRMATION                       */}
       {/* ------------------------------------------------------------- */}
       {deletingCouponConfirm && (
-        <div className="fixed inset-0 z-80 bg-stone-950/85 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-stone-900 border border-red-700/80 rounded-2xl w-full max-w-md p-6 text-stone-100 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-80 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-red-200 rounded-2xl w-full max-w-md p-6 text-slate-900 shadow-2xl space-y-4">
             <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-xl bg-red-600/20 border border-red-600/40 text-red-400 flex items-center justify-center shrink-0">
+              <div className="w-11 h-11 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
                 <Trash2 className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-white">
+                <h3 className="text-base font-bold text-slate-900">
                   Delete Coupon "{deletingCouponConfirm.code}"?
                 </h3>
-                <p className="text-xs text-stone-400 mt-0.5">
+                <p className="text-xs text-slate-600 mt-0.5">
                   Customers will no longer be able to apply this coupon code during checkout.
                 </p>
               </div>
@@ -8505,7 +9034,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 disabled={isDeletingCoupon}
                 onClick={() => setDeletingCouponConfirm(null)}
-                className="px-4 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-xs font-semibold text-stone-200 cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
               >
                 Cancel
               </button>
@@ -8513,7 +9042,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 disabled={isDeletingCoupon}
                 onClick={handleConfirmDeleteCoupon}
-                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
               >
                 {isDeletingCoupon ? 'Deleting...' : 'Delete Coupon'}
               </button>
@@ -8542,6 +9071,7 @@ const AddItemModal: React.FC<{
   const [imageUrl, setImageUrl] = useState(
     item ? resolveFoodImageUrl(item.image_url, item.name, item.category_name) : '/images/south-indian-meals.jpg'
   );
+  const [uploadPreviewUrl, setUploadPreviewUrl] = useState<string>('');
   const [isVeg, setIsVeg] = useState(item ? item.is_veg : false);
   const [isAvailable, setIsAvailable] = useState(item ? item.is_available : true);
   const [isSaving, setIsSaving] = useState(false);
@@ -8563,16 +9093,37 @@ const AddItemModal: React.FC<{
     { label: 'Cake / Bakery', url: '/images/dish-cake.jpg' },
   ];
 
-  // In-browser client compression for mobile photos & fast permanent DB storage
-  const compressImage = (file: File): Promise<string> => {
+  const previewUrlRef = useRef<string>('');
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = '';
+      }
+    };
+  }, []);
+
+  const clearUploadPreview = () => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = '';
+    }
+    setUploadPreviewUrl('');
+  };
+
+  // In-browser compression to binary JPEG Blob + transient object URL preview
+  const compressImageToBlob = (
+    file: File
+  ): Promise<{ blob: Blob; previewObjectUrl: string }> => {
     return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const img = new Image();
-        img.onload = () => {
+      const sourceObjectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
           const canvas = document.createElement('canvas');
           let { width, height } = img;
-          const maxDim = 720;
+          const maxDim = 640;
           if (width > maxDim || height > maxDim) {
             if (width > height) {
               height = Math.round((height * maxDim) / width);
@@ -8585,22 +9136,39 @@ const AddItemModal: React.FC<{
           canvas.width = width;
           canvas.height = height;
           const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, width, height);
-            resolve(canvas.toDataURL('image/jpeg', 0.80));
-          } else {
-            resolve(event.target?.result as string);
+          if (!ctx) {
+            URL.revokeObjectURL(sourceObjectUrl);
+            reject(new Error('Could not initialize image canvas.'));
+            return;
           }
-        };
-        img.onerror = reject;
-        img.src = event.target?.result as string;
+          ctx.drawImage(img, 0, 0, width, height);
+          URL.revokeObjectURL(sourceObjectUrl);
+          canvas.toBlob(
+            (blob) => {
+              if (!blob) {
+                reject(new Error('Failed to encode compressed JPEG image.'));
+                return;
+              }
+              const previewObjectUrl = URL.createObjectURL(blob);
+              resolve({ blob, previewObjectUrl });
+            },
+            'image/jpeg',
+            0.78
+          );
+        } catch (err) {
+          URL.revokeObjectURL(sourceObjectUrl);
+          reject(err);
+        }
       };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
+      img.onerror = () => {
+        URL.revokeObjectURL(sourceObjectUrl);
+        reject(new Error('Could not decode selected image file.'));
+      };
+      img.src = sourceObjectUrl;
     });
   };
 
-  // Handle local file upload (mobile or desktop)
+  // Handle local file upload strictly to Supabase Storage `food-images` bucket
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -8618,38 +9186,94 @@ const AddItemModal: React.FC<{
     setIsUploading(true);
     setError('');
 
-    compressImage(file)
-      .then(async (compressedBase64) => {
-        setImageUrl(compressedBase64);
+    compressImageToBlob(file)
+      .then(async ({ blob, previewObjectUrl }) => {
+        clearUploadPreview();
+        previewUrlRef.current = previewObjectUrl;
+        setUploadPreviewUrl(previewObjectUrl);
 
-        try {
-          const ownerClient = (await getOwnerSupabaseClient()) || supabase;
-          if (!ownerClient) return;
-          const base64Body = compressedBase64.split(',')[1] || '';
-          const binary = atob(base64Body);
-          const bytes = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-          const blob = new Blob([bytes], { type: 'image/jpeg' });
-          const safeName = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}.jpg`;
-
-          const { data: uploadData, error: uploadErr } = await ownerClient.storage
-            .from('food-images')
-            .upload(safeName, blob, { contentType: 'image/jpeg', upsert: true });
-
-          if (!uploadErr && uploadData?.path) {
-            const { data: urlData } = ownerClient.storage
-              .from('food-images')
-              .getPublicUrl(uploadData.path);
-            if (urlData?.publicUrl) {
-              setImageUrl(urlData.publicUrl);
+        const safeName = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}.jpg`;
+        const ownerClient = (await getOwnerSupabaseClient()) || supabase;
+        let activeToken = token;
+        if (ownerClient) {
+          try {
+            const { data: sessionData } = await ownerClient.auth.getSession();
+            if (sessionData?.session?.access_token) {
+              activeToken = sessionData.session.access_token;
             }
+          } catch {
+            // Keep existing prop token
           }
-        } catch (uploadErr) {
-          console.warn('Supabase Storage upload fallback, preserving compressed data URL:', uploadErr);
         }
+
+        // Primary path: upload binary Blob through Express backend (auto-provisions bucket when configured)
+        try {
+          const uploadRes = await fetch('/api/upload', {
+            method: 'POST',
+            headers: {
+              'Content-Type': blob.type || 'image/jpeg',
+              'X-Filename': safeName,
+              ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+            },
+            body: blob,
+          });
+
+          const contentType = uploadRes.headers.get('content-type') || '';
+          const uploadJson = contentType.includes('application/json') ? await uploadRes.json() : null;
+
+          if (uploadRes.ok && uploadJson?.url && /^https?:\/\//i.test(uploadJson.url)) {
+            setImageUrl(uploadJson.url);
+            clearUploadPreview();
+            return;
+          }
+
+          // If Express route isn't hosted (e.g., static deploy) or lacks service_role, try direct authenticated Storage upload
+          if (uploadRes.status !== 404 && uploadJson?.code !== 'BUCKET_NOT_FOUND' && uploadJson?.error) {
+            throw new Error(uploadJson.error);
+          }
+        } catch (serverErr: any) {
+          // Proceed to direct Supabase Storage client fallback below if server upload failed
+          if (!ownerClient) {
+            throw serverErr;
+          }
+        }
+
+        if (!ownerClient) {
+          throw new Error('Supabase client is not initialized.');
+        }
+
+        const { data: uploadData, error: uploadErr } = await ownerClient.storage
+          .from('food-images')
+          .upload(safeName, blob, {
+            contentType: 'image/jpeg',
+            cacheControl: '31536000',
+            upsert: true,
+          });
+
+        if (uploadErr || !uploadData?.path) {
+          throw new Error(uploadErr?.message || 'Storage bucket "food-images" rejected upload.');
+        }
+
+        const { data: urlData } = ownerClient.storage
+          .from('food-images')
+          .getPublicUrl(uploadData.path);
+
+        if (!urlData?.publicUrl) {
+          throw new Error('Could not resolve hosted HTTPS URL after upload.');
+        }
+
+        setImageUrl(urlData.publicUrl);
+        clearUploadPreview();
       })
       .catch((err) => {
-        setError(`Upload failed: ${err.message}`);
+        clearUploadPreview();
+        const reason = String(err?.message || 'Upload failed');
+        const isBucketMissing = reason.toLowerCase().includes('bucket not found');
+        setError(
+          isBucketMissing
+            ? 'Supabase Storage bucket "food-images" was not found. Configure SUPABASE_SERVICE_ROLE_KEY on the server or run the food-images storage SQL migration in Supabase SQL Editor.'
+            : `Image upload to Supabase Storage failed: ${reason}. Please try again or enter a hosted HTTPS URL.`
+        );
       })
       .finally(() => {
         setIsUploading(false);
@@ -8676,33 +9300,20 @@ const AddItemModal: React.FC<{
     const matchedCategory = categories.find((c) => c.id === categoryId);
     const categoryName = matchedCategory ? matchedCategory.name : 'Curry';
 
+    const trimmedImageInput = imageUrl.trim();
+    const lowerImageInput = trimmedImageInput.toLowerCase();
+    if (trimmedImageInput && (lowerImageInput.startsWith('data:') || lowerImageInput.startsWith('javascript:'))) {
+      setError('Please upload an image to Supabase Storage, pick a preset, or enter a hosted HTTPS URL.');
+      return;
+    }
+
     setIsSaving(true);
     try {
-      let resolvedImageUrl = imageUrl?.trim();
-      if (!resolvedImageUrl) {
-        const text = `${trimmedName} ${categoryName}`.toLowerCase();
-        if (text.includes('cake') || text.includes('pastry') || text.includes('dessert')) {
-          resolvedImageUrl = '/images/dish-cake.jpg';
-        } else if (text.includes('chapati') || (text.includes('boti') && text.includes('curry'))) {
-          resolvedImageUrl = '/images/chapati-boti-curry.jpg';
-        } else if (text.includes('boti')) {
-          resolvedImageUrl = '/images/boti-curry.jpg';
-        } else if (text.includes('water')) {
-          resolvedImageUrl = '/images/mineral-water.jpg';
-        } else if (text.includes('omelette')) {
-          resolvedImageUrl = '/images/masala-omelette.jpg';
-        } else if (text.includes('egg')) {
-          resolvedImageUrl = '/images/egg-masala-curry.jpg';
-        } else if (text.includes('biryani') || text.includes('chicken')) {
-          resolvedImageUrl = '/images/chicken-biryani.jpg';
-        } else if (text.includes('mutton') || text.includes('sukka') || text.includes('liver')) {
-          resolvedImageUrl = '/images/mutton-curry.jpg';
-        } else {
-          resolvedImageUrl = '/images/south-indian-meals.jpg';
-        }
-      } else {
-        resolvedImageUrl = resolveFoodImageUrl(resolvedImageUrl, trimmedName, categoryName);
-      }
+      const resolvedImageUrl = sanitizeFoodImageUrlForDb(
+        trimmedImageInput,
+        trimmedName,
+        categoryName
+      );
 
       const payload = {
         name: trimmedName,
@@ -8733,33 +9344,33 @@ const AddItemModal: React.FC<{
   };
 
   return (
-    <div className="fixed inset-0 z-70 bg-stone-950/80 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-stone-900 border border-stone-800 rounded-2xl w-full max-w-lg p-6 text-stone-100 shadow-2xl space-y-4 my-8">
-        <div className="flex justify-between items-center pb-2 border-b border-stone-800">
+    <div className="fixed inset-0 z-70 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-lg p-6 text-slate-900 shadow-2xl space-y-4 my-8">
+        <div className="flex justify-between items-center pb-2 border-b border-slate-200">
           <div>
-            <span className="text-[10px] uppercase font-bold text-amber-400 block tracking-wider">
+            <span className="text-[10px] uppercase font-bold text-[#C8792C] block tracking-wider">
               Permanent Database Storage
             </span>
-            <h3 className="text-base font-bold text-white">
+            <h3 className="text-base font-bold text-slate-900">
               {item ? `Edit: ${item.name}` : 'Add New Food Item'}
             </h3>
           </div>
-          <button onClick={onClose} className="p-1 text-stone-400 hover:text-white cursor-pointer">
+          <button onClick={onClose} className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer">
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {error && (
-          <div className="p-3 bg-red-950/80 border border-red-800 rounded-xl text-xs text-red-200 flex items-start gap-2">
-            <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
             <span>{error}</span>
           </div>
         )}
 
         <form onSubmit={handleSave} className="space-y-4 text-xs">
           <div>
-            <label className="block text-stone-300 font-semibold mb-1">
-              Food Item Name <span className="text-amber-500">*</span>
+            <label className="block text-slate-700 font-semibold mb-1">
+              Food Item Name <span className="text-[#C8792C]">*</span>
             </label>
             <input
               type="text"
@@ -8767,19 +9378,19 @@ const AddItemModal: React.FC<{
               placeholder="e.g. Telangana Mutton Chukka"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="w-full px-3 py-2 bg-stone-950 border border-stone-800 focus:border-amber-500 rounded-lg text-white text-xs outline-hidden transition-colors"
+              className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] rounded-lg text-slate-900 placeholder:text-slate-400 text-xs outline-hidden transition-colors"
             />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-stone-300 font-semibold mb-1">
-                Category <span className="text-amber-500">*</span>
+              <label className="block text-slate-700 font-semibold mb-1">
+                Category <span className="text-[#C8792C]">*</span>
               </label>
               <select
                 value={categoryId}
                 onChange={(e) => setCategoryId(e.target.value)}
-                className="w-full px-3 py-2 bg-stone-950 border border-stone-800 focus:border-amber-500 rounded-lg text-white text-xs outline-hidden transition-colors"
+                className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] rounded-lg text-slate-900 text-xs outline-hidden transition-colors"
               >
                 {categories.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -8790,8 +9401,8 @@ const AddItemModal: React.FC<{
             </div>
 
             <div>
-              <label className="block text-stone-300 font-semibold mb-1">
-                Price (₹ INR) <span className="text-amber-500">*</span>
+              <label className="block text-slate-700 font-semibold mb-1">
+                Price (₹ INR) <span className="text-[#C8792C]">*</span>
               </label>
               <input
                 type="number"
@@ -8800,26 +9411,26 @@ const AddItemModal: React.FC<{
                 placeholder="220"
                 value={price}
                 onChange={(e) => setPrice(e.target.value)}
-                className="w-full px-3 py-2 bg-stone-950 border border-stone-800 focus:border-amber-500 rounded-lg text-white text-xs font-mono outline-hidden transition-colors"
+                className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] rounded-lg text-slate-900 placeholder:text-slate-400 text-xs font-mono outline-hidden transition-colors"
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-stone-300 font-semibold mb-1">Description</label>
+            <label className="block text-slate-700 font-semibold mb-1">Description</label>
             <textarea
               rows={2}
               placeholder="Aromatic spices, preparation style, cuts used, leaf service..."
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              className="w-full px-3 py-2 bg-stone-950 border border-stone-800 focus:border-amber-500 rounded-lg text-white text-xs outline-hidden transition-colors resize-none"
+              className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] rounded-lg text-slate-900 placeholder:text-slate-400 text-xs outline-hidden transition-colors resize-none"
             />
           </div>
 
           {/* Dish Image Management */}
-          <div className="space-y-2 p-3 bg-stone-950 rounded-xl border border-stone-800">
+          <div className="space-y-2 p-3 bg-slate-50 rounded-xl border border-slate-200">
             <div className="flex items-center justify-between">
-              <label className="block text-stone-300 font-semibold">Food Photo</label>
+              <label className="block text-slate-700 font-semibold">Food Photo</label>
               <input
                 type="file"
                 ref={fileInputRef}
@@ -8831,7 +9442,7 @@ const AddItemModal: React.FC<{
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={isUploading}
-                className="text-[11px] font-bold text-amber-400 hover:text-amber-300 bg-stone-900 border border-stone-700 hover:border-amber-500/50 px-2.5 py-1 rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
+                className="text-[11px] font-bold text-[#C8792C] hover:text-[#B46A21] bg-white border border-slate-300 hover:border-[#C8792C] px-2.5 py-1 rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition whitespace-nowrap shrink-0"
               >
                 <Camera className="w-3.5 h-3.5" />
                 <span>{isUploading ? 'Uploading...' : 'Upload Image'}</span>
@@ -8840,17 +9451,18 @@ const AddItemModal: React.FC<{
 
             {/* Image Preview & URL */}
             <div className="flex items-center gap-3">
-              <div className="w-14 h-14 rounded-lg bg-stone-900 border border-stone-800 overflow-hidden shrink-0 flex items-center justify-center">
-                {imageUrl ? (
+              <div className="w-14 h-14 rounded-lg bg-white border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
+                {uploadPreviewUrl || imageUrl ? (
                   <img
-                    src={resolveFoodImageUrl(imageUrl, name) || PLACEHOLDER_IMAGE}
+                    src={uploadPreviewUrl || resolveFoodImageUrl(imageUrl, name) || PLACEHOLDER_IMAGE}
                     alt="Preview"
+                    referrerPolicy="no-referrer"
                     loading="lazy"
                     className="w-full h-full object-cover"
                     onError={handleImgError}
                   />
                 ) : (
-                  <ImageIcon className="w-6 h-6 text-stone-600" />
+                  <ImageIcon className="w-6 h-6 text-slate-400" />
                 )}
               </div>
               <div className="flex-1 space-y-1">
@@ -8859,9 +9471,9 @@ const AddItemModal: React.FC<{
                   placeholder="/images/south-indian-meals.jpg or https://"
                   value={imageUrl}
                   onChange={(e) => setImageUrl(e.target.value)}
-                  className="w-full px-2.5 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-white font-mono text-[10px] outline-hidden"
+                  className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 font-mono text-[10px] outline-hidden"
                 />
-                <span className="text-[10px] text-stone-500 block">
+                <span className="text-[10px] text-slate-500 block">
                   Select a preset below or enter a custom URL / uploaded photo path.
                 </span>
               </div>
@@ -8869,7 +9481,7 @@ const AddItemModal: React.FC<{
 
             {/* Presets */}
             <div className="flex items-center gap-1.5 flex-wrap pt-1">
-              <span className="text-[10px] text-stone-400 font-semibold">Presets:</span>
+              <span className="text-[10px] text-slate-600 font-semibold">Presets:</span>
               {imagePresets.map((preset) => (
                 <button
                   key={preset.label}
@@ -8877,8 +9489,8 @@ const AddItemModal: React.FC<{
                   onClick={() => setImageUrl(preset.url)}
                   className={`px-2 py-0.5 rounded text-[10px] transition border cursor-pointer ${
                     imageUrl === preset.url
-                      ? 'bg-amber-500 text-stone-950 font-bold border-amber-400'
-                      : 'bg-stone-900 text-stone-300 border-stone-800 hover:bg-stone-850'
+                      ? 'bg-[#C8792C] text-white font-bold border-[#C8792C]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
                   }`}
                 >
                   {preset.label}
@@ -8893,9 +9505,9 @@ const AddItemModal: React.FC<{
                 type="checkbox"
                 checked={isVeg}
                 onChange={(e) => setIsVeg(e.target.checked)}
-                className="rounded text-amber-500"
+                className="rounded text-[#C8792C] accent-[#C8792C]"
               />
-              <span className="text-stone-300 font-medium">Pure Vegetarian</span>
+              <span className="text-slate-700 font-medium">Pure Vegetarian</span>
             </label>
 
             <label className="flex items-center gap-2 cursor-pointer">
@@ -8903,25 +9515,25 @@ const AddItemModal: React.FC<{
                 type="checkbox"
                 checked={isAvailable}
                 onChange={(e) => setIsAvailable(e.target.checked)}
-                className="rounded text-amber-500"
+                className="rounded text-[#C8792C] accent-[#C8792C]"
               />
-              <span className="text-stone-300 font-medium">Available for Ordering</span>
+              <span className="text-slate-700 font-medium">Available for Ordering</span>
             </label>
           </div>
 
-          <div className="pt-3 flex justify-end gap-2 border-t border-stone-800">
+          <div className="pt-3 flex justify-end gap-2 border-t border-slate-200">
             <button
               type="button"
               onClick={onClose}
               disabled={isSaving}
-              className="px-4 py-2 bg-stone-800 hover:bg-stone-700 text-stone-300 font-semibold rounded-lg transition cursor-pointer"
+              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg transition cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={isSaving || isUploading}
-              className="px-5 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold rounded-lg transition cursor-pointer flex items-center gap-2 disabled:opacity-50 shadow-sm"
+              className="px-5 py-2 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold rounded-lg transition cursor-pointer flex items-center gap-2 disabled:opacity-50 shadow-sm"
             >
               {isSaving ? (
                 <>
@@ -8975,63 +9587,63 @@ const AddCategoryModal: React.FC<{
   };
 
   return (
-    <div className="fixed inset-0 z-70 bg-stone-950/80 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-stone-900 border border-stone-800 rounded-2xl w-full max-w-sm p-5 text-stone-100 shadow-2xl space-y-4">
-        <div className="flex justify-between items-center pb-2 border-b border-stone-800">
+    <div className="fixed inset-0 z-70 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-sm p-5 text-slate-900 shadow-2xl space-y-4">
+        <div className="flex justify-between items-center pb-2 border-b border-slate-200">
           <div>
-            <span className="text-[10px] uppercase font-bold text-amber-400 block tracking-wider">
+            <span className="text-[10px] uppercase font-bold text-[#C8792C] block tracking-wider">
               Permanent Database Storage
             </span>
-            <h3 className="text-sm font-bold text-white">Add Food Category</h3>
+            <h3 className="text-sm font-bold text-slate-900">Add Food Category</h3>
           </div>
-          <button onClick={onClose} className="p-1 text-stone-400 hover:text-white cursor-pointer">
+          <button onClick={onClose} className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {error && (
-          <div className="p-2.5 bg-red-950/80 border border-red-800 rounded text-xs text-red-300">
+          <div className="p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-800">
             {error}
           </div>
         )}
 
         <form onSubmit={handleSave} className="space-y-3 text-xs">
           <div>
-            <label className="block text-stone-400 font-semibold mb-1">Category Name</label>
+            <label className="block text-slate-700 font-semibold mb-1">Category Name</label>
             <input
               type="text"
               required
               placeholder="e.g. Fish Fry & Curries"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="w-full px-3 py-2 bg-stone-950 border border-stone-800 focus:border-amber-500 rounded-lg text-white outline-hidden"
+              className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] rounded-lg text-slate-900 placeholder:text-slate-400 outline-hidden"
             />
           </div>
 
           <div>
-            <label className="block text-stone-400 font-semibold mb-1">Description</label>
+            <label className="block text-slate-700 font-semibold mb-1">Description</label>
             <input
               type="text"
               placeholder="Brief summary..."
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              className="w-full px-3 py-2 bg-stone-950 border border-stone-800 focus:border-amber-500 rounded-lg text-white outline-hidden"
+              className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] rounded-lg text-slate-900 placeholder:text-slate-400 outline-hidden"
             />
           </div>
 
-          <div className="pt-2 flex justify-end gap-2 border-t border-stone-800">
+          <div className="pt-2 flex justify-end gap-2 border-t border-slate-200">
             <button
               type="button"
               onClick={onClose}
               disabled={isSaving}
-              className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-300 rounded-lg cursor-pointer"
+              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={isSaving}
-              className="px-4 py-1.5 bg-amber-500 hover:bg-amber-400 text-stone-950 font-bold rounded-lg cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+              className="px-4 py-1.5 bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold rounded-lg cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
             >
               {isSaving ? (
                 <>

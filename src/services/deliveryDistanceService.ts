@@ -1,4 +1,3 @@
-import { supabase } from '../supabaseClient';
 import {
   RESTAURANT_LAT,
   RESTAURANT_LNG,
@@ -7,6 +6,8 @@ import {
   MAX_DELIVERY_KM,
   getDeliveryCharge,
 } from '../config/deliveryConfig';
+import { supabase } from '../supabaseClient';
+import { loadRestaurantAndPricingConfig } from './supabaseService';
 import { calculateHaversineDistanceKm } from '../utils/haversine';
 import { safeFetchJson } from '../utils/safeFetch';
 
@@ -68,27 +69,13 @@ async function fetchOriginAndRateFromSupabase(): Promise<{
     rate_per_km: DELIVERY_RATE_PER_KM,
   };
 
-  if (!supabase) {
-    return {
-      latitude: RESTAURANT_LAT,
-      longitude: RESTAURANT_LNG,
-      ratePerKm: DELIVERY_RATE_PER_KM,
-      maxRadiusKm: MAX_DELIVERY_KM,
-      restaurant: fallbackRestaurant,
-      pricingConfig: null,
-    };
-  }
-
   let restaurant = fallbackRestaurant;
   let pricingConfig: any = null;
   let ratePerKm = DELIVERY_RATE_PER_KM;
   let maxRadiusKm = MAX_DELIVERY_KM;
 
   try {
-    const [{ data: restData }, { data: priceData }] = await Promise.all([
-      supabase.from('restaurants').select('*').limit(1).maybeSingle(),
-      supabase.from('delivery_pricing_config').select('*').eq('id', 'default').maybeSingle(),
-    ]);
+    const { restaurant: restData, pricingConfig: priceData } = await loadRestaurantAndPricingConfig();
 
     if (restData) {
       const rLat = Number(restData.latitude);
@@ -125,7 +112,7 @@ async function fetchOriginAndRateFromSupabase(): Promise<{
     restaurant,
     pricingConfig,
   };
-  cachedOriginAndRate = { value: resolved, expiresAt: Date.now() + 60000 };
+  cachedOriginAndRate = { value: resolved, expiresAt: Date.now() + 5 * 60 * 1000 };
   return resolved;
   })().finally(() => {
     inFlightOriginPromise = null;

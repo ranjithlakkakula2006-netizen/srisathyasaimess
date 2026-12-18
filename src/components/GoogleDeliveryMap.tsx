@@ -388,8 +388,8 @@ export const GoogleDeliveryMap: React.FC<GoogleDeliveryMapProps> = ({
         </p>
       )}
       {mode === 'admin-restaurant-picker' && onRestaurantPinMove && (
-        <p className="text-[11px] text-stone-400 flex items-center gap-1">
-          <MapPin className="w-3 h-3 text-amber-400 shrink-0" />
+        <p className={`text-[11px] flex items-center gap-1 ${darkTheme ? 'text-stone-400' : 'text-slate-600'}`}>
+          <MapPin className={`w-3 h-3 shrink-0 ${darkTheme ? 'text-amber-400' : 'text-[#C8792C]'}`} />
           <span>Click anywhere on the map or drag the amber pin to update Sri Sathya Sai Mess exact coordinates.</span>
         </p>
       )}

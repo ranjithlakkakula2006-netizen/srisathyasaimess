@@ -219,11 +219,14 @@ Deno.serve(async (req: Request) => {
   );
 
   // Idempotency & replay checks
+  const orderSelectCols =
+    'id, order_number, customer_id, customer_name, customer_phone, customer_email, delivery_address, subtotal, delivery_fee, discount_amount, coupon_code, final_total, payment_method, payment_status, order_status, razorpay_order_id, razorpay_payment_id, idempotency_key, notes, created_at, updated_at, items:order_items(id, order_id, food_item_id, item_name, category_name, quantity, unit_price, total_price)';
+
   const idempotencyKey = String(payload.idempotency_key || '').trim() || null;
   if (idempotencyKey) {
     const { data: existingByIdemp } = await supabaseAdmin
       .from('orders')
-      .select('*, items:order_items(*)')
+      .select(orderSelectCols)
       .eq('idempotency_key', idempotencyKey)
       .maybeSingle();
     if (existingByIdemp) {
@@ -233,7 +236,7 @@ Deno.serve(async (req: Request) => {
 
   const { data: existingByPayment } = await supabaseAdmin
     .from('orders')
-    .select('*, items:order_items(*)')
+    .select(orderSelectCols)
     .eq('razorpay_payment_id', razorpayPaymentId)
     .maybeSingle();
   if (existingByPayment) {
@@ -280,18 +283,26 @@ Deno.serve(async (req: Request) => {
   let tiers: any[] | undefined;
 
   const [{ data: restRow }, { data: pricingRow }] = await Promise.all([
-    supabaseAdmin.from('restaurants').select('*').eq('is_active', true).limit(1).maybeSingle(),
-    supabaseAdmin.from('delivery_pricing_config').select('*').eq('id', 'default').maybeSingle(),
+    supabaseAdmin
+      .from('restaurants')
+      .select('id, name, address, maps_url, latitude, longitude, rate_per_km, is_active')
+      .eq('is_active', true)
+      .limit(1)
+      .maybeSingle(),
+    supabaseAdmin
+      .from('delivery_pricing_config')
+      .select('id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate')
+      .eq('id', 'default')
+      .maybeSingle(),
   ]);
   if (restRow && typeof restRow.latitude === 'number' && typeof restRow.longitude === 'number') {
-    origin = restRow;
+    origin = { ...DEFAULT_ORIGIN, ...restRow };
     if (Number.isFinite(Number(restRow.rate_per_km))) ratePerKm = Number(restRow.rate_per_km);
   }
   if (pricingRow) {
-    if (pricingRow.pricing_mode) pricingMode = String(pricingRow.pricing_mode);
+    if (pricingRow.above_10km_mode) pricingMode = String(pricingRow.above_10km_mode);
     if (Array.isArray(pricingRow.tiers) && pricingRow.tiers.length > 0) tiers = pricingRow.tiers;
-    if (Number.isFinite(Number(pricingRow.rate_per_km))) ratePerKm = Number(pricingRow.rate_per_km);
-    else if (Number.isFinite(Number(pricingRow.above_10km_per_km_rate))) {
+    if (Number.isFinite(Number(pricingRow.above_10km_per_km_rate))) {
       ratePerKm = Number(pricingRow.above_10km_per_km_rate);
     }
   }
@@ -382,7 +393,7 @@ Deno.serve(async (req: Request) => {
   if (couponCode) {
     const { data: coupon } = await supabaseAdmin
       .from('birthday_coupons')
-      .select('*')
+      .select('id, code, status, offer_type, discount_value, min_order_amount, min_order_value, max_discount_amount, max_discount_cap, valid_until')
       .eq('code', couponCode)
       .maybeSingle();
     if (coupon) {

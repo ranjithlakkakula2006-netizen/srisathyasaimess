@@ -381,6 +381,10 @@ let supabase = isSupabaseConfigured
   ? createClient(SUPABASE_URL, SUPABASE_SERVER_KEY)
   : null;
 
+const FOOD_IMAGES_BUCKET = 'food-images';
+const ALLOWED_FOOD_IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const MAX_FOOD_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+
 function getSupabaseWriteClient(accessToken?: string) {
   if (!isSupabaseConfigured || !SUPABASE_URL) return null;
   if (SUPABASE_SERVICE_ROLE_KEY && supabase) return supabase;
@@ -391,6 +395,51 @@ function getSupabaseWriteClient(accessToken?: string) {
     });
   }
   return supabase;
+}
+
+async function ensureFoodImagesBucket(): Promise<{ ready: boolean; created?: boolean; reason?: string }> {
+  if (!isSupabaseConfigured || !SUPABASE_URL || !supabase) {
+    return { ready: false, reason: 'Supabase client is not configured.' };
+  }
+
+  try {
+    const { data: bucket, error: getErr } = await supabase.storage.getBucket(FOOD_IMAGES_BUCKET);
+    if (!getErr && bucket) {
+      if (!bucket.public && SUPABASE_SERVICE_ROLE_KEY) {
+        const { error: updateErr } = await supabase.storage.updateBucket(FOOD_IMAGES_BUCKET, {
+          public: true,
+          fileSizeLimit: MAX_FOOD_IMAGE_BYTES,
+          allowedMimeTypes: ALLOWED_FOOD_IMAGE_MIME_TYPES,
+        });
+        if (updateErr) {
+          console.warn('[STORAGE] Could not update food-images bucket to public:', updateErr.message);
+        }
+      }
+      return { ready: true, created: false };
+    }
+
+    if (!SUPABASE_SERVICE_ROLE_KEY) {
+      return {
+        ready: false,
+        reason: 'Bucket "food-images" not found and SUPABASE_SERVICE_ROLE_KEY is not configured on the server.',
+      };
+    }
+
+    const { error: createErr } = await supabase.storage.createBucket(FOOD_IMAGES_BUCKET, {
+      public: true,
+      fileSizeLimit: MAX_FOOD_IMAGE_BYTES,
+      allowedMimeTypes: ALLOWED_FOOD_IMAGE_MIME_TYPES,
+    });
+
+    if (createErr && !String(createErr.message || '').toLowerCase().includes('already exists')) {
+      return { ready: false, reason: createErr.message || 'Failed to create food-images bucket.' };
+    }
+
+    console.log('[STORAGE] Verified and provisioned public Supabase Storage bucket "food-images".');
+    return { ready: true, created: true };
+  } catch (err: any) {
+    return { ready: false, reason: err?.message || 'Unexpected error checking food-images bucket.' };
+  }
 }
 
 // Razorpay & WhatsApp configuration check
@@ -678,6 +727,9 @@ function applyVaultToRuntime(): void {
     isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_SERVER_KEY && !SUPABASE_URL.includes('your-project'));
     try {
       supabase = isSupabaseConfigured ? createClient(SUPABASE_URL, SUPABASE_SERVER_KEY) : null;
+      if (supabase && SUPABASE_SERVICE_ROLE_KEY) {
+        ensureFoodImagesBucket().catch(() => {});
+      }
     } catch (e) {
       console.warn('[VAULT] Supabase initialization error:', e);
     }
@@ -839,7 +891,7 @@ function sanitizeProviderForClient(entry: StoredApiCredential) {
 loadApiVault();
 
 // Admin fallback credentials & Single Admin Slot persistence
-const OWNER_ADMIN_EMAIL = process.env.OWNER_ADMIN_EMAIL || 'ranjithlakkakula2006@gmail.com';
+const OWNER_ADMIN_EMAIL = process.env.OWNER_ADMIN_EMAIL || '';
 const OWNER_PASSWORD_FILE = path.resolve(__dirname, '.owner-password.json');
 const ADMIN_SLOT_FILE = path.resolve(__dirname, '.admin-slot.json');
 let currentOwnerPassword = process.env.OWNER_ADMIN_PASSWORD || '';
@@ -1205,9 +1257,18 @@ async function syncMenuWithSupabase(): Promise<void> {
   activeMenuSyncPromise = (async () => {
     try {
       const [catRes, foodRes, menuRes] = await Promise.all([
-        supabase.from('food_categories').select('*').order('display_order', { ascending: true }),
-        supabase.from('food_items').select('*').order('display_order', { ascending: true }),
-        supabase.from('menu_items').select('*').order('created_at', { ascending: true }),
+        supabase
+          .from('food_categories')
+          .select('id, name, description, display_order, is_active')
+          .order('display_order', { ascending: true }),
+        supabase
+          .from('food_items')
+          .select('id, category_id, category_name, name, description, price, image_url, is_available, is_veg, display_order, created_at, updated_at')
+          .order('display_order', { ascending: true }),
+        supabase
+          .from('menu_items')
+          .select('id, name, description, price, image_url, category, available, created_at, updated_at')
+          .order('created_at', { ascending: true }),
       ]);
 
       // 1. Sync categories cleanly
@@ -1288,7 +1349,7 @@ async function syncMenuWithSupabase(): Promise<void> {
                   category_name: mi.category || 'Special Dishes',
                   is_available: mi.available !== undefined ? Boolean(mi.available) : true,
                   is_veg: false,
-                  display_order: Number(mi.display_order) || itemMap.size + 1,
+                  display_order: itemMap.size + 1,
                   created_at: mi.created_at || new Date().toISOString(),
                   updated_at: mi.updated_at || mi.created_at || new Date().toISOString(),
                 });
@@ -1921,10 +1982,12 @@ const requireAdmin = async (req: Request, res: Response, next: NextFunction): Pr
             try {
               const { data: custMatch } = await supabase
                 .from('customers')
-                .select('id')
+                .select('id, auth_user_id')
                 .ilike('email', userEmail)
                 .maybeSingle();
-              if (custMatch) isCustomerEmail = true;
+              if (custMatch?.auth_user_id && custMatch.auth_user_id === supaUser.id) {
+                isCustomerEmail = true;
+              }
             } catch {
               // ignore lookup error
             }
@@ -3123,19 +3186,23 @@ async function findSupabaseRowByEmailOrPhone(
   phone10: string,
   id?: string
 ): Promise<any | null> {
+  const cols =
+    table === 'customer_profiles'
+      ? 'id, user_id, google_user_id, full_name, email, phone_number, date_of_birth, avatar_url, profile_picture, account_status, registration_date, last_login, last_login_at, created_at, updated_at'
+      : 'id, auth_user_id, first_name, full_name, email, whatsapp_number, phone, date_of_birth, avatar_url, account_status, registration_date, last_login, last_login_at, created_at, updated_at';
   if (id) {
-    const { data: byId } = await client.from(table).select('*').eq('id', id).limit(1).maybeSingle();
+    const { data: byId } = await client.from(table).select(cols).eq('id', id).limit(1).maybeSingle();
     if (byId) return byId;
   }
   if (email) {
-    const { data: byEmail } = await client.from(table).select('*').ilike('email', email).limit(1).maybeSingle();
+    const { data: byEmail } = await client.from(table).select(cols).ilike('email', email).limit(1).maybeSingle();
     if (byEmail) return byEmail;
   }
   if (phone10.length === 10) {
     if (table === 'customer_profiles') {
       const { data: byPhone } = await client
         .from('customer_profiles')
-        .select('*')
+        .select(cols)
         .ilike('phone_number', `%${phone10}%`)
         .limit(5);
       if (Array.isArray(byPhone)) {
@@ -3147,7 +3214,7 @@ async function findSupabaseRowByEmailOrPhone(
     } else {
       const { data: byPhoneOr, error: orErr } = await client
         .from('customers')
-        .select('*')
+        .select(cols)
         .or(`whatsapp_number.ilike.%${phone10}%,phone.ilike.%${phone10}%`)
         .limit(5);
       if (!orErr && Array.isArray(byPhoneOr)) {
@@ -3158,7 +3225,7 @@ async function findSupabaseRowByEmailOrPhone(
       } else if (orErr) {
         const { data: byWa } = await client
           .from('customers')
-          .select('*')
+          .select(cols)
           .ilike('whatsapp_number', `%${phone10}%`)
           .limit(5);
         if (Array.isArray(byWa)) {
@@ -3321,9 +3388,11 @@ async function upsertCustomerFromSupabaseUser(
   if (!customer && readClient && isSupabaseConfigured) {
     try {
       let profile: any = null;
+      const profileCols =
+        'id, user_id, full_name, email, phone_number, date_of_birth, avatar_url, profile_picture, account_status, created_at, registration_date, last_login, last_login_at';
       const { data: byUserId } = await readClient
         .from('customer_profiles')
-        .select('*')
+        .select(profileCols)
         .eq('user_id', supaUser.id)
         .maybeSingle();
       if (byUserId) {
@@ -3331,7 +3400,7 @@ async function upsertCustomerFromSupabaseUser(
       } else {
         const { data: byEmail } = await readClient
           .from('customer_profiles')
-          .select('*')
+          .select(profileCols)
           .eq('email', cleanEmail)
           .maybeSingle();
         if (byEmail) profile = byEmail;
@@ -3364,9 +3433,11 @@ async function upsertCustomerFromSupabaseUser(
     if (!customer) {
       try {
         let custData: any = null;
+        const customerCols =
+          'id, auth_user_id, full_name, email, whatsapp_number, date_of_birth, avatar_url, account_status, created_at, registration_date, last_login, last_login_at';
         const { data: byAuthId } = await readClient
           .from('customers')
-          .select('*')
+          .select(customerCols)
           .eq('auth_user_id', supaUser.id)
           .maybeSingle();
         if (byAuthId) {
@@ -3374,7 +3445,7 @@ async function upsertCustomerFromSupabaseUser(
         } else {
           const { data: byEmail } = await readClient
             .from('customers')
-            .select('*')
+            .select(customerCols)
             .eq('email', cleanEmail)
             .maybeSingle();
           if (byEmail) custData = byEmail;
@@ -3596,7 +3667,7 @@ async function refreshPromoCouponsFromSupabase(): Promise<void> {
   try {
     const { data, error } = await readClient
       .from('promo_coupons')
-      .select('*')
+      .select('id, code, offer_type, discount_value, min_order_value, max_discount_cap, valid_days, valid_from, valid_until, status, usage_count, max_uses, description, created_at, updated_at')
       .order('created_at', { ascending: false });
     if (!error && Array.isArray(data)) {
       const byId = new Map<string, PromoCoupon>();
@@ -3791,10 +3862,11 @@ function createAdminNotification(data: Omit<AdminNotification, 'id' | 'is_read' 
   }
 
   // Send email alert to owner if configured
-  if (isSmtpConfigured && mailTransporter) {
+  const alertRecipient = adminSlotState.admin_email || OWNER_ADMIN_EMAIL;
+  if (isSmtpConfigured && mailTransporter && alertRecipient) {
     mailTransporter.sendMail({
       from: SMTP_FROM,
-      to: OWNER_ADMIN_EMAIL,
+      to: alertRecipient,
       subject: `[Sri Sathya Sai Mess] ${newNotif.title}`,
       text: newNotif.message,
     }).then(() => {
@@ -4383,6 +4455,201 @@ app.post('/api/auth/register-single-admin', async (req: Request, res: Response):
   });
 });
 
+// Admin Auth: Supabase-backed Single Admin Create/Status endpoint (for Express preview/host with service_role)
+app.post('/api/auth/admin-create-slot', async (req: Request, res: Response): Promise<void> => {
+  if (!supabase || !isSupabaseConfigured || !SUPABASE_SERVICE_ROLE_KEY) {
+    res.status(503).json({ error: 'Supabase service role credentials not configured on server.' });
+    return;
+  }
+
+  const action = typeof req.body?.action === 'string' ? req.body.action.trim().toLowerCase() : 'create';
+
+  let cfgRow: { admin_email?: string; auth_user_id?: string } | null = null;
+  let adminConfigTableAvailable = true;
+  try {
+    const { data, error } = await supabase
+      .from('admin_config')
+      .select('admin_email, auth_user_id')
+      .limit(1)
+      .maybeSingle();
+    if (error) adminConfigTableAvailable = false;
+    else if (data?.admin_email) cfgRow = data;
+  } catch {
+    adminConfigTableAvailable = false;
+  }
+
+  const findOwnerOrMatch = async (
+    targetEmail: string
+  ): Promise<{
+    existingOwner: { id: string; email: string } | null;
+    matchingUser: { id: string; email: string; user_metadata?: Record<string, any> } | null;
+  }> => {
+    let page = 1;
+    let explicitOwner: { id: string; email: string } | null = null;
+    let inferredDashboardOwner: { id: string; email: string } | null = null;
+    let matchingUser: { id: string; email: string; user_metadata?: Record<string, any> } | null = null;
+
+    const { data: linkedCustomers } = await supabase!
+      .from('customers')
+      .select('auth_user_id')
+      .not('auth_user_id', 'is', null);
+    const customerAuthIds = new Set(
+      (linkedCustomers || []).map((c: any) => String(c.auth_user_id || '')).filter(Boolean)
+    );
+
+    while (page <= 20) {
+      const { data, error } = await supabase!.auth.admin.listUsers({ page, perPage: 200 });
+      if (error || !data?.users?.length) break;
+      for (const u of data.users) {
+        const uEmail = String(u.email || '').trim().toLowerCase();
+        const meta = u.user_metadata || {};
+        const appMeta = u.app_metadata || {};
+        const role = String(meta.role || '').trim().toLowerCase();
+        const provider = String(appMeta.provider || '').trim().toLowerCase();
+        const hasCustomerMeta = Boolean(meta.date_of_birth || meta.phone || meta.whatsapp_number);
+
+        if (role === 'owner' && uEmail && !explicitOwner) {
+          explicitOwner = { id: u.id, email: uEmail };
+        } else if (
+          !inferredDashboardOwner &&
+          uEmail &&
+          provider === 'email' &&
+          !hasCustomerMeta &&
+          !customerAuthIds.has(u.id)
+        ) {
+          inferredDashboardOwner = { id: u.id, email: uEmail };
+        }
+        if (targetEmail && uEmail === targetEmail && !matchingUser) {
+          matchingUser = { id: u.id, email: uEmail, user_metadata: meta };
+        }
+      }
+      if ((explicitOwner && (!targetEmail || matchingUser)) || data.users.length < 200) break;
+      page += 1;
+    }
+    return { existingOwner: explicitOwner || inferredDashboardOwner, matchingUser };
+  };
+
+  if (action === 'status') {
+    if (cfgRow?.admin_email) {
+      res.json({ is_claimed: true, claimed_email: String(cfgRow.admin_email).trim().toLowerCase() });
+      return;
+    }
+    const { existingOwner } = await findOwnerOrMatch('');
+    if (existingOwner) {
+      if (adminConfigTableAvailable) {
+        try {
+          await supabase.from('admin_config').upsert(
+            [{ id: 'singleton', admin_email: existingOwner.email, auth_user_id: existingOwner.id }],
+            { onConflict: 'id' }
+          );
+        } catch {}
+      }
+      res.json({ is_claimed: true, claimed_email: existingOwner.email });
+      return;
+    }
+    res.json({ is_claimed: false, claimed_email: null });
+    return;
+  }
+
+  const cleanEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    res.status(400).json({ error: 'Please enter a valid Admin Gmail / email address.' });
+    return;
+  }
+  if (!password || password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+    return;
+  }
+
+  if (cfgRow?.admin_email) {
+    res.status(409).json({
+      error: 'An Admin account is already registered. Use "Change Admin Gmail / Password" with your current password or sign in.',
+      is_claimed: true,
+      claimed_email: String(cfgRow.admin_email).trim().toLowerCase(),
+    });
+    return;
+  }
+
+  const { data: custMatch } = await supabase
+    .from('customers')
+    .select('id, auth_user_id')
+    .ilike('email', cleanEmail)
+    .maybeSingle();
+  if (custMatch?.auth_user_id) {
+    res.status(403).json({ error: 'Access denied. Customer Gmail accounts cannot be registered as Admin.' });
+    return;
+  }
+
+  const { existingOwner, matchingUser } = await findOwnerOrMatch(cleanEmail);
+  if (existingOwner && existingOwner.email !== cleanEmail) {
+    if (adminConfigTableAvailable) {
+      try {
+        await supabase.from('admin_config').upsert(
+          [{ id: 'singleton', admin_email: existingOwner.email, auth_user_id: existingOwner.id }],
+          { onConflict: 'id' }
+        );
+      } catch {}
+    }
+    res.status(409).json({
+      error: 'An Admin account is already registered. Use "Change Admin Gmail / Password" with your current password or sign in.',
+      is_claimed: true,
+      claimed_email: existingOwner.email,
+    });
+    return;
+  }
+
+  let finalUserId = '';
+  if (matchingUser) {
+    if (existingOwner && existingOwner.id === matchingUser.id) {
+      res.status(409).json({
+        error: 'An Admin account is already registered. Please sign in with your password.',
+        is_claimed: true,
+        claimed_email: cleanEmail,
+      });
+      return;
+    }
+    const { data: updated, error: updateErr } = await supabase.auth.admin.updateUserById(matchingUser.id, {
+      password,
+      email_confirm: true,
+      user_metadata: { ...(matchingUser.user_metadata || {}), role: 'owner', full_name: 'Sri Sathya Sai Mess Admin' },
+    });
+    if (updateErr || !updated?.user?.id) {
+      res.status(400).json({ error: updateErr?.message || 'Could not finalize admin password in Supabase.' });
+      return;
+    }
+    finalUserId = updated.user.id;
+  } else {
+    const { data: created, error: createErr } = await supabase.auth.admin.createUser({
+      email: cleanEmail,
+      password,
+      email_confirm: true,
+      user_metadata: { role: 'owner', full_name: 'Sri Sathya Sai Mess Admin' },
+    });
+    if (createErr || !created?.user?.id) {
+      res.status(400).json({ error: createErr?.message || 'Failed to create admin account in Supabase.' });
+      return;
+    }
+    finalUserId = created.user.id;
+  }
+
+  if (adminConfigTableAvailable && finalUserId) {
+    try {
+      await supabase.from('admin_config').upsert(
+        [{ id: 'singleton', admin_email: cleanEmail, auth_user_id: finalUserId }],
+        { onConflict: 'id' }
+      );
+    } catch {}
+  }
+
+  res.json({
+    success: true,
+    is_claimed: true,
+    claimed_email: cleanEmail,
+    message: 'New Admin Gmail and password created in Supabase!',
+  });
+});
+
 // Admin Auth: Reset slot (restricted for testing/reconfiguration)
 app.post('/api/auth/reset-admin-slot', (req: Request, res: Response): void => {
   // Allow reset from localhost or authenticated owner
@@ -4446,8 +4713,9 @@ app.post('/api/auth/login', async (req: Request, res: Response): Promise<void> =
     return;
   }
 
-  // 3. Fallback credentials check for owner email (only when OWNER_ADMIN_PASSWORD or saved password is configured)
+  // 3. Fallback credentials check for owner email (only when OWNER_ADMIN_EMAIL and password are configured)
   if (
+    Boolean(OWNER_ADMIN_EMAIL) &&
     Boolean(currentOwnerPassword) &&
     cleanEmail === OWNER_ADMIN_EMAIL.toLowerCase() &&
     password === currentOwnerPassword
@@ -4541,7 +4809,8 @@ app.post('/api/auth/forgot-password', async (req: Request, res: Response): Promi
     }
   }
 
-  const isRegisteredOwner = cleanEmail === OWNER_ADMIN_EMAIL.toLowerCase();
+  const registeredOwnerEmail = (adminSlotState.admin_email || OWNER_ADMIN_EMAIL).toLowerCase();
+  const isRegisteredOwner = Boolean(registeredOwnerEmail && cleanEmail === registeredOwnerEmail);
 
   // Consistent response to protect privacy and prevent email enumeration
   if (!isRegisteredOwner) {
@@ -6807,7 +7076,7 @@ app.get('/api/admin/customers', requireAdmin, async (_req: Request, res: Respons
     try {
       const { data: supaProfiles } = await dbClient
         .from('customer_profiles')
-        .select('*')
+        .select('id, user_id, google_user_id, full_name, email, phone_number, date_of_birth, avatar_url, profile_picture, account_status, registration_date, last_login, last_login_at, created_at, updated_at')
         .order('created_at', { ascending: false });
       if (Array.isArray(supaProfiles)) {
         for (const p of supaProfiles) {
@@ -6842,7 +7111,7 @@ app.get('/api/admin/customers', requireAdmin, async (_req: Request, res: Respons
     try {
       const { data: supaCustomers } = await dbClient
         .from('customers')
-        .select('*')
+        .select('id, auth_user_id, full_name, first_name, email, whatsapp_number, phone, date_of_birth, avatar_url, account_status, registration_date, last_login, last_login_at, created_at, updated_at')
         .order('created_at', { ascending: false });
       if (Array.isArray(supaCustomers)) {
         for (const sc of supaCustomers) {
@@ -7519,7 +7788,11 @@ app.post('/api/coupons/validate', async (req: Request, res: Response): Promise<v
   let bdayCoupon: any = memoryBirthdayCoupons.find((c) => c.code.toUpperCase() === cleanCode);
   if (!bdayCoupon && supabase && isSupabaseConfigured) {
     try {
-      const { data } = await supabase.from('birthday_coupons').select('*').eq('code', cleanCode).maybeSingle();
+      const { data } = await supabase
+        .from('birthday_coupons')
+        .select('id, code, status, offer_type, discount_value, min_order_value, min_order_amount, max_discount_cap, max_discount_amount, free_item_name, valid_until, description')
+        .eq('code', cleanCode)
+        .maybeSingle();
       if (data) bdayCoupon = data;
     } catch {}
   }
@@ -7605,7 +7878,7 @@ app.get('/api/admin/notifications', requireAdmin, async (_req: Request, res: Res
     try {
       const { data: supaNotifs } = await supabase
         .from('customer_notifications')
-        .select('*')
+        .select('id, type, title, message, customer_id, customer_name, customer_email, customer_phone, customer_dob, registration_date, is_read, created_at')
         .order('created_at', { ascending: false })
         .limit(100);
       if (Array.isArray(supaNotifs) && supaNotifs.length > 0) {
@@ -7768,7 +8041,7 @@ app.post('/api/menu/categories', requireAdmin, async (req: Request, res: Respons
           display_order: newCat.display_order,
           is_active: true,
         }], { onConflict: 'id' })
-        .select()
+        .select('id')
         .single();
       if (!error && data) {
         newCat.id = data.id;
@@ -8097,82 +8370,166 @@ app.delete('/api/menu/items/:id', requireAdmin, async (req: Request, res: Respon
   res.json({ success: true, message: `Food item "${deletedItem.name}" deleted permanently from database.` });
 });
 
-// Upload Food Image (Admin - Permanent Cloud-Safe Data URL or Verified Supabase Storage URL)
-app.post('/api/upload', requireAdmin, async (req: Request, res: Response): Promise<void> => {
-  const { filename, file_name, base64Data, image_base64, contentType, file_type } = req.body;
-  const rawBase64 = base64Data || image_base64;
-  const inputFilename = filename || file_name || 'food-item.jpg';
-  const mime = contentType || file_type || 'image/jpeg';
+// Upload Food Image (Admin - Binary upload strictly to Supabase Storage `food-images` bucket)
+app.post(
+  '/api/upload',
+  requireAdmin,
+  express.raw({ type: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'], limit: '10mb' }),
+  async (req: Request, res: Response): Promise<void> => {
+    if (!isSupabaseConfigured || !SUPABASE_URL) {
+      res.status(503).json({ error: 'Supabase Storage is not configured on the server.' });
+      return;
+    }
 
-  if (!rawBase64 || typeof rawBase64 !== 'string') {
-    res.status(400).json({ error: 'Base64 image data is required.' });
-    return;
-  }
+    const fileBuffer = Buffer.isBuffer(req.body) ? req.body : null;
+    if (!fileBuffer || fileBuffer.length === 0) {
+      res.status(400).json({ error: 'Binary image file body is required (JPG, PNG, or WebP).' });
+      return;
+    }
 
-  try {
-    const rawData = rawBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-    const buffer = Buffer.from(rawData, 'base64');
-    let ext = 'jpg';
-    let normalizedMime = 'image/jpeg';
-    if (mime?.includes('png') || inputFilename?.toLowerCase().endsWith('.png')) {
+    if (fileBuffer.length > MAX_FOOD_IMAGE_BYTES) {
+      res.status(413).json({ error: 'Image file exceeds the 10 MB upload limit.' });
+      return;
+    }
+
+    // Validate image MIME & magic bytes
+    const rawContentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const isJpeg = fileBuffer.length >= 3 && fileBuffer[0] === 0xff && fileBuffer[1] === 0xd8 && fileBuffer[2] === 0xff;
+    const isPng =
+      fileBuffer.length >= 8 &&
+      fileBuffer[0] === 0x89 &&
+      fileBuffer[1] === 0x50 &&
+      fileBuffer[2] === 0x4e &&
+      fileBuffer[3] === 0x47 &&
+      fileBuffer[4] === 0x0d &&
+      fileBuffer[5] === 0x0a &&
+      fileBuffer[6] === 0x1a &&
+      fileBuffer[7] === 0x0a;
+    const isWebp =
+      fileBuffer.length >= 12 &&
+      fileBuffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      fileBuffer.subarray(8, 12).toString('ascii') === 'WEBP';
+
+    let ext: 'jpg' | 'png' | 'webp' | null = null;
+    let normalizedMime = '';
+    if (isJpeg && (rawContentType === 'image/jpeg' || rawContentType === 'image/jpg')) {
+      ext = 'jpg';
+      normalizedMime = 'image/jpeg';
+    } else if (isPng && rawContentType === 'image/png') {
       ext = 'png';
       normalizedMime = 'image/png';
-    } else if (mime?.includes('webp') || inputFilename?.toLowerCase().endsWith('.webp')) {
+    } else if (isWebp && rawContentType === 'image/webp') {
       ext = 'webp';
       normalizedMime = 'image/webp';
     }
 
-    const permanentDataUrl = `data:${normalizedMime};base64,${rawData}`;
-    const safeFilename = `dish-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
-
-    // Always try Supabase Storage first; ONLY return its public URL if HTTP HEAD verifies public read access
-    let verifiedPublicUrl: string | null = null;
-    if (supabase && isSupabaseConfigured) {
-      try {
-        const { error: uploadErr } = await supabase.storage
-          .from('food-images')
-          .upload(safeFilename, buffer, {
-            contentType: normalizedMime,
-            upsert: true,
-          });
-
-        if (!uploadErr) {
-          const { data: supaUrlData } = supabase.storage
-            .from('food-images')
-            .getPublicUrl(safeFilename);
-          if (supaUrlData?.publicUrl) {
-            try {
-              const headRes = await fetch(supaUrlData.publicUrl, {
-                method: 'HEAD',
-                signal: AbortSignal.timeout(2500),
-              });
-              if (headRes.ok) {
-                verifiedPublicUrl = supaUrlData.publicUrl;
-                console.log(`[STORAGE] Verified Supabase Storage public URL: ${verifiedPublicUrl}`);
-              }
-            } catch {
-              // Storage object not publicly readable; fall back to permanent data URL
-            }
-          }
-        }
-      } catch (storageEx: any) {
-        console.warn('[STORAGE] Supabase Storage upload skipped, using embedded Data URL:', storageEx?.message || storageEx);
-      }
+    if (!ext || !normalizedMime) {
+      res.status(400).json({ error: 'Invalid image file. Only valid JPG, PNG, or WebP images are supported.' });
+      return;
     }
 
-    // Never return ephemeral /uploads/dish-... paths: return verified cloud URL or portable Data URL
-    const finalUrl = verifiedPublicUrl || permanentDataUrl;
+    try {
+      const authHeader = req.headers.authorization || '';
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const storageClient = getSupabaseWriteClient(bearerToken);
 
-    res.json({
-      success: true,
-      url: finalUrl,
-      image_url: finalUrl,
-      message: 'Image encoded and ready for permanent cloud database storage.',
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: `Failed to save image: ${err.message}` });
+      if (!storageClient) {
+        res.status(503).json({ error: 'Supabase Storage client is unavailable.' });
+        return;
+      }
+
+      if (SUPABASE_SERVICE_ROLE_KEY) {
+        const bucketStatus = await ensureFoodImagesBucket();
+        if (!bucketStatus.ready && bucketStatus.reason) {
+          console.warn('[STORAGE] ensureFoodImagesBucket warning:', bucketStatus.reason);
+        }
+      }
+
+      const safeFilename = `dish-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+
+      let { data: uploadData, error: uploadErr } = await storageClient.storage
+        .from(FOOD_IMAGES_BUCKET)
+        .upload(safeFilename, fileBuffer, {
+          contentType: normalizedMime,
+          cacheControl: '31536000',
+          upsert: false,
+        });
+
+      // Retry bucket auto-creation once if bucket was missing and service_role is available
+      if (
+        uploadErr &&
+        String(uploadErr.message || '').toLowerCase().includes('bucket not found') &&
+        SUPABASE_SERVICE_ROLE_KEY &&
+        supabase
+      ) {
+        const bucketStatus = await ensureFoodImagesBucket();
+        if (bucketStatus.ready) {
+          const retry = await supabase.storage
+            .from(FOOD_IMAGES_BUCKET)
+            .upload(safeFilename, fileBuffer, {
+              contentType: normalizedMime,
+              cacheControl: '31536000',
+              upsert: false,
+            });
+          uploadData = retry.data;
+          uploadErr = retry.error;
+        }
+      }
+
+      if (uploadErr || !uploadData?.path) {
+        const msg = uploadErr?.message || 'Storage upload failed.';
+        const isBucketMissing = msg.toLowerCase().includes('bucket not found') || msg.toLowerCase().includes('nosuchbucket');
+        res.status(isBucketMissing ? 404 : 400).json({
+          code: isBucketMissing ? 'BUCKET_NOT_FOUND' : 'STORAGE_UPLOAD_FAILED',
+          error: isBucketMissing
+            ? 'Bucket not found: create the public "food-images" bucket by running the storage SQL migration in Supabase SQL Editor or configuring SUPABASE_SERVICE_ROLE_KEY on the server.'
+            : msg,
+        });
+        return;
+      }
+
+      const { data: urlData } = storageClient.storage
+        .from(FOOD_IMAGES_BUCKET)
+        .getPublicUrl(uploadData.path);
+
+      const publicUrl = String(urlData?.publicUrl || '').trim();
+      if (!publicUrl || (!publicUrl.startsWith('https://') && !publicUrl.startsWith('http://'))) {
+        res.status(502).json({ error: 'Could not resolve hosted HTTPS URL for uploaded food image.' });
+        return;
+      }
+
+      // Verify public HTTP read access on the hosted URL
+      try {
+        const headRes = await fetch(publicUrl, {
+          method: 'HEAD',
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!headRes.ok) {
+          res.status(502).json({
+            error: `Image uploaded to "${FOOD_IMAGES_BUCKET}", but public read verification failed (HTTP ${headRes.status}). Ensure bucket is public and SELECT policy allows public reads.`,
+          });
+          return;
+        }
+      } catch {
+        res.status(502).json({
+          error: `Image uploaded to "${FOOD_IMAGES_BUCKET}", but public HTTPS reachability check timed out.`,
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        url: publicUrl,
+        image_url: publicUrl,
+        bucket: FOOD_IMAGES_BUCKET,
+        path: uploadData.path,
+        message: 'Food image uploaded to Supabase Storage.',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: `Failed to upload food image: ${err?.message || 'Unexpected error'}` });
+    }
   }
-});
+);
 
 // -----------------------------------------------------------------------------
 // DELIVERY DISTANCE & DYNAMIC CHARGES (₹7 PER KM VIA GOOGLE MAPS ROUTES API)
@@ -9060,7 +9417,9 @@ async function fetchRestaurantOriginFromSupabase(): Promise<{
   const tableName = process.env.SUPABASE_RESTAURANT_TABLE?.trim() || 'restaurants';
   const restaurantIdFilter = process.env.SUPABASE_RESTAURANT_ID?.trim() || '';
 
-  let query = supabase.from(tableName).select('*');
+  let query = supabase
+    .from(tableName)
+    .select('id, name, address, place_id, maps_url, latitude, longitude, is_active');
   if (restaurantIdFilter) {
     query = query.eq('id', restaurantIdFilter);
   }
@@ -9076,7 +9435,7 @@ async function fetchRestaurantOriginFromSupabase(): Promise<{
     };
   }
 
-  const rows = Array.isArray(data) ? data : [];
+  const rows = (Array.isArray(data) ? data : []) as any[];
   const activeRow = rows.find((r: any) => r?.is_active !== false) || rows[0];
   if (!activeRow) {
     return {
@@ -11560,10 +11919,11 @@ async function resolveCustomerForPayment(
     try {
       const cleanEmail = resolved.email?.trim().toLowerCase();
       let custRow: any = null;
+      const custCols = 'id, auth_user_id, full_name, first_name, email, whatsapp_number, phone, date_of_birth, account_status, created_at, updated_at';
       if (resolved.auth_user_id) {
         const { data } = await supabase
           .from('customers')
-          .select('*')
+          .select(custCols)
           .eq('auth_user_id', resolved.auth_user_id)
           .maybeSingle();
         if (data) custRow = data;
@@ -11571,7 +11931,7 @@ async function resolveCustomerForPayment(
       if (!custRow && cleanEmail) {
         const { data } = await supabase
           .from('customers')
-          .select('*')
+          .select(custCols)
           .eq('email', cleanEmail)
           .maybeSingle();
         if (data) custRow = data;
@@ -11614,7 +11974,7 @@ async function resolveCustomerForPayment(
       try {
         const { data: custRow } = await supabase
           .from('customers')
-          .select('*')
+          .select('id, auth_user_id, full_name, first_name, email, whatsapp_number, phone, date_of_birth, account_status, created_at, updated_at')
           .eq('id', candidateId)
           .maybeSingle();
         if (custRow) {
@@ -11680,8 +12040,14 @@ async function resolveAuthoritativeFoodItemsMap(items: any[]): Promise<Map<strin
     if (stillMissing.length > 0) {
       try {
         const [{ data: foodRows }, { data: menuRows }] = await Promise.all([
-          supabase.from('food_items').select('*').in('id', stillMissing),
-          supabase.from('menu_items').select('*').in('id', stillMissing),
+          supabase
+            .from('food_items')
+            .select('id, category_id, category_name, name, description, price, image_url, is_available, is_veg, display_order, created_at, updated_at')
+            .in('id', stillMissing),
+          supabase
+            .from('menu_items')
+            .select('id, name, description, price, image_url, category, available, created_at, updated_at')
+            .in('id', stillMissing),
         ]);
         for (const ci of foodRows || []) {
           const item: FoodItem = {
@@ -11712,8 +12078,8 @@ async function resolveAuthoritativeFoodItemsMap(items: any[]): Promise<Map<strin
               price: Number(mi.price) || 0,
               image_url: sanitizeDishImageUrl(mi.image_url, mi.name, mi.category),
               is_available: mi.available !== undefined ? Boolean(mi.available) : true,
-              is_veg: Boolean(mi.is_veg),
-              display_order: Number(mi.display_order) || 0,
+              is_veg: false,
+              display_order: 0,
               created_at: mi.created_at || new Date().toISOString(),
               updated_at: mi.updated_at || new Date().toISOString(),
             });
@@ -11749,7 +12115,7 @@ async function computeAuthoritativeCouponDiscount(couponCode: unknown, subtotal:
     try {
       const { data } = await supabase
         .from('promo_coupons')
-        .select('*')
+        .select('id, code, offer_type, discount_value, min_order_value, max_discount_cap, valid_days, valid_from, valid_until, status, usage_count, max_uses, description, created_at')
         .eq('code', cleanCode)
         .maybeSingle();
       if (data) {
@@ -11814,7 +12180,7 @@ async function computeAuthoritativeCouponDiscount(couponCode: unknown, subtotal:
     try {
       const { data } = await supabase
         .from('birthday_coupons')
-        .select('*')
+        .select('id, code, status, offer_type, discount_value, min_order_value, min_order_amount, max_discount_cap, max_discount_amount, free_item_name, valid_until')
         .eq('code', cleanCode)
         .maybeSingle();
       if (data && data.status === 'active') {
@@ -12955,6 +13321,9 @@ async function startServer() {
   let activePort = PORT;
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Sri Sathya Sai Mess server running at http://0.0.0.0:${activePort} (${isProductionMode ? 'production' : 'development'})`);
+    if (isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+      ensureFoodImagesBucket().catch(() => {});
+    }
   });
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;

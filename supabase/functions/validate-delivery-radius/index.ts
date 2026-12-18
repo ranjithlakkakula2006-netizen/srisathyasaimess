@@ -118,7 +118,11 @@ Deno.serve(async (req: Request) => {
           auth: { persistSession: false, autoRefreshToken: false },
         });
         const tableName = Deno.env.get('SUPABASE_RESTAURANT_TABLE')?.trim() || 'restaurants';
-        const { data: rows } = await supabase.from(tableName).select('*').limit(5);
+        const restaurantCols =
+          tableName === 'restaurants'
+            ? 'id, name, latitude, longitude, is_active'
+            : 'id, name, latitude, longitude, lat, lng, lon, is_active';
+        const { data: rows } = await supabase.from(tableName).select(restaurantCols).limit(5);
         const activeRow =
           (Array.isArray(rows) ? rows.find((r) => r?.is_active !== false) || rows[0] : null) || null;
         if (activeRow) {

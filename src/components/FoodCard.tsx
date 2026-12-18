@@ -2,7 +2,6 @@ import React, { useRef, useState } from 'react';
 import { Plus, Minus } from 'lucide-react';
 import { FoodItem } from '../types/restaurant';
 import { useCart } from '../context/CartContext';
-import { useLocation } from '../context/LocationContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { getDishFallbackImage, PLACEHOLDER_IMAGE, resolveFoodImageUrl } from '../utils/imageUrl';
 import { triggerFlyToCartAnimation } from '../utils/flyToCart';
@@ -13,9 +12,7 @@ interface FoodCardProps {
 
 export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
   const { cart, addToCart, decrementQuantity } = useCart();
-  const { canOrder, isLocationEnabled, t, notifyOrderBlocked } = useLocation();
   const { isClosedToday } = useRestaurantStatus();
-  const blockedTooltip = isLocationEnabled ? t.outsideRadiusShort : t.turnOnToOrder;
 
   const fallbackSrc = getDishFallbackImage(item.name, item.category_name);
   const initialSrc = resolveFoodImageUrl(item.image_url, item.name, item.category_name);
@@ -50,7 +47,7 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
   const imageContainerRef = useRef<HTMLDivElement>(null);
 
   const handleAddToCartWithFly = () => {
-    if (!canOrder || !item.is_available || isClosedToday) return;
+    if (!item.is_available || isClosedToday) return;
     triggerFlyToCartAnimation({
       sourceEl: imageContainerRef.current,
       imageUrl: currentSrc,
@@ -162,46 +159,24 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
               <span className="text-[11px] sm:text-xs font-bold px-1 sm:px-1.5 tabular-nums min-w-[1.2rem] sm:min-w-[1.5rem] text-center text-[#F4D9A0]">
                 {quantity}
               </span>
-              <span
-                onClick={!canOrder ? () => notifyOrderBlocked(true) : undefined}
-                title={!canOrder ? blockedTooltip : undefined}
-                className={!canOrder ? 'inline-flex cursor-not-allowed' : 'inline-flex'}
+              <button
+                onClick={handleAddToCartWithFly}
+                className="transition-colors h-7 w-7 sm:h-8 sm:w-8 flex items-center justify-center rounded-md hover:text-[#F4D9A0] cursor-pointer active:bg-[#3F3021]"
+                aria-label="Increase quantity"
+                title="Increase quantity"
               >
-                <button
-                  onClick={handleAddToCartWithFly}
-                  disabled={!canOrder}
-                  className={`transition-colors h-7 w-7 sm:h-8 sm:w-8 flex items-center justify-center rounded-md ${
-                    !canOrder
-                      ? 'opacity-45 cursor-not-allowed pointer-events-none'
-                      : 'hover:text-[#F4D9A0] cursor-pointer active:bg-[#3F3021]'
-                  }`}
-                  aria-label="Increase quantity"
-                  title={!canOrder ? blockedTooltip : 'Increase quantity'}
-                >
-                  <Plus className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                </button>
-              </span>
+                <Plus className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+              </button>
             </div>
           ) : (
-            <span
-              onClick={!canOrder ? () => notifyOrderBlocked(true) : undefined}
-              title={!canOrder ? blockedTooltip : undefined}
-              className={!canOrder ? 'inline-flex cursor-not-allowed shrink-0' : 'inline-flex shrink-0'}
+            <button
+              type="button"
+              onClick={handleAddToCartWithFly}
+              className="min-h-[34px] sm:min-h-[38px] px-3 sm:px-4 py-1.5 sm:py-2 font-bold text-[11px] sm:text-xs rounded-lg sm:rounded-xl transition-all shadow-xs flex items-center justify-center whitespace-nowrap shrink-0 bg-[#C8792C] hover:bg-[#B46A21] active:scale-95 text-white cursor-pointer"
+              title={`Order ${item.name}`}
             >
-              <button
-                type="button"
-                disabled={!canOrder}
-                onClick={handleAddToCartWithFly}
-                className={`min-h-[34px] sm:min-h-[38px] px-3 sm:px-4 py-1.5 sm:py-2 font-bold text-[11px] sm:text-xs rounded-lg sm:rounded-xl transition-all shadow-xs flex items-center justify-center whitespace-nowrap shrink-0 ${
-                  !canOrder
-                    ? 'bg-stone-200 text-stone-500 border border-stone-300 cursor-not-allowed pointer-events-none opacity-75'
-                    : 'bg-[#C8792C] hover:bg-[#B46A21] active:scale-95 text-white cursor-pointer'
-                }`}
-                title={!canOrder ? blockedTooltip : `Order ${item.name}`}
-              >
-                <span>Order</span>
-              </button>
-            </span>
+              <span>Order</span>
+            </button>
           )
         ) : (
           <span className="min-h-[34px] sm:min-h-[38px] px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 font-bold text-[11px] sm:text-xs flex items-center justify-center whitespace-nowrap shrink-0">

@@ -177,7 +177,11 @@ Deno.serve(async (req: Request) => {
             ? payload.restaurant_id.trim()
             : Deno.env.get('SUPABASE_RESTAURANT_ID')?.trim() || '';
 
-        let query = supabase.from(tableName).select('*');
+        const restaurantCols =
+          tableName === 'restaurants'
+            ? 'id, name, address, maps_url, latitude, longitude, is_active'
+            : 'id, name, address, maps_url, latitude, longitude, lat, lng, lon, restaurant_latitude, restaurant_longitude, is_active';
+        let query = supabase.from(tableName).select(restaurantCols);
         if (requestedRestaurantId) {
           query = query.eq('id', requestedRestaurantId);
         }

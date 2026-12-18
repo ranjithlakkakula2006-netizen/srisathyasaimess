@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useCustomerAuth } from '../context/CustomerAuthContext';
 import { useCart } from '../context/CartContext';
-import { useLocation } from '../context/LocationContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { getCustomerSupabaseClient } from '../lib/supabaseClient';
 import { isSyntheticPhoneEmail, validateDateOfBirth, validateFirstName, validatePhone10Digits } from '../utils/validation';
@@ -9,9 +8,19 @@ import { Order, OrderReview } from '../types/restaurant';
 import {
   applyServerOrderStatusOverrides,
   createReview,
+  getSafeOrderSelectClause,
   loadReviews,
   normalizeOrderRecord,
 } from '../services/supabaseService';
+import {
+  SavedAddressLabel,
+  SavedCustomerAddress,
+  deleteSavedAddress,
+  loadSavedAddresses,
+  saveCustomerAddress,
+  saveLastOrderSummary,
+  setDefaultSavedAddress,
+} from '../utils/customerShortcuts';
 import { handleImgError } from '../utils/imageUrl';
 import {
   X,
@@ -38,6 +47,11 @@ import {
   MessageSquare,
   CheckCircle2,
   Loader2,
+  Home,
+  Briefcase,
+  Bookmark,
+  Trash2,
+  Plus,
 } from 'lucide-react';
 
 interface CustomerAccountModalProps {
@@ -69,11 +83,24 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   } = useCustomerAuth();
 
   const { reorderItems } = useCart();
-  const { canOrder, notifyOrderBlocked } = useLocation();
   useRestaurantStatus();
+
+  const addressScope =
+    customer?.id || customer?.phone || customer?.whatsapp_number || 'guest';
+  const [savedAddresses, setSavedAddresses] = useState<SavedCustomerAddress[]>(() =>
+    loadSavedAddresses(addressScope)
+  );
+  const [isAddingAddress, setIsAddingAddress] = useState(false);
+  const [newAddressLabel, setNewAddressLabel] = useState<SavedAddressLabel>('Home');
+  const [newAddressText, setNewAddressText] = useState('');
+  const [addressFeedback, setAddressFeedback] = useState<string | null>(null);
 
   const [orders, setOrders] = useState<Order[]>([]);
   const [loadingOrders, setLoadingOrders] = useState(false);
+  const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
+  const [hasMoreOrders, setHasMoreOrders] = useState(false);
+  const [ordersOffset, setOrdersOffset] = useState(0);
+  const CUSTOMER_ORDERS_PAGE_SIZE = 15;
   const [orderError, setOrderError] = useState<string | null>(null);
   const [copiedCoupon, setCopiedCoupon] = useState(false);
   const [reorderedId, setReorderedId] = useState<string | null>(null);
@@ -106,16 +133,25 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     setEditDobValue(customer?.date_of_birth || '');
   }, [customer?.phone, customer?.whatsapp_number, customer?.full_name, customer?.date_of_birth]);
 
-  const fetchCustomerOrders = async (silent = false) => {
+  useEffect(() => {
+    if (isAccountModalOpen) {
+      setSavedAddresses(loadSavedAddresses(addressScope));
+    }
+  }, [isAccountModalOpen, addressScope]);
+
+  const fetchCustomerOrders = async (silent = false, appendOffset = 0) => {
     if (!customer) return;
-    if (!silent) {
+    const isAppend = appendOffset > 0;
+    if (isAppend) {
+      setLoadingMoreOrders(true);
+    } else if (!silent) {
       setLoadingOrders(true);
       setOrderError(null);
     }
     try {
       const supabase = await getCustomerSupabaseClient();
       if (!supabase) {
-        if (!silent) setOrders([]);
+        if (!silent && !isAppend) setOrders([]);
         return;
       }
 
@@ -123,6 +159,11 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
       const email = (customer.email || '').trim().toLowerCase();
 
       const mergedById = new Map<string, Order>();
+      if (isAppend) {
+        for (const existingOrder of orders) {
+          if (existingOrder?.id) mergedById.set(existingOrder.id, existingOrder);
+        }
+      }
       const mergeRows = (rows: any[]) => {
         for (const raw of rows || []) {
           const norm = normalizeOrderRecord(raw);
@@ -144,6 +185,12 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         }
       };
 
+      const from = isAppend ? appendOffset : 0;
+      const to = from + CUSTOMER_ORDERS_PAGE_SIZE - 1;
+      let pageRowCount = 0;
+      let totalExactCount: number | null = null;
+      let primarySucceeded = false;
+
       const { data: sessionData } = await supabase.auth.getSession();
       if (sessionData?.session?.user) {
         const filters = [
@@ -154,45 +201,57 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         if (email) filters.push(`customer_email.ilike.${email}`);
         if (phone.length === 10) filters.push(`customer_phone.ilike.%${phone}%`);
 
-        const { data, error } = await supabase
+        const { data, count, error } = await supabase
           .from('orders')
-          .select('*, items:order_items(*)')
+          .select(getSafeOrderSelectClause(true), { count: 'exact' })
           .or(filters.join(','))
           .order('created_at', { ascending: false })
-          .limit(50);
+          .range(from, to);
 
         if (!error) {
+          primarySucceeded = true;
+          pageRowCount = (data || []).length;
+          if (typeof count === 'number') totalExactCount = count;
           mergeRows(data || []);
         } else {
           const fallbackFilters: string[] = [];
           if (email) fallbackFilters.push(`customer_email.ilike.${email}`);
           if (phone.length === 10) fallbackFilters.push(`customer_phone.ilike.%${phone}%`);
           if (fallbackFilters.length > 0) {
-            const { data: fbData } = await supabase
+            const { data: fbData, count: fbCount } = await supabase
               .from('orders')
-              .select('*, items:order_items(*)')
+              .select(getSafeOrderSelectClause(true), { count: 'exact' })
               .or(fallbackFilters.join(','))
               .order('created_at', { ascending: false })
-              .limit(50);
-            if (fbData) mergeRows(fbData);
+              .range(from, to);
+            if (fbData) {
+              primarySucceeded = true;
+              pageRowCount = fbData.length;
+              if (typeof fbCount === 'number') totalExactCount = fbCount;
+              mergeRows(fbData);
+            }
           }
         }
       }
 
-      if (phone.length === 10) {
+      if (!isAppend && phone.length === 10 && (!primarySucceeded || pageRowCount === 0)) {
         const { data: rpcData, error: rpcErr } = await supabase.rpc('lookup_orders_by_query', {
           p_query: phone,
         });
         if (!rpcErr && Array.isArray(rpcData)) {
-          mergeRows(rpcData);
+          mergeRows(rpcData.slice(0, CUSTOMER_ORDERS_PAGE_SIZE));
         } else if (!sessionData?.session?.user) {
-          const { data } = await supabase
+          const { data, count } = await supabase
             .from('orders')
-            .select('*, items:order_items(*)')
+            .select(getSafeOrderSelectClause(true), { count: 'exact' })
             .ilike('customer_phone', `%${phone}%`)
             .order('created_at', { ascending: false })
-            .limit(50);
-          if (data) mergeRows(data);
+            .range(from, to);
+          if (data) {
+            pageRowCount = data.length;
+            if (typeof count === 'number') totalExactCount = count;
+            mergeRows(data);
+          }
         }
       }
 
@@ -201,12 +260,26 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
       );
       const mergedWithLive = await applyServerOrderStatusOverrides(sorted);
       setOrders(mergedWithLive);
+      const latestReorderable = mergedWithLive.find(
+        (o) => o.order_status !== 'cancelled' && Array.isArray(o.items) && o.items.length > 0
+      );
+      if (latestReorderable) {
+        saveLastOrderSummary(latestReorderable, addressScope);
+      }
+      const nextOffset = from + pageRowCount;
+      setOrdersOffset(nextOffset);
+      if (totalExactCount !== null) {
+        setHasMoreOrders(nextOffset < totalExactCount);
+      } else {
+        setHasMoreOrders(pageRowCount >= CUSTOMER_ORDERS_PAGE_SIZE);
+      }
     } catch (e: any) {
-      if (!silent) {
+      if (!silent && !isAppend) {
         setOrderError(e?.message || 'Unable to load past orders.');
       }
     } finally {
-      if (!silent) setLoadingOrders(false);
+      if (isAppend) setLoadingMoreOrders(false);
+      else if (!silent) setLoadingOrders(false);
     }
   };
 
@@ -215,8 +288,16 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
 
     let isMounted = true;
     let realtimeChannel: any = null;
+    let lastRefreshAt = 0;
 
-    fetchCustomerOrders(false);
+    const throttledFetch = (silent: boolean, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastRefreshAt < 15000) return;
+      lastRefreshAt = now;
+      if (isMounted) fetchCustomerOrders(silent, 0);
+    };
+
+    throttledFetch(false, true);
 
     getCustomerSupabaseClient()
       .then((client) => {
@@ -227,24 +308,20 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
             'postgres_changes',
             { event: '*', schema: 'public', table: 'orders' },
             () => {
-              if (isMounted) fetchCustomerOrders(true);
+              throttledFetch(true, true);
             }
           )
           .subscribe();
       })
       .catch(() => {});
 
-    const pollTimer = setInterval(() => {
-      if (isMounted) fetchCustomerOrders(true);
-    }, 4000);
-
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && isMounted) {
-        fetchCustomerOrders(true);
+      if (document.visibilityState === 'visible') {
+        throttledFetch(true, false);
       }
     };
     const handleStatusEvent = () => {
-      if (isMounted) fetchCustomerOrders(true);
+      throttledFetch(true, true);
     };
     window.addEventListener('focus', handleVisibility);
     document.addEventListener('visibilitychange', handleVisibility);
@@ -252,7 +329,6 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
 
     return () => {
       isMounted = false;
-      clearInterval(pollTimer);
       window.removeEventListener('focus', handleVisibility);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('sai_mess_order_status_updated', handleStatusEvent);
@@ -403,19 +479,38 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
 
   const handleReorder = (order: Order) => {
     if (!order.items || order.items.length === 0) return;
-    if (!canOrder) {
-      notifyOrderBlocked(true);
-      return;
-    }
     setReorderedId(order.id);
     const reorderPayload = order.items.map((i) => ({
       food_item_id: i.food_item_id,
       item_name: i.item_name,
       unit_price: i.unit_price,
       quantity: i.quantity,
+      category_name: i.category_name,
     }));
     reorderItems(reorderPayload);
     closeAccountModal();
+  };
+
+  const handleSaveNewAddress = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newAddressText.trim();
+    if (trimmed.length < 4) {
+      setAddressFeedback('Please enter a complete delivery address.');
+      return;
+    }
+    const updated = saveCustomerAddress(
+      {
+        label: newAddressLabel,
+        address: trimmed,
+        isDefault: savedAddresses.length === 0,
+      },
+      addressScope
+    );
+    setSavedAddresses(updated);
+    setNewAddressText('');
+    setIsAddingAddress(false);
+    setAddressFeedback('Address saved for fast checkout!');
+    setTimeout(() => setAddressFeedback(null), 2500);
   };
 
   const handleSavePhone = async (e: React.FormEvent) => {
@@ -1057,6 +1152,138 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                 </div>
               </div>
 
+              {/* Saved Customer Delivery Addresses */}
+              <div className="bg-white rounded-2xl border border-stone-200 shadow-sm p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h4 className="font-serif text-base font-bold text-stone-900 flex items-center gap-2">
+                      <MapPin className="w-4 h-4 text-amber-700" />
+                      <span>Saved Delivery Addresses</span>
+                    </h4>
+                    <p className="text-[11px] text-stone-500">
+                      Select any saved address in 1 tap during checkout.
+                    </p>
+                  </div>
+                  {!isAddingAddress && (
+                    <button
+                      type="button"
+                      onClick={() => setIsAddingAddress(true)}
+                      className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Address</span>
+                    </button>
+                  )}
+                </div>
+
+                {addressFeedback && (
+                  <p className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+                    {addressFeedback}
+                  </p>
+                )}
+
+                {isAddingAddress && (
+                  <form onSubmit={handleSaveNewAddress} className="p-3 bg-stone-50 rounded-xl border border-stone-200 space-y-2.5">
+                    <div className="flex items-center gap-1.5">
+                      {(['Home', 'Work', 'Other'] as const).map((lbl) => (
+                        <button
+                          key={lbl}
+                          type="button"
+                          onClick={() => setNewAddressLabel(lbl)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
+                            newAddressLabel === lbl
+                              ? 'bg-[#5B4632] text-[#F4D9A0]'
+                              : 'bg-white border border-stone-300 text-stone-700'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      rows={2}
+                      required
+                      value={newAddressText}
+                      onChange={(e) => setNewAddressText(e.target.value)}
+                      placeholder="Door/Flat No., Street, Village/Colony, Landmark, PIN..."
+                      className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs text-stone-900 focus:outline-none focus:border-amber-600"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsAddingAddress(false)}
+                        className="px-3 py-1.5 text-xs text-stone-600 hover:text-stone-900 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-3.5 py-1.5 bg-[#C8792C] hover:bg-[#B46A21] text-white text-xs font-bold rounded-lg cursor-pointer"
+                      >
+                        Save Address
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {savedAddresses.length === 0 ? (
+                  <p className="text-xs text-stone-500 py-2">
+                    No saved addresses yet. Add one above or place an order to save it automatically.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {savedAddresses.map((addr) => {
+                      const LabelIcon =
+                        addr.label === 'Work'
+                          ? Briefcase
+                          : addr.label === 'Other'
+                          ? Bookmark
+                          : Home;
+                      return (
+                        <div
+                          key={addr.id}
+                          className="p-3 bg-stone-50 rounded-xl border border-stone-200 flex items-start justify-between gap-3"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <span className="inline-flex items-center gap-1 text-xs font-bold text-stone-800">
+                                <LabelIcon className="w-3.5 h-3.5 text-amber-700" />
+                                {addr.label}
+                              </span>
+                              {addr.isDefault && (
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                  Default
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-stone-600 break-words">{addr.address}</p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!addr.isDefault && (
+                              <button
+                                type="button"
+                                onClick={() => setSavedAddresses(setDefaultSavedAddress(addr.id, addressScope))}
+                                className="px-2 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md cursor-pointer"
+                              >
+                                Set Default
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSavedAddresses(deleteSavedAddress(addr.id, addressScope))}
+                              aria-label="Delete saved address"
+                              className="p-1.5 text-stone-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               {/* Quick Actions */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
@@ -1548,6 +1775,18 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                       </div>
                     );
                   })}
+                  {hasMoreOrders && (
+                    <div className="pt-2 text-center">
+                      <button
+                        type="button"
+                        disabled={loadingMoreOrders}
+                        onClick={() => fetchCustomerOrders(false, ordersOffset)}
+                        className="px-4 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs font-semibold text-amber-900 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {loadingMoreOrders ? 'Loading older orders...' : 'Load Older Orders'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

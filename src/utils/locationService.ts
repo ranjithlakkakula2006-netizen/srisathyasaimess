@@ -387,7 +387,7 @@ export async function saveCustomerLocationToDatabase(params: {
     const { data, error } = await supabase
       .from('customer_locations')
       .upsert([row], { onConflict: 'id' })
-      .select()
+      .select('id, customer_id, customer_name, mobile_number, latitude, longitude, delivery_address, gps_accuracy, location_updated_at')
       .maybeSingle();
 
     if (error) {

@@ -10,6 +10,7 @@ import { CartDrawer } from './components/CartDrawer';
 import { CheckoutModal } from './components/CheckoutModal';
 import { OrderSuccessModal } from './components/OrderSuccessModal';
 import { SingleAdminAuthPage } from './components/SingleAdminAuthPage';
+import { AdminResetPasswordPage } from './components/AdminResetPasswordPage';
 import { AdminDashboard } from './components/AdminDashboard';
 import { CustomerReviewsSection } from './components/CustomerReviewsSection';
 import { CustomerReviewModal } from './components/CustomerReviewModal';
@@ -21,7 +22,7 @@ import { CustomerAccountModal } from './components/CustomerAccountModal';
 import { MandatoryLocationModal } from './components/MandatoryLocationModal';
 import { LocationGate } from './components/LocationGate';
 import { LocationPermissionModal } from './components/LocationPermissionModal';
-import { LocationProvider, useLocation } from './context/LocationContext';
+import { LocationProvider } from './context/LocationContext';
 import { FloatingBottomCartBar } from './components/FloatingBottomCartBar';
 import { FlyToCartOverlay } from './components/FlyToCartOverlay';
 import { Footer } from './components/Footer';
@@ -34,20 +35,21 @@ import {
 } from './services/supabaseService';
 import { X, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { initHumanSmoothScroll } from './utils/smoothScroll';
+import {
+  LastOrderSummary,
+  loadLastOrderSummary,
+  saveLastOrderSummary,
+} from './utils/customerShortcuts';
 
 function MainApp() {
   const { isAuthenticated, isPasswordRecoveryMode, clearPasswordRecoveryMode } = useAuth();
-  const {
-    canOrder,
-    notifyOrderBlocked,
-  } = useLocation();
   const {
     isCartOpen,
     setIsCartOpen,
     isLocationModalOpen,
     setIsLocationModalOpen,
-    isLocationVerified,
     syncCartWithMenu,
+    reorderItems,
   } = useCart();
   const { isClosedToday, statusData } = useRestaurantStatus();
   const {
@@ -91,6 +93,10 @@ function MainApp() {
     } catch {}
     return null;
   });
+  const [currentPathname, setCurrentPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+  const [adminLoginNotice, setAdminLoginNotice] = useState<string>('');
   const [isAdminLoginOpen, setIsAdminLoginOpen] = useState(false);
   const [isAdminDashboardOpen, setIsAdminDashboardOpen] = useState(false);
 
@@ -110,71 +116,60 @@ function MainApp() {
   useEffect(() => {
     const cleanupSmoothScroll = initHumanSmoothScroll();
     const handleQuotaExceeded = () => setIsMapsQuotaExceeded(true);
+    const handlePopState = () => {
+      setCurrentPathname(window.location.pathname || '/');
+    };
     window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    window.addEventListener('popstate', handlePopState);
     return () => {
       cleanupSmoothScroll();
       window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+      window.removeEventListener('popstate', handlePopState);
     };
   }, []);
 
+  const customerShortcutScope = customer?.id || customer?.phone || customer?.whatsapp_number || 'guest';
+  const [lastOrderShortcut, setLastOrderShortcut] = useState<LastOrderSummary | null>(() =>
+    loadLastOrderSummary(customerShortcutScope)
+  );
+
   useEffect(() => {
-    if (!isLocationVerified || !canOrder) {
-      setIsCheckoutOpen(false);
-    }
-    if (!canOrder && isCartOpen) {
-      setIsCartOpen(false);
-    }
-  }, [isLocationVerified, canOrder, isCartOpen, setIsCartOpen]);
+    setLastOrderShortcut(loadLastOrderSummary(customerShortcutScope));
+  }, [customerShortcutScope]);
 
-  // Guard /cart, /checkout, #cart, #checkout navigation when location is not enabled
-  useEffect(() => {
-    const enforceLocationOnOrderRoutes = () => {
-      const path = window.location.pathname.toLowerCase();
-      const hash = window.location.hash.toLowerCase();
-      const isOrderRoute =
-        path === '/cart' ||
-        path === '/checkout' ||
-        hash === '#cart' ||
-        hash === '#checkout';
-
-      if (isOrderRoute && !canOrder) {
-        setIsCartOpen(false);
-        setIsCheckoutOpen(false);
-        window.history.replaceState(null, '', '/#menu');
-        const menuEl = document.getElementById('menu');
-        if (menuEl) menuEl.scrollIntoView({ behavior: 'smooth' });
-        notifyOrderBlocked(true);
-      }
-    };
-
-    enforceLocationOnOrderRoutes();
-    window.addEventListener('hashchange', enforceLocationOnOrderRoutes);
-    window.addEventListener('popstate', enforceLocationOnOrderRoutes);
-    return () => {
-      window.removeEventListener('hashchange', enforceLocationOnOrderRoutes);
-      window.removeEventListener('popstate', enforceLocationOnOrderRoutes);
-    };
-  }, [canOrder, notifyOrderBlocked, setIsCartOpen]);
+  const handleRepeatLastOrder = React.useCallback(
+    (summary: LastOrderSummary) => {
+      if (!summary?.items?.length || isClosedToday) return;
+      const mapped = summary.items.map((it) => {
+        const liveMatch = foodItems.find(
+          (f) =>
+            f.id === it.food_item_id ||
+            f.name.trim().toLowerCase() === it.item_name.trim().toLowerCase()
+        );
+        return {
+          food_item_id: liveMatch?.id || it.food_item_id,
+          item_name: liveMatch?.name || it.item_name,
+          unit_price: liveMatch ? liveMatch.price : it.unit_price,
+          quantity: it.quantity,
+          image_url: liveMatch?.image_url,
+          category_name: liveMatch?.category_name || it.category_name,
+          is_veg: liveMatch?.is_veg,
+          is_available: liveMatch ? liveMatch.is_available !== false : true,
+        };
+      });
+      const availableItems = mapped.filter((m) => m.is_available !== false);
+      reorderItems(availableItems.length > 0 ? availableItems : mapped);
+    },
+    [foodItems, isClosedToday, reorderItems]
+  );
 
   const handleGuardedOpenCart = React.useCallback(() => {
-    if (!canOrder) {
-      notifyOrderBlocked(true);
-      const menuEl = document.getElementById('menu');
-      if (menuEl) menuEl.scrollIntoView({ behavior: 'smooth' });
-      return;
-    }
     setIsCartOpen(true);
-  }, [canOrder, notifyOrderBlocked, setIsCartOpen]);
+  }, [setIsCartOpen]);
 
   const handleGuardedProceedToCheckout = React.useCallback(() => {
-    if (!canOrder) {
-      setIsCartOpen(false);
-      setIsCheckoutOpen(false);
-      notifyOrderBlocked(true);
-      return;
-    }
     setIsCheckoutOpen(true);
-  }, [canOrder, notifyOrderBlocked, setIsCartOpen]);
+  }, []);
 
   const syncActiveTrackedOrder = React.useCallback((order: Order | null) => {
     if (order && order.order_number) {
@@ -185,13 +180,17 @@ function MainApp() {
       try {
         localStorage.setItem('sai_mess_active_tracked_order', JSON.stringify(order));
       } catch {}
+      const savedSummary = saveLastOrderSummary(order, customerShortcutScope);
+      if (savedSummary) {
+        setLastOrderShortcut(savedSummary);
+      }
     } else {
       setActiveTrackedOrder(null);
       try {
         localStorage.removeItem('sai_mess_active_tracked_order');
       } catch {}
     }
-  }, []);
+  }, [customerShortcutScope]);
 
   // Auto-discover latest active order for returning/logged-in customers if none is cached locally
   useEffect(() => {
@@ -234,7 +233,11 @@ function MainApp() {
     let isMounted = true;
     let realtimeChannel: any = null;
 
-    const refreshActiveOrder = async () => {
+    let lastActiveRefreshAt = 0;
+    const refreshActiveOrder = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastActiveRefreshAt < 15000) return;
+      lastActiveRefreshAt = now;
       try {
         const fresh = await fetchLiveOrderByNumberOrId(
           activeTrackedOrder.order_number,
@@ -246,7 +249,7 @@ function MainApp() {
       } catch {}
     };
 
-    refreshActiveOrder();
+    refreshActiveOrder(true);
 
     import('./lib/supabaseClient')
       .then(async ({ getCustomerSupabaseClient }) => {
@@ -269,7 +272,7 @@ function MainApp() {
                 payload.new.id === activeTrackedOrder.id ||
                 payload.new.order_number === activeTrackedOrder.order_number;
               if (matchesOrder) {
-                refreshActiveOrder();
+                refreshActiveOrder(true);
               }
             }
           )
@@ -277,26 +280,22 @@ function MainApp() {
       })
       .catch(() => {});
 
-    const isTerminal =
-      activeTrackedOrder.order_status === 'delivered' ||
-      activeTrackedOrder.order_status === 'cancelled';
-    const timer = !isTerminal ? setInterval(refreshActiveOrder, 4000) : null;
-
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        refreshActiveOrder();
+        refreshActiveOrder(false);
       }
     };
-    window.addEventListener('focus', refreshActiveOrder);
+    const handleFocus = () => refreshActiveOrder(false);
+    const handleStatusEvent = () => refreshActiveOrder(true);
+    window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('sai_mess_order_status_updated', refreshActiveOrder);
+    window.addEventListener('sai_mess_order_status_updated', handleStatusEvent);
 
     return () => {
       isMounted = false;
-      if (timer) clearInterval(timer);
-      window.removeEventListener('focus', refreshActiveOrder);
+      window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('sai_mess_order_status_updated', refreshActiveOrder);
+      window.removeEventListener('sai_mess_order_status_updated', handleStatusEvent);
       if (realtimeChannel) {
         import('./lib/supabaseClient')
           .then(async ({ getCustomerSupabaseClient }) => {
@@ -313,11 +312,11 @@ function MainApp() {
     syncActiveTrackedOrder,
   ]);
 
-  // Fetch Menu from Supabase database (coalesced & burst-throttled)
+  // Fetch Menu from Supabase database (uses 10-min cache + Realtime invalidation)
   const lastMenuFetchAtRef = React.useRef<number>(0);
   const fetchMenuData = async (forceRefresh = false) => {
     const now = Date.now();
-    if (!forceRefresh && now - lastMenuFetchAtRef.current < 4000) {
+    if (!forceRefresh && now - lastMenuFetchAtRef.current < 120000) {
       return;
     }
     lastMenuFetchAtRef.current = now;
@@ -344,9 +343,9 @@ function MainApp() {
   // Check for one-time admin setup or recovery mode in URL
   const [allowAdminSetup, setAllowAdminSetup] = useState(false);
 
-  // Initial fetch and automatic instant real-time synchronization via Supabase Realtime
+  // Initial fetch (cached) and automatic instant real-time synchronization via Supabase Realtime
   useEffect(() => {
-    fetchMenuData(true);
+    fetchMenuData(false);
 
     const handleMenuEvent = () => {
       fetchMenuData(true);
@@ -373,35 +372,33 @@ function MainApp() {
               fetchMenuData(true);
             }
           )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'food_categories' },
+            () => {
+              fetchMenuData(true);
+            }
+          )
           .subscribe();
       });
     } catch (e) {
       console.warn('Supabase realtime subscription note:', e);
     }
 
-    const handleFocus = () => {
-      if (document.visibilityState === 'visible') {
-        fetchMenuData(false);
-      }
-    };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         fetchMenuData(false);
       }
     };
-    window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    // Staggered 60-75s safety poll (Supabase Realtime delivers live updates instantly)
-    const jitteredIntervalMs = 60000 + Math.floor(Math.random() * 15000);
-    const pollInterval = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      fetchMenuData(false);
-    }, jitteredIntervalMs);
 
     const urlParams = new URLSearchParams(window.location.search);
 
-    if (isPasswordRecoveryMode && !isAdminDashboardOpen) {
+    const isOnResetRoute =
+      window.location.pathname === '/reset-password' ||
+      window.location.pathname.startsWith('/reset-password/');
+
+    if (isPasswordRecoveryMode && !isAdminDashboardOpen && !isOnResetRoute) {
       setAllowAdminSetup(false);
       setIsAdminLoginOpen(true);
     }
@@ -418,9 +415,7 @@ function MainApp() {
 
     return () => {
       window.removeEventListener('sai_mess_menu_updated', handleMenuEvent);
-      window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      clearInterval(pollInterval);
       if (supabaseChannel) {
         try {
           supabaseChannel.unsubscribe();
@@ -437,6 +432,7 @@ function MainApp() {
       setIsAdminDashboardOpen(true);
     } else {
       setAllowAdminSetup(false);
+      setAdminLoginNotice('');
       setIsAdminLoginOpen(true);
     }
   };
@@ -467,7 +463,35 @@ function MainApp() {
     }, 60);
   };
 
-  const isOwnerAdminActive = isAdminLoginOpen || isAdminDashboardOpen;
+  const isResetPasswordRoute =
+    currentPathname === '/reset-password' || currentPathname.startsWith('/reset-password/');
+  const isOwnerAdminActive = isAdminLoginOpen || isAdminDashboardOpen || isResetPasswordRoute;
+
+  if (isResetPasswordRoute) {
+    return (
+      <AdminResetPasswordPage
+        onGoToAdminLogin={(postResetNotice) => {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState(null, '', '/');
+          }
+          setCurrentPathname('/');
+          setAllowAdminSetup(false);
+          setIsAdminDashboardOpen(false);
+          setAdminLoginNotice(postResetNotice || '');
+          setIsAdminLoginOpen(true);
+        }}
+        onReturnHome={() => {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState(null, '', '/');
+          }
+          setCurrentPathname('/');
+          setIsAdminLoginOpen(false);
+          setIsAdminDashboardOpen(false);
+          setAdminLoginNotice('');
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-artisanal-kitchen text-stone-900 flex flex-col font-sans overflow-x-clip w-full">
@@ -489,9 +513,8 @@ function MainApp() {
       )}
 
       <LocationGate isBypassed={isOwnerAdminActive} onOpenAdmin={handleOpenAdmin} />
-      {canOrder && <LocationPermissionModal />}
+      <LocationPermissionModal />
 
-      {canOrder && (
       <div className="flex flex-col flex-1">
         <Navbar
           onOpenCart={handleGuardedOpenCart}
@@ -615,6 +638,8 @@ function MainApp() {
             vegFilter={menuVegFilter}
             onVegFilterChange={setMenuVegFilter}
             isLoading={isLoadingMenu}
+            lastOrder={lastOrderShortcut}
+            onRepeatLastOrder={handleRepeatLastOrder}
           />
 
           {/* Customer Reviews & Feedback Section */}
@@ -639,7 +664,7 @@ function MainApp() {
 
         {/* Cart Drawer */}
         <CartDrawer
-          isOpen={isCartOpen && canOrder}
+          isOpen={isCartOpen}
           onClose={() => setIsCartOpen(false)}
           onProceedToCheckout={handleGuardedProceedToCheckout}
         />
@@ -746,21 +771,23 @@ function MainApp() {
         {/* Global Fly-to-Add-Button Dish Animation Overlay */}
         <FlyToCartOverlay />
       </div>
-      )}
 
       {/* Single Admin Login Page (Admin-only sign in; setup/change/recovery support) */}
       <SingleAdminAuthPage
         isOpen={isAdminLoginOpen}
         allowSetup={allowAdminSetup}
         isRecoveryMode={isPasswordRecoveryMode}
+        initialNotice={adminLoginNotice}
         onClose={() => {
           setIsAdminLoginOpen(false);
           setAllowAdminSetup(false);
+          setAdminLoginNotice('');
           clearPasswordRecoveryMode();
         }}
         onLoginSuccess={() => {
           setIsAdminLoginOpen(false);
           setAllowAdminSetup(false);
+          setAdminLoginNotice('');
           clearPasswordRecoveryMode();
           setIsAdminDashboardOpen(true);
         }}

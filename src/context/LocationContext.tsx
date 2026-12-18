@@ -419,13 +419,12 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, []);
 
-  const refreshDeliveryConfig = useCallback(async () => {
+  const refreshDeliveryConfig = useCallback(async (forceRefresh = false) => {
     try {
-      if (!supabase) return;
-      const [{ data: restData }, { data: priceData }] = await Promise.all([
-        supabase.from('restaurants').select('*').limit(1).maybeSingle(),
-        supabase.from('delivery_pricing_config').select('*').eq('id', 'default').maybeSingle(),
-      ]);
+      const { loadRestaurantAndPricingConfig } = await import('../services/supabaseService');
+      const { restaurant: restData, pricingConfig: priceData } = await loadRestaurantAndPricingConfig({
+        forceRefresh,
+      });
 
       if (restData) {
         const rLat = Number(restData.latitude);
@@ -457,9 +456,12 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // Load restaurant coordinates & delivery config on mount and whenever Admin updates delivery settings
   useEffect(() => {
-    refreshDeliveryConfig();
+    refreshDeliveryConfig(false);
     const handleConfigUpdate = () => {
-      refreshDeliveryConfig();
+      import('../services/supabaseService').then(({ invalidateRestaurantConfigCache }) => {
+        invalidateRestaurantConfigCache();
+        refreshDeliveryConfig(true);
+      });
     };
     window.addEventListener('sai_mess_delivery_config_updated', handleConfigUpdate);
     return () => {

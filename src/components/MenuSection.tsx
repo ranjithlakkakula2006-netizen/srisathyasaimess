@@ -1,9 +1,10 @@
 import React, { useMemo } from 'react';
-import { Search, AlertCircle } from 'lucide-react';
+import { Search, AlertCircle, RotateCcw } from 'lucide-react';
 import { FoodCategory, FoodItem } from '../types/restaurant';
 import { FoodCard } from './FoodCard';
 import { ScrollReveal } from './ScrollReveal';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
+import { LastOrderSummary } from '../utils/customerShortcuts';
 
 interface MenuSectionProps {
   categories: FoodCategory[];
@@ -15,6 +16,8 @@ interface MenuSectionProps {
   vegFilter: 'all' | 'veg' | 'non-veg';
   onVegFilterChange: (filter: 'all' | 'veg' | 'non-veg') => void;
   isLoading: boolean;
+  lastOrder?: LastOrderSummary | null;
+  onRepeatLastOrder?: (order: LastOrderSummary) => void;
 }
 
 export const MenuSection: React.FC<MenuSectionProps> = ({
@@ -27,6 +30,8 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
   vegFilter,
   onVegFilterChange: setVegFilter,
   isLoading,
+  lastOrder = null,
+  onRepeatLastOrder,
 }) => {
   const { isClosedToday } = useRestaurantStatus();
 
@@ -98,6 +103,40 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
             <div className="shrink-0 bg-white border border-amber-300 rounded-lg px-3.5 py-2 text-xs font-bold text-amber-900 shadow-2xs">
               Ordering Paused for Today
             </div>
+          </div>
+        )}
+
+        {/* One-Tap Repeat Last Order Bar */}
+        {!isClosedToday && lastOrder && lastOrder.items.length > 0 && onRepeatLastOrder && (
+          <div className="bg-white border border-[#DFCFC0] rounded-xl p-3.5 sm:px-5 sm:py-3.5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-[#C8792C]">
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                <span>Order Again</span>
+                <span className="text-stone-400 font-mono font-semibold">
+                  #{lastOrder.order_number}
+                </span>
+              </div>
+              <p className="text-xs sm:text-sm font-semibold text-[#3D2D1F] truncate">
+                {lastOrder.items
+                  .slice(0, 3)
+                  .map((it) => `${it.item_name} ×${it.quantity}`)
+                  .join(', ')}
+                {lastOrder.items.length > 3 ? ` +${lastOrder.items.length - 3} more` : ''}
+              </p>
+              <p className="text-[11px] text-[#725941] tabular-nums">
+                {lastOrder.items.reduce((sum, it) => sum + Number(it.quantity || 1), 0)} items
+                {lastOrder.final_total > 0 ? ` · Last paid ₹${lastOrder.final_total}` : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onRepeatLastOrder(lastOrder)}
+              className="w-full sm:w-auto min-h-[40px] px-4 py-2 bg-[#C8792C] hover:bg-[#B46A21] active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>1-Tap Repeat Order</span>
+            </button>
           </div>
         )}
 

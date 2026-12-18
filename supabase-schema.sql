@@ -446,20 +446,57 @@ AS $$
   );
 $$;
 
--- Check if the single owner admin account slot is claimed
+-- Check if the single owner admin account slot is claimed (checks admin_config + auth.users owner / Dashboard email admin)
 CREATE OR REPLACE FUNCTION public.get_admin_slot_status()
 RETURNS TABLE (is_claimed BOOLEAN, claimed_email TEXT)
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, auth
 AS $$
-  SELECT
-    EXISTS (SELECT 1 FROM public.admin_config) AS is_claimed,
-    (SELECT admin_email FROM public.admin_config LIMIT 1) AS claimed_email;
+DECLARE
+  v_email TEXT;
+BEGIN
+  SELECT admin_email INTO v_email FROM public.admin_config LIMIT 1;
+  IF v_email IS NOT NULL AND trim(v_email) <> '' THEN
+    RETURN QUERY SELECT TRUE, v_email;
+    RETURN;
+  END IF;
+
+  BEGIN
+    SELECT u.email INTO v_email
+    FROM auth.users u
+    WHERE coalesce(u.raw_user_meta_data ->> 'role', '') = 'owner'
+    ORDER BY u.created_at ASC
+    LIMIT 1;
+
+    IF v_email IS NULL OR trim(v_email) = '' THEN
+      SELECT u.email INTO v_email
+      FROM auth.users u
+      WHERE coalesce(u.raw_app_meta_data ->> 'provider', '') = 'email'
+        AND coalesce(u.raw_user_meta_data ->> 'date_of_birth', '') = ''
+        AND coalesce(u.raw_user_meta_data ->> 'phone', '') = ''
+        AND coalesce(u.raw_user_meta_data ->> 'whatsapp_number', '') = ''
+        AND NOT EXISTS (
+          SELECT 1 FROM public.customers c WHERE c.auth_user_id = u.id
+        )
+      ORDER BY u.created_at ASC
+      LIMIT 1;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    v_email := NULL;
+  END;
+
+  IF v_email IS NOT NULL AND trim(v_email) <> '' THEN
+    RETURN QUERY SELECT TRUE, v_email;
+    RETURN;
+  END IF;
+
+  RETURN QUERY SELECT FALSE, NULL::TEXT;
+END;
 $$;
 
--- Atomically claim the single owner admin slot (authenticated owner only; rejects customer emails)
+-- Atomically claim the single owner admin slot (authenticated owner or newly created owner in auth.users; rejects genuine customer auth accounts)
 CREATE OR REPLACE FUNCTION public.claim_single_admin_slot(
   p_email TEXT,
   p_auth_user_id UUID DEFAULT NULL
@@ -467,32 +504,75 @@ CREATE OR REPLACE FUNCTION public.claim_single_admin_slot(
 RETURNS TABLE (is_claimed BOOLEAN, claimed_email TEXT)
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, auth
 AS $$
 DECLARE
   v_email TEXT := lower(trim(coalesce(p_email, '')));
   v_jwt_email TEXT := lower(trim(coalesce(auth.jwt() ->> 'email', '')));
   v_caller_uid UUID := auth.uid();
   v_existing RECORD;
+  v_verified_unauth BOOLEAN := FALSE;
+  v_first_owner_id UUID;
 BEGIN
   IF v_email = '' OR position('@' IN v_email) = 0 THEN
     RAISE EXCEPTION 'Valid admin email is required.';
   END IF;
 
-  IF auth.role() <> 'service_role' THEN
-    IF v_caller_uid IS NULL THEN
-      RAISE EXCEPTION 'Authentication required to claim or update the admin slot.';
-    END IF;
-    IF p_auth_user_id IS NOT NULL AND p_auth_user_id <> v_caller_uid THEN
-      RAISE EXCEPTION 'Auth user ID mismatch.';
-    END IF;
-    IF v_jwt_email <> '' AND v_jwt_email <> v_email THEN
-      RAISE EXCEPTION 'Authenticated email does not match target admin email.';
-    END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.customers c
+    WHERE lower(c.email) = v_email
+      AND (
+        (v_caller_uid IS NOT NULL AND c.auth_user_id = v_caller_uid)
+        OR EXISTS (
+          SELECT 1 FROM auth.users u
+          WHERE u.id = coalesce(p_auth_user_id, v_caller_uid)
+            AND (
+              coalesce(u.raw_app_meta_data ->> 'provider', '') <> 'email'
+              OR coalesce(u.raw_user_meta_data ->> 'date_of_birth', '') <> ''
+              OR coalesce(u.raw_user_meta_data ->> 'phone', '') <> ''
+            )
+        )
+      )
+  ) THEN
+    RAISE EXCEPTION 'Customer accounts cannot be registered as Admin.';
   END IF;
 
-  IF EXISTS (SELECT 1 FROM public.customers WHERE lower(email) = v_email) THEN
-    RAISE EXCEPTION 'Customer accounts cannot be registered as Admin.';
+  IF auth.role() <> 'service_role' THEN
+    IF v_caller_uid IS NOT NULL THEN
+      IF p_auth_user_id IS NOT NULL AND p_auth_user_id <> v_caller_uid THEN
+        RAISE EXCEPTION 'Auth user ID mismatch.';
+      END IF;
+      IF v_jwt_email <> '' AND v_jwt_email <> v_email THEN
+        RAISE EXCEPTION 'Authenticated email does not match target admin email.';
+      END IF;
+    ELSE
+      -- Allow initial claim immediately after supabase.auth.signUp when email confirmation keeps auth.uid() NULL
+      IF NOT EXISTS (SELECT 1 FROM public.admin_config) AND p_auth_user_id IS NOT NULL THEN
+        BEGIN
+          SELECT u.id INTO v_first_owner_id
+          FROM auth.users u
+          WHERE coalesce(u.raw_user_meta_data ->> 'role', '') = 'owner'
+          ORDER BY u.created_at ASC
+          LIMIT 1;
+
+          IF v_first_owner_id = p_auth_user_id AND EXISTS (
+            SELECT 1
+            FROM auth.users u
+            WHERE u.id = p_auth_user_id
+              AND lower(u.email) = v_email
+              AND coalesce(u.raw_user_meta_data ->> 'role', '') = 'owner'
+          ) THEN
+            v_verified_unauth := TRUE;
+          END IF;
+        EXCEPTION WHEN OTHERS THEN
+          v_verified_unauth := FALSE;
+        END;
+      END IF;
+
+      IF NOT v_verified_unauth THEN
+        RAISE EXCEPTION 'Authentication required to claim or update the admin slot.';
+      END IF;
+    END IF;
   END IF;
 
   SELECT * INTO v_existing FROM public.admin_config WHERE id = 'singleton' LIMIT 1;
@@ -903,8 +983,8 @@ GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.customers TO authenticated, service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.customer_profiles TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.get_admin_slot_status() TO anon, authenticated;
-REVOKE ALL ON FUNCTION public.claim_single_admin_slot(TEXT, UUID) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.claim_single_admin_slot(TEXT, UUID) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.claim_single_admin_slot(TEXT, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.claim_single_admin_slot(TEXT, UUID) TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.upsert_customer_account(TEXT, TEXT, DATE, TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.quick_signin_customer(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.quick_signin_customer_by_phone(TEXT) TO anon, authenticated;
@@ -1327,14 +1407,29 @@ USING (public.is_admin_user() OR auth.role() = 'service_role' OR (auth.uid() IS 
 -- ==============================================================================
 -- 8. SUPABASE STORAGE BUCKET FOR FOOD IMAGES
 -- ==============================================================================
-INSERT INTO storage.buckets (id, name, public)
-VALUES ('food-images', 'food-images', true)
-ON CONFLICT (id) DO UPDATE SET public = true;
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'food-images',
+  'food-images',
+  true,
+  10485760,
+  ARRAY['image/jpeg', 'image/jpg', 'image/png', 'image/webp']
+)
+ON CONFLICT (id) DO UPDATE SET
+  name = EXCLUDED.name,
+  public = true,
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
 
+DROP POLICY IF EXISTS "Public can view food-images bucket" ON storage.buckets;
 DROP POLICY IF EXISTS "Public Access to Food Images" ON storage.objects;
 DROP POLICY IF EXISTS "Owner can upload food images" ON storage.objects;
 DROP POLICY IF EXISTS "Owner can update food images" ON storage.objects;
 DROP POLICY IF EXISTS "Owner can delete food images" ON storage.objects;
+
+CREATE POLICY "Public can view food-images bucket"
+ON storage.buckets FOR SELECT
+USING (id = 'food-images');
 
 CREATE POLICY "Public Access to Food Images"
 ON storage.objects FOR SELECT
@@ -1346,7 +1441,8 @@ WITH CHECK (bucket_id = 'food-images' AND (public.is_admin_user() OR auth.role()
 
 CREATE POLICY "Owner can update food images"
 ON storage.objects FOR UPDATE
-USING (bucket_id = 'food-images' AND (public.is_admin_user() OR auth.role() = 'service_role'));
+USING (bucket_id = 'food-images' AND (public.is_admin_user() OR auth.role() = 'service_role'))
+WITH CHECK (bucket_id = 'food-images' AND (public.is_admin_user() OR auth.role() = 'service_role'));
 
 CREATE POLICY "Owner can delete food images"
 ON storage.objects FOR DELETE
