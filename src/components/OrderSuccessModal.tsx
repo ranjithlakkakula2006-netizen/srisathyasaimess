@@ -154,7 +154,7 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
 
             <div className="space-y-1 pt-1 text-stone-600">
               <div className="flex justify-between">
-                <span>Food Items Subtotal</span>
+                <span>Item total (subtotal)</span>
                 <span className="tabular-nums">₹{order.subtotal}</span>
               </div>
               {Number(order.discount_amount || 0) > 0 && (
@@ -166,21 +166,16 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
                 </div>
               )}
               <div className="flex justify-between">
-                <span>
-                  Delivery Charges (
-                  {order.delivery_tier_label ? `${order.delivery_tier_label}` : 'Distance Based'}
-                  {order.distance_km !== null && order.distance_km !== undefined
-                    ? ` • ${Number(order.distance_km).toFixed(1)} KM`
-                    : ''}
-                  )
-                </span>
+                <span>Delivery charge</span>
                 <span className="tabular-nums font-semibold text-stone-900">
-                  {order.delivery_fee === 0 ? 'FREE' : `₹${order.delivery_fee}`}
+                  ₹{Number((order as any).delivery_charge ?? order.delivery_fee ?? 0)}
                 </span>
               </div>
               <div className="flex justify-between font-bold text-stone-900 text-sm pt-1 border-t border-stone-200">
-                <span>Total Amount</span>
-                <span className="text-amber-900 tabular-nums">₹{order.final_total}</span>
+                <span>Grand total</span>
+                <span className="text-amber-900 tabular-nums">
+                  ₹{Number((order as any).total_amount ?? order.final_total ?? 0)}
+                </span>
               </div>
               <div className="flex justify-between text-[11px] text-stone-600 pt-1">
                 <span>Payment Method</span>

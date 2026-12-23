@@ -30,6 +30,8 @@ import { requestCentralLocation, getOrCreateLocationDeviceId, LocationError, Loc
 import { openOwnerWhatsAppForOrder } from '../utils/whatsappOrder';
 import { isSyntheticPhoneEmail } from '../utils/validation';
 import { LocationErrorGuide, LocationErrorGuideMode } from './LocationErrorGuide';
+import { LocationEnableBanner } from './LocationEnableBanner';
+import { MAX_DELIVERY_KM } from '../config/deliveryConfig';
 import { safeFetchJson } from '../utils/safeFetch';
 import { createOrder, generateUniqueOrderNumber } from '../services/supabaseService';
 import { invokeDeliveryDistanceCalculation } from '../services/deliveryDistanceService';
@@ -250,11 +252,25 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     removeSoldOutItems,
   } = useCart();
   const {
+    canOrder,
+    maxRadiusKm,
+    flatDeliveryCharge,
+    isLocationEnabled,
+    recheckLocationBeforePayment,
+    notifyOrderBlocked,
     radiusRestrictionEnabled,
     isWithinDeliveryRadius,
     t,
   } = useLocation();
-  const blockedTooltip = t.outsideRadiusShort;
+  const blockedTooltip = t.turnOnToOrder;
+  const effectiveMaxSafetyKm = 0;
+  const isOverMaxDeliveryLimit = false;
+  // Last known coordinates stored strictly in React state (never localStorage)
+  const [, setLastDetectedCoordsState] = useState<{
+    latitude: number;
+    longitude: number;
+    accuracy: number;
+  } | null>(null);
   const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
   const { isClosedToday } = useRestaurantStatus();
 
@@ -955,66 +971,36 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return;
     }
 
-    // Ensure distance and coordinates match the latest customer selection (GPS or edited address)
-    let activeCoords = coords;
-    let activeLocationSource = locationSource;
-    const addressEditedAwayFromGps =
-      addressDirtyRef.current &&
-      trimmedAddress.length >= 3 &&
-      trimmedAddress !== gpsAddressRef.current.trim();
-
-    if (
-      (addressEditedAwayFromGps && lastCalculatedAddressRef.current !== trimmedAddress) ||
-      (!activeCoords && trimmedAddress.length >= 3) ||
-      deliveryStatus === 'idle'
-    ) {
-      setIsSubmitting(true);
-      if (addressEditedAwayFromGps || !activeCoords) {
-        activeLocationSource = 'address';
-        const resolved = await triggerAddressRecalculation(trimmedAddress, selectedPlaceIdRef.current);
-        if (!resolved) {
-          setIsSubmitting(false);
-          setErrorMessage(
-            deliveryError ||
-              'Unable to calculate road delivery distance for your address. Please refine your address or tap "Use Live GPS".'
-          );
-          return;
-        }
-        activeCoords = {
-          latitude: resolved.latitude,
-          longitude: resolved.longitude,
-          google_maps_url: `https://www.google.com/maps?q=${resolved.latitude},${resolved.longitude}`,
-        };
-      } else if (activeCoords) {
-        const summary = await updateUserLocation(
-          {
-            latitude: activeCoords.latitude,
-            longitude: activeCoords.longitude,
-            accuracy: activeCoords.accuracy,
-          },
-          trimmedAddress
-        );
-        if (!summary.ok) {
-          setIsSubmitting(false);
-          setErrorMessage(
-            summary.error ||
-              'Unable to calculate road delivery distance from Sri Sathya Sai Mess. Please try again or refine your address.'
-          );
-          return;
-        }
-      }
-    } else if (deliveryStatus !== 'calculated' || distanceKm === null) {
+    // Re-check live GPS location at checkout so location cannot be changed after adding items
+    setIsSubmitting(true);
+    const recheck = await recheckLocationBeforePayment();
+    if (!recheck.ok || typeof recheck.latitude !== 'number' || typeof recheck.longitude !== 'number') {
+      setIsSubmitting(false);
       setErrorMessage(
-        deliveryError ||
-          'Road delivery distance must be calculated before placing your order. Please enable GPS or verify your delivery address.'
+        recheck.reason ||
+          `Please allow location access to confirm you are within ${maxRadiusKm} km of Alair.`
       );
       return;
     }
 
-    if (!activeCoords) {
+    const activeCoords = {
+      latitude: recheck.latitude,
+      longitude: recheck.longitude,
+      accuracy: coords?.accuracy,
+      google_maps_url: `https://www.google.com/maps?q=${recheck.latitude},${recheck.longitude}`,
+    };
+    const activeLocationSource = 'gps';
+    const recheckedDistanceKm =
+      typeof recheck.distanceKm === 'number' ? recheck.distanceKm : distanceKm;
+    const recheckedFlatCharge =
+      typeof recheck.deliveryCharge === 'number' && recheck.deliveryCharge >= 0
+        ? recheck.deliveryCharge
+        : flatDeliveryCharge;
+
+    if (typeof recheckedDistanceKm === 'number' && recheckedDistanceKm > maxRadiusKm) {
       setIsSubmitting(false);
       setErrorMessage(
-        'Please enable GPS location or enter a valid delivery address so we can calculate road distance.'
+        `Sorry, we deliver only within ${maxRadiusKm} km. You are ${recheckedDistanceKm.toFixed(1)} km away.`
       );
       return;
     }
@@ -1036,13 +1022,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     const effectiveOrderDiscount = isCouponEligibleForOrder ? discountAmount : 0;
     const effectiveOrderCouponCode = isCouponEligibleForOrder ? appliedCoupon?.code : undefined;
 
-    // 1. Prepare Order Payload (Backend independently verifies driving distance & slab delivery fee)
+    // 1. Prepare Order Payload (Backend independently verifies Haversine radius, prices, flat delivery charge, and totals)
     const orderPayload = {
       customer_name: customerName.trim(),
       customer_phone: customerPhone.trim(),
       customer_email:
         customer?.email && !isSyntheticPhoneEmail(customer.email) ? customer.email.trim() : undefined,
       delivery_address: trimmedAddress,
+      customer_lat: activeCoords.latitude,
+      customer_lng: activeCoords.longitude,
       customer_latitude: activeCoords.latitude,
       customer_longitude: activeCoords.longitude,
       gps_accuracy: activeCoords.accuracy ?? undefined,
@@ -1069,60 +1057,46 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       // 2. CASH ON DELIVERY (COD) FLOW
       // -------------------------------------------------------------
       if (paymentMethod === 'cash_on_delivery') {
-        if (radiusRestrictionEnabled && !isWithinDeliveryRadius) {
-          throw new Error(blockedTooltip);
-        }
-
-        // Backend-verified delivery distance & ₹7/km delivery charge
+        // Backend-verified Haversine distance & ₹7/km delivery charge (no distance limit)
         let verifiedDistanceKm =
-          typeof distanceKm === 'number' && Number.isFinite(distanceKm) && distanceKm > 0
-            ? distanceKm
+          typeof recheckedDistanceKm === 'number' && Number.isFinite(recheckedDistanceKm)
+            ? recheckedDistanceKm
             : null;
+        let activeRatePerKm = 7;
         let verifiedDeliveryFee =
-          typeof deliveryFee === 'number' && Number.isFinite(deliveryFee) && deliveryFee > 0
-            ? deliveryFee
+          verifiedDistanceKm !== null && verifiedDistanceKm > 0
+            ? Math.max(1, Math.round(verifiedDistanceKm * activeRatePerKm))
             : 0;
-        let verifiedTierLabel = deliveryTierLabel || undefined;
+        let verifiedTierLabel =
+          verifiedDistanceKm !== null
+            ? `${verifiedDistanceKm.toFixed(1)} km × ₹${activeRatePerKm}/km`
+            : '₹7/km delivery';
 
-        if (verifiedDistanceKm === null || verifiedDeliveryFee <= 0) {
-          try {
-            const backendCalc = await invokeDeliveryDistanceCalculation({
-              customerLatitude: orderPayload.customer_latitude,
-              customerLongitude: orderPayload.customer_longitude,
-              deliveryAddress: orderPayload.delivery_address,
-              destinationPlaceId: orderPayload.destination_place_id,
-              locationSource: orderPayload.location_source === 'address' ? 'address' : 'gps',
-            });
-            if (backendCalc.ok && typeof backendCalc.data?.distance_km === 'number') {
-              verifiedDistanceKm = Number(backendCalc.data.distance_km);
-              const rawBackendFee =
-                typeof backendCalc.data.delivery_charge === 'number'
-                  ? backendCalc.data.delivery_charge
-                  : typeof backendCalc.data.delivery_fee === 'number'
-                  ? backendCalc.data.delivery_fee
-                  : verifiedDistanceKm > 0
-                  ? Math.max(1, Math.round(verifiedDistanceKm * 7))
-                  : 0;
-              verifiedDeliveryFee =
-                verifiedDistanceKm > 0
-                  ? Math.max(1, Math.round(rawBackendFee > 0 ? rawBackendFee : verifiedDistanceKm * 7))
-                  : 0;
-              verifiedTierLabel =
-                backendCalc.data.pricing_tier_label ||
-                backendCalc.data.delivery_tier_label ||
-                `${verifiedDistanceKm.toFixed(1)} km × ₹7/km`;
+        try {
+          const backendCalc = await invokeDeliveryDistanceCalculation({
+            customerLatitude: orderPayload.customer_lat,
+            customerLongitude: orderPayload.customer_lng,
+            deliveryAddress: orderPayload.delivery_address,
+            destinationPlaceId: orderPayload.destination_place_id,
+            locationSource: 'gps',
+          });
+          if (backendCalc.ok && typeof backendCalc.data?.distance_km === 'number') {
+            verifiedDistanceKm = Number(backendCalc.data.distance_km);
+            if (typeof backendCalc.data.rate_per_km === 'number' && backendCalc.data.rate_per_km > 0) {
+              activeRatePerKm = Number(backendCalc.data.rate_per_km);
             }
-          } catch {
-            // PostgreSQL BEFORE INSERT trigger also computes distance × ₹7 on the backend
+            verifiedDeliveryFee =
+              verifiedDistanceKm > 0 ? Math.max(1, Math.round(verifiedDistanceKm * activeRatePerKm)) : 0;
+            verifiedTierLabel =
+              backendCalc.data.pricing_tier_label ||
+              `${verifiedDistanceKm.toFixed(1)} km × ₹${activeRatePerKm}/km`;
+          } else if (backendCalc.status === 400 && backendCalc.data?.error) {
+            throw new Error(backendCalc.data.error);
           }
+        } catch {
+          // Keep verified Haversine ₹7/km charge
         }
 
-        if (verifiedDistanceKm !== null && verifiedDistanceKm > 0 && verifiedDeliveryFee <= 0) {
-          verifiedDeliveryFee = Math.max(1, Math.round(verifiedDistanceKm * 7));
-        }
-        if (!verifiedTierLabel && verifiedDistanceKm !== null) {
-          verifiedTierLabel = `${verifiedDistanceKm.toFixed(1)} km × ₹7/km`;
-        }
         const verifiedPayableTotal = Math.max(0, subtotal - effectiveOrderDiscount) + verifiedDeliveryFee;
 
         const createdOrder = await createOrder(
@@ -1134,18 +1108,22 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             customer_email: orderPayload.customer_email,
             delivery_address: orderPayload.delivery_address,
             location_id: orderPayload.location_id,
+            customer_lat: orderPayload.customer_lat,
+            customer_lng: orderPayload.customer_lng,
             customer_latitude: orderPayload.customer_latitude,
             customer_longitude: orderPayload.customer_longitude,
             gps_accuracy: orderPayload.gps_accuracy,
-            google_maps_url: `https://www.google.com/maps?q=${orderPayload.customer_latitude},${orderPayload.customer_longitude}`,
+            google_maps_url: `https://www.google.com/maps?q=${orderPayload.customer_lat},${orderPayload.customer_lng}`,
             distance_km: verifiedDistanceKm ?? undefined,
             delivery_tier_label: verifiedTierLabel,
             location_share_consent: orderPayload.location_share_consent,
             subtotal,
+            delivery_charge: verifiedDeliveryFee,
             delivery_fee: verifiedDeliveryFee,
             discount_amount: effectiveOrderDiscount,
             coupon_code: effectiveOrderCouponCode,
             idempotency_key: clientGeneratedIdempotencyKey,
+            total_amount: verifiedPayableTotal,
             final_total: verifiedPayableTotal,
             payment_method: 'cash_on_delivery',
             payment_status: 'pending',
@@ -1274,17 +1252,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         );
       }
 
-      const verifiedDist = rzpData.distance_km ?? distanceKm ?? 0;
-      const verifiedFee = rzpData.delivery_fee ?? deliveryFee;
-      const verifiedTotal = rzpData.calculated_total ?? payableTotal;
-      const verifiedTier = rzpData.pricing_tier_label || deliveryTierLabel || 'Distance Based';
+      const verifiedFee = rzpData.delivery_charge ?? rzpData.delivery_fee ?? flatDeliveryCharge;
+      const verifiedTotal = rzpData.calculated_total ?? rzpData.total_amount ?? payableTotal;
 
       const options = {
         key: rzpData.key_id,
         amount: rzpData.amount,
         currency: rzpData.currency || 'INR',
         name: 'Sri Sathya Sai Mess (Alair)',
-        description: `Food ₹${subtotal} + ${verifiedDist} KM Delivery (${verifiedTier}: ₹${verifiedFee}) = ₹${verifiedTotal}`,
+        description: `Item total ₹${subtotal} + Delivery charge ₹${verifiedFee} = ₹${verifiedTotal}`,
         order_id: rzpData.order_id,
         prefill: {
           name: customerName,
@@ -1558,6 +1534,50 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
             {/* Location & Address */}
             <div className="space-y-3 pt-2 border-t border-stone-100">
+              {/* Blinkit-style Enable Location Banner (hidden when permission is granted) */}
+              <LocationEnableBanner
+                onAddressResolved={(resolvedAddr: string) => {
+                  if (resolvedAddr && resolvedAddr.trim()) {
+                    setDeliveryAddress(resolvedAddr.trim());
+                    addressDirtyRef.current = false;
+                    gpsAddressRef.current = resolvedAddr.trim();
+                  }
+                }}
+                onLocationDetected={(loc: {
+                  latitude: number;
+                  longitude: number;
+                  accuracy: number;
+                  address: string | null;
+                }) => {
+                  setLastDetectedCoordsState({
+                    latitude: loc.latitude,
+                    longitude: loc.longitude,
+                    accuracy: loc.accuracy,
+                  });
+                  updateUserLocation(
+                    {
+                      latitude: loc.latitude,
+                      longitude: loc.longitude,
+                      accuracy: loc.accuracy,
+                    },
+                    loc.address || undefined
+                  );
+                }}
+              />
+
+              {/* Delivery safety guard banner when distance exceeds MAX_DELIVERY_KM */}
+              {isOverMaxDeliveryLimit && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-red-50 border border-red-300 text-xs sm:text-sm text-red-900 font-bold flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>
+                    Delivery not available for this distance ({distanceKm!.toFixed(1)} km — max {effectiveMaxSafetyKm} km).
+                  </span>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-bold text-stone-800 uppercase tracking-wider">
                   2. Delivery Location &amp; Address
@@ -1566,7 +1586,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setIsLocationModalOpen(true)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md bg-white text-[#5B4632] border border-[#DFCFC0] hover:bg-[#FAF7F2] transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1 min-h-[44px] px-3 py-1.5 text-xs font-semibold rounded-md bg-white text-[#5B4632] border border-[#DFCFC0] hover:bg-[#FAF7F2] transition-colors cursor-pointer"
                   >
                     <Search className="w-3 h-3 text-[#C8792C]" />
                     <span>Search Map</span>
@@ -1575,14 +1595,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     type="button"
                     onClick={handleRequestLocation}
                     disabled={locationStatus === 'requesting'}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer disabled:opacity-60"
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-3 py-1.5 text-xs font-semibold rounded-md bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer disabled:opacity-60"
                   >
                     {locationStatus === 'requesting' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <Navigation className="w-3.5 h-3.5 text-amber-700" />
                     )}
-                    <span>{locationStatus === 'requesting' ? 'Checking GPS...' : 'Use Live GPS'}</span>
+                    <span>{locationStatus === 'requesting' ? 'Checking GPS...' : 'Use current location'}</span>
                   </button>
                 </div>
               </div>
@@ -1703,10 +1723,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     </p>
                     <p className="tabular-nums">
                       <strong>Delivery charge:</strong>{' '}
-                      {`₹${deliveryFee} (₹${ratePerKm}/km)`} &bull;{' '}
+                      {`₹${deliveryFee} (${distanceKm.toFixed(1)} km × ₹7/km)`} &bull;{' '}
                       <strong>Status:</strong>{' '}
-                      <span className="text-emerald-700 font-bold">
-                        Eligible (Any Distance • Route Verified)
+                      <span className="font-bold text-emerald-700">
+                        Available (No distance limit)
                       </span>
                     </p>
                   </div>
@@ -1803,7 +1823,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   ref={addressInputRef}
                   required
                   rows={2}
-                  placeholder="Search or enter Door/Flat No., Street, Village/Area, Landmark..."
+                  placeholder="Search for area, street name, Door/Flat No., Landmark..."
                   value={deliveryAddress}
                   onChange={(e) => handleAddressChange(e.target.value)}
                   onFocus={() => {
@@ -1925,21 +1945,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
 
               <div className="grid grid-cols-1 gap-3">
-                {/* 1. Cash on Delivery (COD - Primary & Keyless) */}
-                <label
-                  className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-all ${
-                    paymentMethod === 'cash_on_delivery'
-                      ? 'border-[#C8792C] bg-[#FAF7F2] ring-1 ring-[#C8792C] shadow-xs'
-                      : 'border-stone-200 hover:bg-[#FAF7F2]/50'
-                  }`}
-                >
+                {/* Cash on Delivery (COD Only — No online payment keys required) */}
+                <label className="p-4 rounded-xl border border-[#C8792C] bg-[#FAF7F2] ring-1 ring-[#C8792C] shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-all">
                   <div className="flex items-start gap-3">
                     <input
                       type="radio"
                       name="payment_method"
                       value="cash_on_delivery"
-                      checked={paymentMethod === 'cash_on_delivery'}
-                      onChange={() => setPaymentMethod('cash_on_delivery')}
+                      checked
+                      readOnly
                       className="mt-1 text-[#C8792C] focus:ring-[#C8792C] cursor-pointer"
                     />
                     <div>
@@ -1948,58 +1962,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           Cash on Delivery (COD)
                         </span>
                         <span className="px-2 py-0.5 rounded text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                          Recommended • Direct Order
+                          Pay on Arrival
                         </span>
                       </div>
                       <p className="text-[11px] text-[#4B3929] mt-0.5">
-                        Pay with cash or scan delivery partner's UPI QR upon food arrival. Zero online keys or setup needed.
+                        Pay with cash or UPI directly to the delivery partner when your hot food arrives.
                       </p>
                     </div>
                   </div>
 
                   <Banknote className="w-5 h-5 text-[#C8792C] self-end sm:self-auto shrink-0" />
-                </label>
-
-                {/* 2. Pay Online with Razorpay */}
-                <label
-                  className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-all ${
-                    paymentMethod === 'razorpay_online'
-                      ? 'border-[#C8792C] bg-[#FAF7F2] ring-1 ring-[#C8792C] shadow-xs'
-                      : 'border-stone-200 hover:bg-[#FAF7F2]/50'
-                  }`}
-                >
-                  <div className="flex items-start gap-3">
-                    <input
-                      type="radio"
-                      name="payment_method"
-                      value="razorpay_online"
-                      checked={paymentMethod === 'razorpay_online'}
-                      onChange={() => setPaymentMethod('razorpay_online')}
-                      className="mt-1 text-[#C8792C] focus:ring-[#C8792C] cursor-pointer"
-                    />
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-[#5B4632] text-sm">
-                          Pay Online with Razorpay / UPI
-                        </span>
-                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#FAF7F2] text-[#5B4632] border border-[#DFCFC0]">
-                          UPI / Card / NetBanking
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-[#4B3929] mt-0.5">
-                        GPay, PhonePe, Paytm, Cards &amp; NetBanking • Instant verification
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 self-end sm:self-auto shrink-0">
-                    <span className="px-2 py-1 rounded bg-white border border-[#DFCFC0] text-[10px] font-bold text-[#5B4632]">
-                      UPI
-                    </span>
-                    <span className="px-2 py-1 rounded bg-white border border-[#DFCFC0] text-[10px] font-bold text-[#5B4632]">
-                      Cards
-                    </span>
-                  </div>
                 </label>
               </div>
             </div>
@@ -2105,13 +2077,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               <div className="flex justify-between gap-2 text-[#4B3929]">
                 <span className="text-[#725941] shrink-0">Payment Method</span>
                 <span className="font-semibold text-[#3D2D1F] text-right">
-                  {paymentMethod === 'razorpay_online'
-                    ? 'Pay Online (Razorpay / UPI)'
-                    : 'Cash on Delivery (COD)'}
+                  Cash on Delivery (COD)
                 </span>
               </div>
               <div className="flex justify-between text-[#4B3929] pt-1.5 border-t border-[#DFCFC0]/70">
-                <span>Food Subtotal ({cart.length} dishes)</span>
+                <span>Item total (subtotal)</span>
                 <span className="font-semibold text-[#3D2D1F] tabular-nums">₹{subtotal}</span>
               </div>
               {appliedCoupon && discountAmount > 0 && (
@@ -2139,63 +2109,37 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               <div className="flex justify-between text-[#4B3929]">
                 <span className="flex items-center gap-1">
                   <MapPin className="w-3.5 h-3.5 text-[#C8792C]" />
-                  <span>Distance</span>
+                  <span>Distance from Alair</span>
                 </span>
                 <span className="font-bold text-[#3D2D1F] tabular-nums">
-                  {deliveryStatus === 'calculating'
-                    ? 'Calculating...'
-                    : distanceKm !== null
-                    ? `${distanceKm.toFixed(1)} km`
-                    : 'Pending location'}
+                  {distanceKm !== null ? `${distanceKm.toFixed(1)} km` : 'Pending location'}
                 </span>
               </div>
               <div className="flex justify-between text-[#4B3929]">
-                <span className="text-[#725941]">Estimated Travel Time</span>
-                <span className="font-semibold text-[#3D2D1F] tabular-nums">
-                  {deliveryStatus === 'calculating' ? 'Calculating...' : durationText || '—'}
+                <span className="text-[#725941]">Delivery Availability</span>
+                <span className={`font-bold ${distanceKm === null ? 'text-[#725941]' : 'text-emerald-700'}`}>
+                  {distanceKm === null ? 'Pending' : 'Eligible (No distance limit)'}
                 </span>
               </div>
-              <div className="flex justify-between text-[#4B3929]">
-                <span className="text-[#725941]">Delivery Eligibility</span>
-                <span
-                  className={`font-bold ${
-                    deliveryStatus !== 'calculated' || distanceKm === null
-                      ? 'text-[#725941]'
-                      : 'text-emerald-700'
-                  }`}
-                >
-                  {deliveryStatus === 'calculating'
-                    ? 'Checking...'
-                    : deliveryStatus === 'calculated' && distanceKm !== null
-                    ? 'Eligible (Any Distance • Route Verified)'
-                    : 'Pending'}
-                </span>
-              </div>
-              <div className="flex justify-between items-center text-[#4B3929] bg-[#F4EDE4] p-2 rounded-lg border border-[#DFCFC0]/60">
-                <div>
-                  <span className="font-semibold text-[#3D2D1F] block tabular-nums">
-                    {distanceKm !== null
-                      ? `Distance: ${distanceKm.toFixed(1)} km, Delivery charge: ₹${deliveryFee} (₹${ratePerKm}/km)`
-                      : `Delivery charge (₹${ratePerKm}/km)`}
-                  </span>
-                  <span className="text-[11px] text-[#725941]">
-                    {deliveryStatus === 'calculating'
-                      ? 'Calculating driving route...'
-                      : distanceKm !== null
-                      ? `${distanceKm.toFixed(1)} km distance${durationText ? ` (${durationText})` : ''}`
-                      : 'Enter address or enable GPS'}
+              {cart.length > 0 && subtotal > 0 && (
+                <div className="flex justify-between items-center text-[#4B3929] bg-[#F4EDE4] p-2 rounded-lg border border-[#DFCFC0]/60">
+                  <div>
+                    <span className="font-semibold text-[#3D2D1F] block">
+                      Delivery charge
+                    </span>
+                    <span className="text-[11px] text-[#725941] tabular-nums">
+                      {distanceKm !== null
+                        ? `${distanceKm.toFixed(1)} km × ₹7/km`
+                        : '₹7 per km from Alair'}
+                    </span>
+                  </div>
+                  <span className="font-bold tabular-nums text-[#C8792C] text-sm">
+                    ₹{deliveryFee}
                   </span>
                 </div>
-                <span className="font-bold tabular-nums text-[#C8792C] text-sm">
-                  {deliveryStatus === 'calculating'
-                    ? '...'
-                    : distanceKm !== null
-                    ? `₹${deliveryFee}`
-                    : '—'}
-                </span>
-              </div>
+              )}
               <div className="flex justify-between text-sm font-bold text-[#3D2D1F] pt-2 border-t border-[#DFCFC0]">
-                <span>Grand Total</span>
+                <span>Grand total</span>
                 <span className="text-base text-[#C8792C] tabular-nums">₹{payableTotal}</span>
               </div>
             </div>
@@ -2228,10 +2172,21 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <AlertCircle className="w-4 h-4 text-stone-600" />
                   <span>Restaurant Closed Today &bull; Orders Blocked</span>
                 </button>
-              ) : radiusRestrictionEnabled && !isWithinDeliveryRadius ? (
+              ) : isOverMaxDeliveryLimit ? (
                 <button
                   type="button"
                   disabled
+                  className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-red-100 border border-red-300 text-red-800 font-bold text-xs sm:text-sm rounded-xl cursor-not-allowed shadow-none flex items-center justify-center gap-2"
+                  title="Delivery not available for this distance"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>Delivery not available for this distance</span>
+                </button>
+              ) : !canOrder || (radiusRestrictionEnabled && !isWithinDeliveryRadius) ? (
+                <button
+                  type="button"
+                  disabled
+                  onClick={() => notifyOrderBlocked(true)}
                   className="w-full sm:w-auto min-h-[48px] px-6 py-3.5 bg-stone-300 text-stone-600 font-bold text-xs sm:text-sm rounded-xl cursor-not-allowed opacity-85 shadow-none flex items-center justify-center gap-2"
                   title={blockedTooltip}
                 >

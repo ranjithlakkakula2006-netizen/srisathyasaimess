@@ -3,6 +3,7 @@ import { Plus, Minus } from 'lucide-react';
 import { FoodItem } from '../types/restaurant';
 import { useCart } from '../context/CartContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
+import { useLocation } from '../context/LocationContext';
 import { getDishFallbackImage, PLACEHOLDER_IMAGE, resolveFoodImageUrl } from '../utils/imageUrl';
 import { triggerFlyToCartAnimation } from '../utils/flyToCart';
 
@@ -13,6 +14,7 @@ interface FoodCardProps {
 export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
   const { cart, addToCart, decrementQuantity } = useCart();
   const { isClosedToday } = useRestaurantStatus();
+  const { canOrder, isLocationEnabled, maxRadiusKm, notifyOrderBlocked } = useLocation();
 
   const fallbackSrc = getDishFallbackImage(item.name, item.category_name);
   const initialSrc = resolveFoodImageUrl(item.image_url, item.name, item.category_name);
@@ -48,6 +50,10 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
 
   const handleAddToCartWithFly = () => {
     if (!item.is_available || isClosedToday) return;
+    if (!canOrder) {
+      notifyOrderBlocked(true);
+      return;
+    }
     triggerFlyToCartAnimation({
       sourceEl: imageContainerRef.current,
       imageUrl: currentSrc,
@@ -160,10 +166,19 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
                 {quantity}
               </span>
               <button
+                type="button"
                 onClick={handleAddToCartWithFly}
-                className="transition-colors h-7 w-7 sm:h-8 sm:w-8 flex items-center justify-center rounded-md hover:text-[#F4D9A0] cursor-pointer active:bg-[#3F3021]"
+                className={`transition-colors h-7 w-7 sm:h-8 sm:w-8 flex items-center justify-center rounded-md cursor-pointer ${
+                  canOrder
+                    ? 'hover:text-[#F4D9A0] active:bg-[#3F3021]'
+                    : 'opacity-65 hover:opacity-100'
+                }`}
                 aria-label="Increase quantity"
-                title="Increase quantity"
+                title={
+                  canOrder
+                    ? 'Increase quantity'
+                    : 'Enable location to order'
+                }
               >
                 <Plus className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
               </button>
@@ -172,8 +187,16 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
             <button
               type="button"
               onClick={handleAddToCartWithFly}
-              className="min-h-[34px] sm:min-h-[38px] px-3 sm:px-4 py-1.5 sm:py-2 font-bold text-[11px] sm:text-xs rounded-lg sm:rounded-xl transition-all shadow-xs flex items-center justify-center whitespace-nowrap shrink-0 bg-[#C8792C] hover:bg-[#B46A21] active:scale-95 text-white cursor-pointer"
-              title={`Order ${item.name}`}
+              className={`min-h-[34px] sm:min-h-[38px] px-3 sm:px-4 py-1.5 sm:py-2 font-bold text-[11px] sm:text-xs rounded-lg sm:rounded-xl transition-all shadow-xs flex items-center justify-center whitespace-nowrap shrink-0 cursor-pointer active:scale-95 ${
+                canOrder
+                  ? 'bg-[#C8792C] hover:bg-[#B46A21] text-white'
+                  : 'bg-[#C8792C]/90 hover:bg-[#C8792C] text-white'
+              }`}
+              title={
+                canOrder
+                  ? `Order ${item.name}`
+                  : 'Turn on location to order food'
+              }
             >
               <span>Order</span>
             </button>

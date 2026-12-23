@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { ShoppingBag } from 'lucide-react';
 import { useCart } from '../context/CartContext';
+import { useLocation } from '../context/LocationContext';
 import { handleImgError, resolveFoodImageUrl } from '../utils/imageUrl';
 
 interface FloatingBottomCartBarProps {
@@ -15,6 +16,7 @@ export const FloatingBottomCartBar: React.FC<FloatingBottomCartBarProps> = ({
   isCheckoutOpen,
 }) => {
   const { cart, totalCount, subtotal } = useCart();
+  const { canOrder, notifyOrderBlocked } = useLocation();
   const [dismissedCount, setDismissedCount] = useState<number | null>(null);
 
   // When total count changes (e.g. user adds a new dish or alters quantity), re-show the bar
@@ -45,9 +47,17 @@ export const FloatingBottomCartBar: React.FC<FloatingBottomCartBarProps> = ({
     >
       {/* Left: Thumbnail & Item Summary (Clickable to open cart) */}
       <div
-        onClick={onOpenCart}
-        className="flex items-center gap-2 sm:gap-2.5 min-w-0 cursor-pointer group select-none pr-1"
-        title="Click to view cart"
+        onClick={() => {
+          if (!canOrder) {
+            notifyOrderBlocked(true);
+            return;
+          }
+          onOpenCart();
+        }}
+        className={`flex items-center gap-2 sm:gap-2.5 min-w-0 group select-none pr-1 ${
+          canOrder ? 'cursor-pointer' : 'cursor-not-allowed opacity-75'
+        }`}
+        title={canOrder ? 'Click to view cart' : 'Enable location within delivery area to open cart'}
       >
         <div className="relative w-8 h-8 sm:w-9 sm:h-9 rounded-full overflow-hidden border border-[#F4D9A0]/50 shrink-0 bg-[#3F3021] shadow-xs">
           <img
@@ -73,9 +83,20 @@ export const FloatingBottomCartBar: React.FC<FloatingBottomCartBarProps> = ({
       {/* Right: View Cart Action Button */}
       <div className="flex items-center gap-1.5 shrink-0">
         <button
-          onClick={onOpenCart}
-          className="bg-[#C8792C] hover:bg-[#B46A21] active:bg-[#9A5615] text-white px-4 py-2 rounded-full font-bold text-xs shadow-xs hover:shadow transition-all duration-150 flex items-center gap-1.5 cursor-pointer active:scale-95 whitespace-nowrap"
-          title="Open Cart"
+          type="button"
+          onClick={() => {
+            if (!canOrder) {
+              notifyOrderBlocked(true);
+              return;
+            }
+            onOpenCart();
+          }}
+          className={`px-4 py-2 rounded-full font-bold text-xs shadow-xs transition-all duration-150 flex items-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95 ${
+            canOrder
+              ? 'bg-[#C8792C] hover:bg-[#B46A21] active:bg-[#9A5615] text-white hover:shadow'
+              : 'bg-[#C8792C]/85 hover:bg-[#C8792C] text-white'
+          }`}
+          title={canOrder ? 'Open Cart' : 'Turn on location within delivery area to open cart'}
         >
           <ShoppingBag className="w-3.5 h-3.5 text-white" />
           <span>View Cart</span>

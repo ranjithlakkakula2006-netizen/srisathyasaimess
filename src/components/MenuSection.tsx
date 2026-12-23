@@ -4,6 +4,7 @@ import { FoodCategory, FoodItem } from '../types/restaurant';
 import { FoodCard } from './FoodCard';
 import { ScrollReveal } from './ScrollReveal';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
+import { useLocation } from '../context/LocationContext';
 import { LastOrderSummary } from '../utils/customerShortcuts';
 
 interface MenuSectionProps {
@@ -34,6 +35,7 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
   onRepeatLastOrder,
 }) => {
   const { isClosedToday } = useRestaurantStatus();
+  const { canOrder, isLocationEnabled, maxRadiusKm } = useLocation();
 
   const filteredItems = useMemo(() => {
     const activeCategoryObj =
@@ -132,7 +134,18 @@ export const MenuSection: React.FC<MenuSectionProps> = ({
             <button
               type="button"
               onClick={() => onRepeatLastOrder(lastOrder)}
-              className="w-full sm:w-auto min-h-[40px] px-4 py-2 bg-[#C8792C] hover:bg-[#B46A21] active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              title={
+                canOrder
+                  ? 'Repeat your last order'
+                  : isLocationEnabled
+                  ? `Delivery only within ${maxRadiusKm} km`
+                  : 'Turn on location to order food'
+              }
+              className={`w-full sm:w-auto min-h-[40px] px-4 py-2 text-xs font-bold rounded-xl shadow-xs transition-all flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer active:scale-[0.98] ${
+                canOrder
+                  ? 'bg-[#C8792C] hover:bg-[#B46A21] text-white'
+                  : 'bg-[#C8792C]/85 hover:bg-[#C8792C] text-white'
+              }`}
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>1-Tap Repeat Order</span>

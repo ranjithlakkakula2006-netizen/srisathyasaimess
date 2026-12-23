@@ -12,6 +12,8 @@ import {
   RESTAURANT_LAT,
   RESTAURANT_LNG,
   RESTAURANT_GOOGLE_MAPS_LINK,
+  DELIVERY_CHARGE,
+  MAX_DELIVERY_KM,
   DELIVERY_RATE_PER_KM,
 } from '../config/deliveryConfig';
 import {
@@ -176,6 +178,7 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     accuracy: gateAccuracy,
     distanceKm: gateDistanceKm,
     deliveryCharge: gateDeliveryCharge,
+    flatDeliveryCharge: gateFlatDeliveryCharge,
     detectedAddress: gateDetectedAddress,
     isWithinDeliveryRadius: gateWithinRadius,
     ratePerKm: gateRatePerKm,
@@ -183,7 +186,6 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     isLocationEnabled: isGateLocationEnabled,
     canOrder,
     notifyOrderBlocked,
-    t: locationT,
   } = useLocation();
   const lastSyncedGateCoordsRef = useRef<string | null>(null);
 
@@ -193,7 +195,8 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [distanceMiles, setDistanceMiles] = useState<number | null>(null);
   const [distanceMeters, setDistanceMeters] = useState<number | null>(null);
   const [billableKm, setBillableKm] = useState<number | null>(null);
-  const [ratePerKm, setRatePerKm] = useState<number>(7);
+  const [ratePerKm, setRatePerKm] = useState<number>(DELIVERY_RATE_PER_KM);
+  const [flatDeliveryCharge, setFlatDeliveryCharge] = useState<number>(DELIVERY_CHARGE);
   const [deliveryFee, setDeliveryFee] = useState<number>(0);
   const [durationText, setDurationText] = useState<string | null>(null);
   const [routePolyline, setRoutePolyline] = useState<string | null>(null);
@@ -288,12 +291,21 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ? Number(restData.rate_per_km)
             : DEFAULT_RESTAURANT_ORIGIN.rate_per_km,
         });
+        if (Number.isFinite(Number((restData as any).delivery_charge)) && Number((restData as any).delivery_charge) >= 0) {
+          setFlatDeliveryCharge(Math.round(Number((restData as any).delivery_charge)));
+        }
         if (Number.isFinite(Number(restData.rate_per_km))) {
           setRatePerKm(Number(restData.rate_per_km));
         }
       }
       if (priceData) {
         setDeliveryPricing(priceData as DeliveryPricingConfig);
+        const cfgCharge = Number(
+          (priceData as any).delivery_charge ?? (priceData as any).flat_delivery_charge
+        );
+        if (Number.isFinite(cfgCharge) && cfgCharge >= 0) {
+          setFlatDeliveryCharge(Math.round(cfgCharge));
+        }
         if (Number.isFinite(Number(priceData.above_10km_per_km_rate))) {
           setRatePerKm(Number(priceData.above_10km_per_km_rate));
         }
@@ -466,23 +478,16 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
         typeof data.distance_miles === 'number'
           ? data.distance_miles
           : Number((data.distance_km * 0.621371).toFixed(2));
-      const isAvail =
-        typeof data.eligible === 'boolean'
-          ? data.eligible
-          : data.delivery_available !== false;
+      const isAvail = true;
       const resolvedBillableKm =
         typeof data.billable_km === 'number' ? data.billable_km : data.distance_km;
       const resolvedRate =
-        typeof data.rate_per_km === 'number' && data.rate_per_km > 0 ? data.rate_per_km : 7;
-      const backendFee =
-        typeof data.delivery_charge === 'number'
-          ? data.delivery_charge
-          : typeof data.delivery_fee === 'number'
-          ? data.delivery_fee
-          : data.distance_km > 0
-          ? Math.max(1, Math.round(data.distance_km * resolvedRate))
-          : 0;
-      const fee = isAvail ? backendFee : 0;
+        typeof data.rate_per_km === 'number' && data.rate_per_km > 0
+          ? data.rate_per_km
+          : DELIVERY_RATE_PER_KM;
+      const fee =
+        data.distance_km > 0 ? Math.max(1, Math.round(data.distance_km * resolvedRate)) : 0;
+      setFlatDeliveryCharge(0);
       const polylineVal = typeof data.polyline === 'string' && data.polyline.trim() ? data.polyline : null;
 
       setDistanceKm(data.distance_km);
@@ -691,15 +696,12 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const resolvedBillableKm =
           typeof data.billable_km === 'number' ? data.billable_km : data.distance_km;
         const resolvedRate =
-          typeof data.rate_per_km === 'number' && data.rate_per_km > 0 ? data.rate_per_km : 7;
+          typeof data.rate_per_km === 'number' && data.rate_per_km > 0
+            ? data.rate_per_km
+            : DELIVERY_RATE_PER_KM;
         const fee =
-          typeof data.delivery_charge === 'number'
-            ? data.delivery_charge
-            : typeof data.delivery_fee === 'number'
-            ? data.delivery_fee
-            : data.distance_km > 0
-            ? Math.max(1, Math.round(data.distance_km * resolvedRate))
-            : 0;
+          data.distance_km > 0 ? Math.max(1, Math.round(data.distance_km * resolvedRate)) : 0;
+        setFlatDeliveryCharge(0);
         const polylineVal = typeof data.polyline === 'string' && data.polyline.trim() ? data.polyline : null;
 
         setDistanceKm(data.distance_km);
@@ -814,13 +816,20 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const hasGateDistance = gateDistanceKm !== null;
     if (hasGateDistance) {
-      setDistanceKm((prev) => (prev === null ? gateDistanceKm : prev));
-      setBillableKm((prev) => (prev === null ? gateDistanceKm : prev));
-      setRatePerKm((prev) => prev || gateRatePerKm || DELIVERY_RATE_PER_KM);
-      setDeliveryAvailable(true);
-      setDeliveryFee((prev) => (deliveryStatus === 'idle' ? gateDeliveryCharge : prev));
-      setAvailabilityMessage(null);
-      if (deliveryStatus === 'idle') {
+      setDistanceKm(gateDistanceKm);
+      setBillableKm(gateDistanceKm);
+      setRatePerKm(gateRatePerKm ?? DELIVERY_RATE_PER_KM);
+      if (typeof gateFlatDeliveryCharge === 'number' && gateFlatDeliveryCharge >= 0) {
+        setFlatDeliveryCharge(gateFlatDeliveryCharge);
+      }
+      setDeliveryAvailable(gateWithinRadius);
+      setDeliveryFee(gateWithinRadius ? gateDeliveryCharge : 0);
+      setAvailabilityMessage(
+        gateWithinRadius
+          ? `Great! We deliver to your location (${gateDistanceKm.toFixed(1)} km away)`
+          : `Sorry, we deliver only within ${gateMaxRadiusKm} km. You are ${gateDistanceKm.toFixed(1)} km away.`
+      );
+      if (deliveryStatus === 'idle' || deliveryStatus === 'calculated') {
         setDeliveryStatus('calculated');
       }
     }
@@ -860,9 +869,13 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     gateAccuracy,
     gateDistanceKm,
     gateDeliveryCharge,
+    gateFlatDeliveryCharge,
+    gateWithinRadius,
+    gateMaxRadiusKm,
     gateDetectedAddress,
     gateRatePerKm,
     locationSource,
+    deliveryStatus,
     updateUserLocation,
   ]);
 
@@ -871,6 +884,10 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const addToCart = (item: FoodItem) => {
     if (isClosedToday) return;
     if (item.is_available === false) return;
+    if (!canOrder) {
+      notifyOrderBlocked(true);
+      return;
+    }
 
     setCart((prev) => {
       const existing = prev.find((i) => i.food_item.id === item.id);
@@ -933,6 +950,10 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }>
   ) => {
     if (isClosedToday) return;
+    if (!canOrder) {
+      notifyOrderBlocked(true);
+      return;
+    }
 
     setCart((prev) => {
       let updated = [...prev];
@@ -1163,39 +1184,32 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCouponError(null);
   }, []);
 
-  const useGateFallback =
-    locationSource === 'gps' &&
-    isGateLocationEnabled &&
-    deliveryStatus !== 'calculated' &&
-    deliveryStatus !== 'error';
-  const effectiveDeliveryAvailable = useGateFallback ? gateWithinRadius : deliveryAvailable;
+  const effectiveDeliveryAvailable =
+    isGateLocationEnabled && gateWithinRadius && (deliveryStatus !== 'calculated' || deliveryAvailable);
   const effectiveDistanceKm =
-    deliveryStatus === 'calculated' && distanceKm !== null
-      ? distanceKm
-      : useGateFallback && gateDistanceKm !== null
+    gateDistanceKm !== null
       ? gateDistanceKm
       : distanceKm;
   const effectiveBillableKm =
     deliveryStatus === 'calculated' && billableKm !== null
       ? billableKm
       : effectiveDistanceKm;
+  const activeRatePerKm =
+    gateRatePerKm && gateRatePerKm > 0
+      ? gateRatePerKm
+      : ratePerKm > 0
+      ? ratePerKm
+      : DELIVERY_RATE_PER_KM;
   const calculatedDeliveryFee =
-    subtotal === 0 || !effectiveDeliveryAvailable
+    cart.length === 0 || subtotal === 0 || !canOrder
       ? 0
-      : deliveryStatus === 'calculated'
-      ? deliveryFee > 0
-        ? deliveryFee
-        : effectiveDistanceKm !== null && effectiveDistanceKm > 0
-        ? Math.max(1, Math.round(effectiveDistanceKm * (ratePerKm > 0 ? ratePerKm : DELIVERY_RATE_PER_KM)))
-        : 0
-      : useGateFallback && gateWithinRadius && gateDistanceKm !== null
-      ? gateDeliveryCharge > 0
-        ? gateDeliveryCharge
-        : gateDistanceKm > 0
-        ? Math.max(1, Math.round(gateDistanceKm * DELIVERY_RATE_PER_KM))
-        : 0
+      : effectiveDistanceKm !== null && effectiveDistanceKm > 0
+      ? Math.max(1, Math.round(effectiveDistanceKm * activeRatePerKm))
+      : deliveryStatus === 'calculated' && deliveryFee >= 0
+      ? deliveryFee
       : 0;
-  const finalTotal = Math.max(0, subtotal - discountAmount) + calculatedDeliveryFee;
+  const finalTotal =
+    cart.length === 0 ? 0 : Math.max(0, subtotal - discountAmount) + calculatedDeliveryFee;
   const totalCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   return (

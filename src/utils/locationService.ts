@@ -126,6 +126,92 @@ export function getDevicePlatform(): DevicePlatform {
   return 'desktop';
 }
 
+export interface BrowserEnvironmentInfo {
+  platform: DevicePlatform;
+  isChrome: boolean;
+  isInAppBrowser: boolean;
+  isExternalBrowser: boolean;
+  isIOSSafari: boolean;
+  shouldSuggestChrome: boolean;
+  openInChromeUrl: string | null;
+}
+
+export function detectBrowserEnvironment(): BrowserEnvironmentInfo {
+  const platform = getDevicePlatform();
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') {
+    return {
+      platform,
+      isChrome: true,
+      isInAppBrowser: false,
+      isExternalBrowser: false,
+      isIOSSafari: false,
+      shouldSuggestChrome: false,
+      openInChromeUrl: null,
+    };
+  }
+
+  const ua = navigator.userAgent || '';
+  const isInAppBrowser =
+    /FBAN|FBAV|Instagram|WhatsApp|Line\/|Snapchat|Twitter|MicroMessenger|wv\)|WebView/i.test(
+      ua
+    ) ||
+    (platform === 'android' && /; wv\)/i.test(ua));
+
+  const isOtherAndroidBrowser =
+    /SamsungBrowser|OPR\/|Opera|EdgA\/|Firefox\/|FxiOS|UCBrowser|YaBrowser|DuckDuckGo|Brave/i.test(
+      ua
+    );
+
+  const isChromeIOS = /CriOS\//i.test(ua);
+  const isChromeAndroid =
+    platform === 'android' &&
+    /Chrome\//i.test(ua) &&
+    !isOtherAndroidBrowser &&
+    !isInAppBrowser;
+  const isChromeDesktop =
+    platform === 'desktop' && /Chrome\//i.test(ua) && !/Edg\/|OPR\//i.test(ua);
+
+  const isChrome = isChromeAndroid || isChromeIOS || isChromeDesktop;
+  const isIOSSafari =
+    platform === 'ios' &&
+    /Safari\//i.test(ua) &&
+    !isChromeIOS &&
+    !/FxiOS|EdgiOS|OPiOS/i.test(ua) &&
+    !isInAppBrowser;
+
+  const isExternalBrowser =
+    platform !== 'desktop' && !isChrome && !isIOSSafari;
+
+  const shouldSuggestChrome =
+    platform !== 'desktop' && (isInAppBrowser || (platform === 'android' && !isChrome));
+
+  let openInChromeUrl: string | null = null;
+  try {
+    const loc = window.location;
+    if (loc.protocol === 'https:') {
+      const targetWithoutScheme = `${loc.host}${loc.pathname}${loc.search}${loc.hash}`;
+      if (platform === 'android') {
+        const fallback = encodeURIComponent(loc.href);
+        openInChromeUrl = `intent://${targetWithoutScheme}#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${fallback};end`;
+      } else if (platform === 'ios') {
+        openInChromeUrl = `googlechromes://${targetWithoutScheme}`;
+      }
+    }
+  } catch {
+    openInChromeUrl = null;
+  }
+
+  return {
+    platform,
+    isChrome,
+    isInAppBrowser,
+    isExternalBrowser,
+    isIOSSafari,
+    shouldSuggestChrome,
+    openInChromeUrl,
+  };
+}
+
 export async function getBrowserLocationPermissionState(): Promise<BrowserPermissionState> {
   try {
     if (typeof navigator !== 'undefined' && navigator.permissions?.query) {

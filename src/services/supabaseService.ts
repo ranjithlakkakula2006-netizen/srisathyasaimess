@@ -24,8 +24,12 @@ export const ORDER_STATS_SELECT_COLUMNS =
 export const REVIEW_SELECT_COLUMNS =
   'id, order_id, order_number, customer_name, rating, comment, food_taste_rating, delivery_rating, status, owner_reply, created_at';
 export const RESTAURANT_CONFIG_COLUMNS =
+  'id, name, address, place_id, maps_url, latitude, longitude, max_delivery_meters, max_delivery_km, delivery_charge, rate_per_km, is_active, is_closed_today, closed_date, closed_at, updated_at';
+export const RESTAURANT_CONFIG_COLUMNS_LEGACY =
   'id, name, address, place_id, maps_url, latitude, longitude, max_delivery_meters, rate_per_km, is_active, is_closed_today, closed_date, closed_at, updated_at';
 export const DELIVERY_PRICING_COLUMNS =
+  'id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, delivery_charge, max_delivery_km, radius_restriction_enabled, updated_at';
+export const DELIVERY_PRICING_COLUMNS_LEGACY =
   'id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, updated_at';
 
 const MENU_CACHE_STORAGE_KEY = 'sai_mess_menu_cache_v2';
@@ -146,11 +150,31 @@ export function normalizeOrderItems(items: any[] | undefined | null): OrderItem[
 }
 
 export function normalizeOrderRecord(order: any): Order {
+  const deliveryFee = Number(order?.delivery_charge ?? order?.delivery_fee ?? 0);
+  const finalTotal = Number(order?.total_amount ?? order?.final_total ?? 0);
+  const custLat =
+    order?.customer_lat !== undefined && order?.customer_lat !== null
+      ? Number(order.customer_lat)
+      : order?.customer_latitude !== undefined && order?.customer_latitude !== null
+      ? Number(order.customer_latitude)
+      : null;
+  const custLng =
+    order?.customer_lng !== undefined && order?.customer_lng !== null
+      ? Number(order.customer_lng)
+      : order?.customer_longitude !== undefined && order?.customer_longitude !== null
+      ? Number(order.customer_longitude)
+      : null;
   return {
     ...order,
+    customer_lat: custLat,
+    customer_lng: custLng,
+    customer_latitude: custLat,
+    customer_longitude: custLng,
     subtotal: Number(order?.subtotal || 0),
-    delivery_fee: Number(order?.delivery_fee || 0),
-    final_total: Number(order?.final_total || 0),
+    delivery_charge: deliveryFee,
+    delivery_fee: deliveryFee,
+    total_amount: finalTotal,
+    final_total: finalTotal,
     items: normalizeOrderItems(order?.items),
   } as Order;
 }
@@ -622,14 +646,24 @@ export async function loadRestaurantAndPricingConfig(
       return { restaurant: null, pricingConfig: null };
     }
     try {
-      const [{ data: restData }, { data: priceData }] = await Promise.all([
-        client.from('restaurants').select(RESTAURANT_CONFIG_COLUMNS).limit(1).maybeSingle(),
-        client
+      let restRes = await client.from('restaurants').select(RESTAURANT_CONFIG_COLUMNS).limit(1).maybeSingle();
+      if (restRes.error && extractMissingColumn(restRes.error)) {
+        restRes = await client.from('restaurants').select(RESTAURANT_CONFIG_COLUMNS_LEGACY).limit(1).maybeSingle();
+      }
+      let priceRes = await client
+        .from('delivery_pricing_config')
+        .select(DELIVERY_PRICING_COLUMNS)
+        .eq('id', 'default')
+        .maybeSingle();
+      if (priceRes.error && extractMissingColumn(priceRes.error)) {
+        priceRes = await client
           .from('delivery_pricing_config')
-          .select(DELIVERY_PRICING_COLUMNS)
+          .select(DELIVERY_PRICING_COLUMNS_LEGACY)
           .eq('id', 'default')
-          .maybeSingle(),
-      ]);
+          .maybeSingle();
+      }
+      const restData = restRes.data;
+      const priceData = priceRes.data;
       const resolved: SharedRestaurantAndPricingConfig = {
         restaurant: (restData as Record<string, any> | null) || null,
         pricingConfig: (priceData as Record<string, any> | null) || null,
@@ -923,6 +957,10 @@ const OPTIONAL_ORDER_COLUMNS = [
   'coupon_code',
   'idempotency_key',
   'payment_verified_at',
+  'customer_lat',
+  'customer_lng',
+  'delivery_charge',
+  'total_amount',
 ];
 
 const OPTIONAL_ORDER_ITEM_COLUMNS = ['user_id', 'item_name'];
@@ -945,9 +983,61 @@ export async function createOrder(
     (orderPayload as any).order_number || generateUniqueOrderNumber();
   const now = new Date().toISOString();
 
+  const custLat =
+    (orderPayload as any).customer_lat ?? orderPayload.customer_latitude ?? null;
+  const custLng =
+    (orderPayload as any).customer_lng ?? orderPayload.customer_longitude ?? null;
+  const deliveryFeeVal = Number(
+    (orderPayload as any).delivery_charge ?? orderPayload.delivery_fee ?? 0
+  );
+  const totalAmountVal = Number(
+    (orderPayload as any).total_amount ?? orderPayload.final_total ?? 0
+  );
+
+  // Attempt server-side verified RPC first (recalculates Haversine distance, item prices, delivery_charge, and total_amount)
+  if (typeof custLat === 'number' && typeof custLng === 'number' && Number.isFinite(custLat) && Number.isFinite(custLng)) {
+    try {
+      const { data: rpcOrder, error: rpcError } = await client.rpc('place_verified_order', {
+        p_order_number: orderNumber,
+        p_customer_name: orderPayload.customer_name,
+        p_customer_phone: orderPayload.customer_phone,
+        p_customer_email: orderPayload.customer_email || null,
+        p_delivery_address: orderPayload.delivery_address,
+        p_customer_lat: custLat,
+        p_customer_lng: custLng,
+        p_items: items.map((i) => ({
+          food_item_id: String(i.food_item_id || ''),
+          quantity: i.quantity,
+        })),
+        p_payment_method: orderPayload.payment_method || 'cash_on_delivery',
+        p_notes: orderPayload.notes || null,
+        p_customer_id: orderPayload.customer_id || null,
+        p_location_id: (orderPayload as any).location_id || null,
+        p_gps_accuracy: orderPayload.gps_accuracy ?? null,
+        p_coupon_code: (orderPayload as any).coupon_code || null,
+        p_idempotency_key: (orderPayload as any).idempotency_key || null,
+      });
+      if (!rpcError && rpcOrder) {
+        return normalizeOrderRecord(rpcOrder);
+      }
+      if (rpcError) {
+        const rpcMsg = String(rpcError.message || '');
+        if (/outside delivery area|sold out|valid customer latitude|not found|invalid quantity/i.test(rpcMsg)) {
+          throw new Error(rpcMsg);
+        }
+        // If RPC does not exist yet (PGRST202 / 42883), fall through to Express API / table insert
+      }
+    } catch (rpcCaught: any) {
+      const msg = String(rpcCaught?.message || '');
+      if (/outside delivery area|sold out|valid customer latitude|not found|invalid quantity/i.test(msg)) {
+        throw rpcCaught;
+      }
+    }
+  }
+
   const distanceNote =
     orderPayload.distance_km !== undefined && orderPayload.distance_km !== null
-      ? `Distance: ${orderPayload.distance_km} KM${
+      ? `Distance: ${Number(orderPayload.distance_km).toFixed(1)} km${
           orderPayload.delivery_tier_label ? ` (${orderPayload.delivery_tier_label})` : ''
         }`
       : '';
@@ -967,23 +1057,27 @@ export async function createOrder(
     customer_email: orderPayload.customer_email || null,
     delivery_address: orderPayload.delivery_address,
     location_id: (orderPayload as any).location_id || null,
-    customer_latitude: orderPayload.customer_latitude ?? null,
-    customer_longitude: orderPayload.customer_longitude ?? null,
+    customer_lat: custLat,
+    customer_lng: custLng,
+    customer_latitude: custLat,
+    customer_longitude: custLng,
     gps_accuracy: orderPayload.gps_accuracy ?? null,
     google_maps_url:
       orderPayload.google_maps_url ||
-      (orderPayload.customer_latitude && orderPayload.customer_longitude
-        ? `https://www.google.com/maps?q=${orderPayload.customer_latitude},${orderPayload.customer_longitude}`
+      (custLat && custLng
+        ? `https://www.google.com/maps?q=${custLat},${custLng}`
         : null),
     distance_km: orderPayload.distance_km ?? null,
     delivery_tier_label: orderPayload.delivery_tier_label || null,
     location_share_consent: orderPayload.location_share_consent !== false,
     subtotal: Number(orderPayload.subtotal),
-    delivery_fee: Number(orderPayload.delivery_fee || 0),
+    delivery_charge: deliveryFeeVal,
+    delivery_fee: deliveryFeeVal,
     discount_amount: Number((orderPayload as any).discount_amount || 0),
     coupon_code: (orderPayload as any).coupon_code || null,
     idempotency_key: (orderPayload as any).idempotency_key || null,
-    final_total: Number(orderPayload.final_total),
+    total_amount: totalAmountVal,
+    final_total: totalAmountVal,
     payment_method: orderPayload.payment_method,
     payment_status: orderPayload.payment_status,
     order_status: orderPayload.order_status || 'new',

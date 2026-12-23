@@ -52,8 +52,12 @@ class MainActivity : AppCompatActivity() {
 
     private val trustedHosts: Set<String> by lazy {
         val configuredHost = Uri.parse(BuildConfig.WEBSITE_URL).host
+        val vercelHost = BuildConfig.VERCEL_HOST.trim().lowercase()
         buildSet {
-            if (!configuredHost.isNullOrBlank()) add(configuredHost)
+            if (!configuredHost.isNullOrBlank()) add(configuredHost.lowercase())
+            if (vercelHost.isNotBlank()) add(vercelHost)
+            add("srisathyasaimess.com")
+            add("www.srisathyasaimess.com")
             add("ais-pre-nhcxom6l5trpu7ab7wdzar-374489365300.asia-northeast1.run.app")
             add("ais-dev-nhcxom6l5trpu7ab7wdzar-374489365300.asia-northeast1.run.app")
         }
@@ -350,10 +354,14 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     val statusCode = (exception as? ApiException)?.statusCode
-                    if (!isDeviceLocationEnabled()) {
+                    if (statusCode == LocationSettingsStatusCodes.SETTINGS_CHANGE_UNAVAILABLE) {
+                        notifyWebLocationState(
+                            gpsEnabled = isDeviceLocationEnabled(),
+                            hasPermission = hasLocationPermission(),
+                            reason = "SETTINGS_CHANGE_UNAVAILABLE"
+                        )
+                    } else if (!isDeviceLocationEnabled()) {
                         launchFallbackLocationSettings()
-                    } else if (statusCode == LocationSettingsStatusCodes.SETTINGS_CHANGE_UNAVAILABLE) {
-                        fetchHighAccuracyLocationAndNotify()
                     } else {
                         notifyWebLocationState(
                             gpsEnabled = false,
@@ -416,20 +424,88 @@ class MainActivity : AppCompatActivity() {
                         accuracy = location.accuracy.toDouble()
                     )
                 } else {
-                    // Let WebView Geolocation API attempt one high-accuracy fix if Fused API returned null
-                    notifyWebLocationState(
-                        gpsEnabled = isDeviceLocationEnabled(),
-                        hasPermission = true,
-                        reason = ""
-                    )
+                    fetchBalancedOrLastLocationFallback()
                 }
             }
             .addOnFailureListener {
-                notifyWebLocationState(
-                    gpsEnabled = isDeviceLocationEnabled(),
-                    hasPermission = hasLocationPermission(),
-                    reason = ""
-                )
+                fetchBalancedOrLastLocationFallback()
+            }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun fetchBalancedOrLastLocationFallback() {
+        if (!hasLocationPermission() || !isDeviceLocationEnabled()) {
+            notifyWebLocationState(
+                gpsEnabled = isDeviceLocationEnabled(),
+                hasPermission = hasLocationPermission(),
+                reason = if (isDeviceLocationEnabled()) "" else "GPS_DISABLED"
+            )
+            return
+        }
+
+        val fallbackToken = CancellationTokenSource()
+        locationCancellationTokenSource = fallbackToken
+        fusedLocationClient.getCurrentLocation(
+            Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+            fallbackToken.token
+        )
+            .addOnSuccessListener { balancedLoc: Location? ->
+                if (isValidRealCoordinate(balancedLoc)) {
+                    notifyWebNativeCoordinates(
+                        latitude = balancedLoc!!.latitude,
+                        longitude = balancedLoc.longitude,
+                        accuracy = balancedLoc.accuracy.toDouble()
+                    )
+                } else {
+                    fusedLocationClient.lastLocation
+                        .addOnSuccessListener { lastLoc: Location? ->
+                            if (isValidRealCoordinate(lastLoc)) {
+                                notifyWebNativeCoordinates(
+                                    latitude = lastLoc!!.latitude,
+                                    longitude = lastLoc.longitude,
+                                    accuracy = lastLoc.accuracy.toDouble()
+                                )
+                            } else {
+                                notifyWebLocationState(
+                                    gpsEnabled = isDeviceLocationEnabled(),
+                                    hasPermission = true,
+                                    reason = ""
+                                )
+                            }
+                        }
+                        .addOnFailureListener {
+                            notifyWebLocationState(
+                                gpsEnabled = isDeviceLocationEnabled(),
+                                hasPermission = true,
+                                reason = ""
+                            )
+                        }
+                }
+            }
+            .addOnFailureListener {
+                fusedLocationClient.lastLocation
+                    .addOnSuccessListener { lastLoc: Location? ->
+                        if (isValidRealCoordinate(lastLoc)) {
+                            notifyWebNativeCoordinates(
+                                latitude = lastLoc!!.latitude,
+                                longitude = lastLoc.longitude,
+                                accuracy = lastLoc.accuracy.toDouble()
+                            )
+                        } else {
+                            notifyWebLocationState(
+                                gpsEnabled = isDeviceLocationEnabled(),
+                                hasPermission = true,
+                                reason = ""
+                            )
+                        }
+                    }
+                    .addOnFailureListener {
+                        notifyWebLocationState(
+                            gpsEnabled = isDeviceLocationEnabled(),
+                            hasPermission = true,
+                            reason = ""
+                        )
+                    }
             }
     }
 
@@ -499,6 +575,16 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun requestLocationSettings() {
             openLocationSettings()
+        }
+
+        @JavascriptInterface
+        fun openSystemLocationSettings() {
+            runOnUiThread {
+                if (!isTrustedOrigin(webView.url)) {
+                    return@runOnUiThread
+                }
+                launchFallbackLocationSettings()
+            }
         }
 
         @JavascriptInterface

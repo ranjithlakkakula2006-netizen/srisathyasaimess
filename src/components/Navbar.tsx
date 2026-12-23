@@ -3,6 +3,7 @@ import { ShoppingBag, User, Gift } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useAuth } from '../context/AuthContext';
 import { useCustomerAuth } from '../context/CustomerAuthContext';
+import { useLocation } from '../context/LocationContext';
 import { handleImgError } from '../utils/imageUrl';
 import { CART_TARGET_PULSE_EVENT } from '../utils/flyToCart';
 
@@ -22,6 +23,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   reviewCount = 0,
 }) => {
   const { totalCount, finalTotal } = useCart();
+  const { canOrder, isLocationEnabled, maxRadiusKm } = useLocation();
   useAuth();
   const {
     customer,
@@ -144,12 +146,22 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           <button
             key={`desktop-add-${pulseKey > 0 ? 'active' : 'idle'}-${pulseKey}`}
+            type="button"
             onClick={onOpenCart}
             data-add-cart-target="true"
             aria-label="Open Cart"
-            className={`relative flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-sm transition-all duration-150 shadow-md shadow-[#C8792C]/20 active:scale-95 whitespace-nowrap shrink-0 cursor-pointer ${
-              pulseKey > 0 ? 'animate-add-button-pop' : ''
-            }`}
+            title={
+              canOrder
+                ? 'Open Cart'
+                : isLocationEnabled
+                ? `Delivery only within ${maxRadiusKm} km`
+                : 'Turn on location to open cart'
+            }
+            className={`relative flex items-center gap-2.5 px-4 py-2.5 rounded-lg font-bold text-sm transition-all duration-150 shadow-md whitespace-nowrap shrink-0 cursor-pointer active:scale-95 ${
+              canOrder
+                ? 'bg-[#C8792C] hover:bg-[#B46A21] text-white shadow-[#C8792C]/20'
+                : 'bg-[#C8792C]/85 hover:bg-[#C8792C] text-white border border-[#F4D9A0]/40'
+            } ${pulseKey > 0 ? 'animate-add-button-pop' : ''}`}
           >
             {pulseKey > 0 && (
               <span
@@ -259,12 +271,22 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Cart Button */}
             <button
               key={`mobile-add-${pulseKey > 0 ? 'active' : 'idle'}-${pulseKey}`}
+              type="button"
               onClick={onOpenCart}
               data-add-cart-target="true"
               aria-label="Open Cart"
-              className={`min-h-[34px] relative flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#C8792C] hover:bg-[#B46A21] text-white font-bold text-[11px] transition-all shadow-xs active:scale-95 shrink-0 cursor-pointer ${
-                pulseKey > 0 ? 'animate-add-button-pop' : ''
-              }`}
+              title={
+                canOrder
+                  ? 'Open Cart'
+                  : isLocationEnabled
+                  ? `Delivery only within ${maxRadiusKm} km`
+                  : 'Turn on location to open cart'
+              }
+              className={`min-h-[34px] relative flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-bold text-[11px] transition-all shadow-xs shrink-0 cursor-pointer active:scale-95 ${
+                canOrder
+                  ? 'bg-[#C8792C] hover:bg-[#B46A21] text-white'
+                  : 'bg-[#C8792C]/85 hover:bg-[#C8792C] text-white border border-[#F4D9A0]/40'
+              } ${pulseKey > 0 ? 'animate-add-button-pop' : ''}`}
             >
               {pulseKey > 0 && (
                 <span

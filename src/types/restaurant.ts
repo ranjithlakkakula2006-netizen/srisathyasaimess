@@ -76,6 +76,8 @@ export interface RestaurantOriginConfig {
   place_id?: string | null;
   maps_url: string;
   rate_per_km?: number;
+  delivery_charge?: number;
+  max_delivery_km?: number;
   max_delivery_radius_km?: number;
   radius_restriction_enabled?: boolean;
 }
@@ -89,8 +91,11 @@ export interface DeliveryPricingTier {
 }
 
 export interface DeliveryPricingConfig {
-  pricing_mode?: 'per_km_round' | 'per_km_ceil' | 'slabs';
+  pricing_mode?: 'flat' | 'per_km_round' | 'per_km_ceil' | 'slabs';
+  delivery_charge?: number;
+  flat_delivery_charge?: number;
   rate_per_km?: number;
+  max_delivery_km?: number;
   max_delivery_radius_km?: number;
   radius_restriction_enabled?: boolean;
   tiers: DeliveryPricingTier[];
@@ -133,6 +138,8 @@ export interface Order {
   customer_email?: string;
   delivery_address: string;
   location_id?: string | null;
+  customer_lat?: number | null;
+  customer_lng?: number | null;
   customer_latitude?: number | null;
   customer_longitude?: number | null;
   restaurant_latitude?: number | null;
@@ -155,7 +162,9 @@ export interface Order {
   whatsapp_message_id?: string | null;
   whatsapp_manual_url?: string | null;
   subtotal: number;
+  delivery_charge?: number;
   delivery_fee: number;
+  total_amount?: number;
   final_total: number;
   payment_method: PaymentMethod;
   payment_status: PaymentStatus;

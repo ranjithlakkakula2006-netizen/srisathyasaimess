@@ -22,11 +22,11 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     isLocationEnabled,
     distanceKm: gateDistanceKm,
     deliveryCharge: gateDeliveryCharge,
-    ratePerKm: gateRatePerKm,
-    t,
+    flatDeliveryCharge: gateFlatDeliveryCharge,
+    maxRadiusKm: gateMaxRadiusKm,
     notifyOrderBlocked,
+    retryLocation,
   } = useLocation();
-  const blockedTooltip = t.turnOnToOrder;
   const {
     cart,
     addToCart,
@@ -128,7 +128,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
               </div>
             ) : (
               <>
-                {/* Restaurant-to-Customer Delivery Distance & ₹7/km Pricing Info */}
+                {/* Restaurant-to-Customer Delivery Distance & Flat Delivery Charge */}
                 <div className="p-3 bg-[#FBF4E2] rounded-xl border border-[#F4D9A0] text-xs text-[#5B4632] space-y-1.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-start gap-2 min-w-0">
@@ -140,7 +140,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                         <p className="text-[11px] text-[#5B4632] break-words leading-snug">
                           Delivery Location:{' '}
                           <strong className="font-semibold text-[#3D2D1F]">
-                            {confirmedAddress || 'To be set at Checkout'}
+                            {confirmedAddress || 'Verified via GPS'}
                           </strong>
                         </p>
                         {(customerCity || customerPincode) && (
@@ -154,56 +154,38 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        onClose();
-                        setIsLocationModalOpen(true);
-                      }}
+                      onClick={() => retryLocation()}
                       className="text-[11px] font-bold text-[#C8792C] hover:text-[#B46A21] underline shrink-0 cursor-pointer"
                     >
-                      {confirmedAddress ? 'Change' : 'Set Now'}
+                      Refresh
                     </button>
                   </div>
 
                   <div className="pt-1.5 border-t border-[#F4D9A0]/80 space-y-1 text-[11px]">
                     <div className="flex justify-between gap-2">
-                      <span className="text-[#725941]">Distance:</span>
+                      <span className="text-[#725941]">Distance from Alair:</span>
                       <span className="font-bold text-[#3D2D1F] tabular-nums">
                         {deliveryStatus === 'calculating'
-                          ? 'Calculating...'
+                          ? 'Checking...'
                           : (distanceKm ?? gateDistanceKm) !== null
                           ? `${(distanceKm ?? gateDistanceKm)!.toFixed(1)} km`
-                          : 'Verified at Checkout'}
+                          : 'Pending location'}
                       </span>
                     </div>
-                    {durationText && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-[#725941]">Estimated Driving Duration:</span>
-                        <span className="font-semibold text-[#3D2D1F] tabular-nums">
-                          {deliveryStatus === 'calculating' ? 'Calculating...' : durationText}
-                        </span>
-                      </div>
-                    )}
                     <div className="flex justify-between gap-2">
-                      <span className="text-[#725941]">
-                        Delivery charge (₹{ratePerKm || gateRatePerKm}/km):
-                      </span>
-                      <span className="font-bold text-[#C8792C] tabular-nums">
-                        {deliveryStatus === 'calculating'
-                          ? '...'
-                          : (distanceKm ?? gateDistanceKm) !== null
-                          ? `₹${deliveryStatus === 'calculated' ? deliveryFee : gateDeliveryCharge}`
-                          : 'Calculated at Checkout'}
+                      <span className="text-[#725941]">Delivery rate:</span>
+                      <span className="font-semibold text-[#3D2D1F] tabular-nums">
+                        ₹7/km (No distance limit)
                       </span>
                     </div>
-                    {(distanceKm ?? gateDistanceKm) !== null && (
-                      <p className="pt-1 text-[11px] font-semibold text-[#3D2D1F] tabular-nums">
-                        {t.deliverySummaryLabel(
-                          (distanceKm ?? gateDistanceKm)!.toFixed(1),
-                          deliveryStatus === 'calculated' ? deliveryFee : gateDeliveryCharge,
-                          ratePerKm || gateRatePerKm
-                        )}
-                      </p>
-                    )}
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#725941]">Delivery charge:</span>
+                      <span className="font-bold text-[#C8792C] tabular-nums">
+                        {canOrder && (distanceKm ?? gateDistanceKm) !== null
+                          ? `₹${deliveryFee} (${(distanceKm ?? gateDistanceKm)!.toFixed(1)} km × ₹7)`
+                          : '₹7/km'}
+                      </span>
+                    </div>
                   </div>
 
                   {deliveryStatus === 'error' && (
@@ -312,10 +294,17 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                               {quantity}
                             </span>
                             <button
+                              type="button"
                               onClick={() => addToCart(food_item)}
-                              disabled={isSoldOut}
+                              disabled={isSoldOut || !canOrder}
                               className="p-1 hover:text-emerald-600 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                              title={isSoldOut ? 'Item is Sold Out' : 'Increase quantity'}
+                              title={
+                                isSoldOut
+                                  ? 'Item is Sold Out'
+                                  : !canOrder
+                                  ? `Delivery available within ${gateMaxRadiusKm} km only`
+                                  : 'Increase quantity'
+                              }
                             >
                               <Plus className="w-3.5 h-3.5" />
                             </button>
@@ -420,7 +409,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
               <div className="space-y-1.5 text-xs text-[#4B3929]">
                 <div className="flex justify-between">
-                  <span>Food Subtotal</span>
+                  <span>Item total (subtotal)</span>
                   <span className="font-semibold text-[#3D2D1F] tabular-nums">
                     ₹{subtotal}
                   </span>
@@ -436,26 +425,16 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                       <span className="tabular-nums">-₹{discountAmount}</span>
                     </div>
                   )}
-                <div className="flex justify-between gap-2">
-                  <span>
-                    {(distanceKm ?? gateDistanceKm) !== null
-                      ? `Distance: ${(distanceKm ?? gateDistanceKm)!.toFixed(1)} km, Delivery charge (₹${ratePerKm || gateRatePerKm}/km)`
-                      : `Delivery charge (₹${ratePerKm || gateRatePerKm}/km)`}
-                  </span>
-                  <span className="font-semibold tabular-nums text-[#3D2D1F]">
-                    {deliveryStatus === 'calculating' ? (
-                      <span className="text-[11px] text-[#725941]">Calculating...</span>
-                    ) : (distanceKm ?? gateDistanceKm) !== null ? (
-                      <>₹{deliveryStatus === 'calculated' ? deliveryFee : gateDeliveryCharge}</>
-                    ) : deliveryStatus === 'error' ? (
-                      <span className="text-[11px] text-red-600 font-semibold">Retry at checkout</span>
-                    ) : (
-                      <span className="text-[11px] text-[#725941]">Calculated at checkout</span>
-                    )}
-                  </span>
-                </div>
+                {cart.length > 0 && subtotal > 0 && (
+                  <div className="flex justify-between gap-2">
+                    <span>Delivery charge (₹7/km)</span>
+                    <span className="font-semibold tabular-nums text-[#3D2D1F]">
+                      {canOrder ? `₹${deliveryFee}` : 'Pending location'}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between pt-2 border-t border-[#EFE8DF] text-sm font-bold text-[#3D2D1F]">
-                  <span>Grand Total</span>
+                  <span>Grand total</span>
                   <span className="text-base text-[#C8792C] tabular-nums">
                     ₹{finalTotal}
                   </span>
@@ -509,19 +488,26 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
                   <span>Remove Sold Out Items to Continue</span>
                 </button>
+              ) : !canOrder ? (
+                <button
+                  type="button"
+                  disabled
+                  onClick={() => notifyOrderBlocked(true)}
+                  className="w-full py-3.5 bg-stone-200 border border-stone-300 text-stone-600 font-bold rounded-xl cursor-not-allowed flex items-center justify-center gap-2 text-xs sm:text-sm"
+                >
+                  <MapPin className="w-4 h-4 text-[#C8792C] shrink-0" />
+                  <span>Enable Location to Checkout</span>
+                </button>
               ) : (
                 <button
+                  type="button"
                   onClick={() => {
                     onClose();
                     onProceedToCheckout();
                   }}
                   className="w-full py-3.5 bg-[#C8792C] hover:bg-[#B46A21] active:scale-[0.98] text-white font-bold rounded-xl transition-all shadow-sm flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <span>
-                    {(distanceKm ?? gateDistanceKm) !== null
-                      ? 'Place Order'
-                      : 'Proceed to Checkout'}
-                  </span>
+                  <span>Proceed to Checkout</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               )}

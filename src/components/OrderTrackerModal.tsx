@@ -608,27 +608,28 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
 
                 <div className="space-y-1 pt-1 text-stone-600 text-xs">
                   <div className="flex justify-between">
-                    <span>Food Items Subtotal</span>
+                    <span>Item total (subtotal)</span>
                     <span className="tabular-nums">₹{selectedOrder.subtotal}</span>
                   </div>
+                  {Number(selectedOrder.discount_amount || 0) > 0 && (
+                    <div className="flex justify-between text-emerald-700 font-semibold">
+                      <span>
+                        Coupon Discount{selectedOrder.coupon_code ? ` (${selectedOrder.coupon_code})` : ''}
+                      </span>
+                      <span className="tabular-nums">-₹{selectedOrder.discount_amount}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
-                    <span>
-                      Delivery Charges (
-                      {selectedOrder.delivery_tier_label
-                        ? selectedOrder.delivery_tier_label
-                        : 'Distance Based'}
-                      {selectedOrder.distance_km !== null && selectedOrder.distance_km !== undefined
-                        ? ` • ${Number(selectedOrder.distance_km).toFixed(1)} KM`
-                        : ''}
-                      )
-                    </span>
+                    <span>Delivery charge</span>
                     <span className="tabular-nums font-semibold text-stone-900">
-                      {selectedOrder.delivery_fee === 0 ? 'FREE' : `₹${selectedOrder.delivery_fee}`}
+                      ₹{Number((selectedOrder as any).delivery_charge ?? selectedOrder.delivery_fee ?? 0)}
                     </span>
                   </div>
                   <div className="flex justify-between font-bold text-stone-900 text-sm pt-1 border-t border-stone-200">
-                    <span>Grand Total</span>
-                    <span className="text-amber-900 tabular-nums">₹{selectedOrder.final_total}</span>
+                    <span>Grand total</span>
+                    <span className="text-amber-900 tabular-nums">
+                      ₹{Number((selectedOrder as any).total_amount ?? selectedOrder.final_total ?? 0)}
+                    </span>
                   </div>
                 </div>
               </div>

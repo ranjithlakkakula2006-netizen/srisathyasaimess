@@ -29,7 +29,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 const isProductionMode =
+  IS_VERCEL ||
   process.env.NODE_ENV === 'production' ||
   (process.env.NODE_ENV !== 'development' &&
     fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')));
@@ -108,14 +110,16 @@ app.use(compression({
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// Permanent Image Uploads Storage Directory
-let uploadsDir = path.resolve(__dirname, 'uploads');
+// Permanent Image Uploads Storage Directory (use /tmp on Vercel read-only FS; real uploads go to Supabase Storage)
+let uploadsDir = IS_VERCEL ? '/tmp/uploads' : path.resolve(__dirname, 'uploads');
 try {
   if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
   }
 } catch (err) {
-  console.warn('[STORAGE] Could not create uploads directory in app root, falling back to /tmp/uploads:', err);
+  if (!IS_VERCEL) {
+    console.warn('[STORAGE] Could not create uploads directory in app root, falling back to /tmp/uploads:', err);
+  }
   uploadsDir = '/tmp/uploads';
   try {
     if (!fs.existsSync(uploadsDir)) {
@@ -175,6 +179,9 @@ function scheduleCoalescedDiskWrite(
   delayMs = 250,
   pretty = false
 ): boolean {
+  if (IS_VERCEL) {
+    return false;
+  }
   let entry = pendingDiskWrites.get(filePath);
   if (!entry) {
     entry = {
@@ -207,6 +214,7 @@ function scheduleCoalescedDiskWrite(
 }
 
 function flushAllPendingDiskSavesSync(): void {
+  if (IS_VERCEL) return;
   for (const entry of pendingDiskWrites.values()) {
     if (entry.timer) {
       clearTimeout(entry.timer);
@@ -580,11 +588,13 @@ function getMasterEncryptionKey(): Buffer {
     // continue to fallback
   }
 
-  // 3. Fallback to stable deterministic key and persist to file
-  try {
-    fs.writeFileSync(VAULT_KEY_FILE, DETERMINISTIC_VAULT_KEY.toString('hex'), { mode: 0o600 });
-  } catch {
-    // continue in memory
+  // 3. Fallback to stable deterministic key and persist to file (local only)
+  if (!IS_VERCEL) {
+    try {
+      fs.writeFileSync(VAULT_KEY_FILE, DETERMINISTIC_VAULT_KEY.toString('hex'), { mode: 0o600 });
+    } catch {
+      // continue in memory
+    }
   }
   return DETERMINISTIC_VAULT_KEY;
 }
@@ -836,6 +846,7 @@ function loadApiVault(): void {
 }
 
 function saveApiVault(): void {
+  if (IS_VERCEL) return;
   try {
     const enc = encryptVault(apiVaultState);
     fs.writeFileSync(VAULT_FILE, enc, { mode: 0o600 });
@@ -920,6 +931,7 @@ function loadAdminSlot(): AdminSlotRecord {
 }
 
 function saveAdminSlot(slot: AdminSlotRecord): void {
+  if (IS_VERCEL) return;
   try {
     fs.writeFileSync(ADMIN_SLOT_FILE, JSON.stringify(slot, null, 2), 'utf-8');
   } catch (err) {
@@ -942,6 +954,7 @@ try {
 }
 
 function saveOwnerPassword(password: string): void {
+  if (IS_VERCEL) return;
   try {
     fs.writeFileSync(OWNER_PASSWORD_FILE, JSON.stringify({ password, updated_at: new Date().toISOString() }, null, 2), 'utf-8');
   } catch (err) {
@@ -1084,7 +1097,28 @@ try {
   console.warn('Could not read closure state file:', e);
 }
 
+function persistAppSettingToSupabase(key: string, value: unknown): void {
+  const client = getSupabaseWriteClient() || supabase;
+  if (!client || !isSupabaseConfigured || !SUPABASE_SERVICE_ROLE_KEY) return;
+  void Promise.resolve(
+    client.from('app_settings').upsert(
+      [
+        {
+          key,
+          value,
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      { onConflict: 'key' }
+    )
+  ).catch(() => {
+    // Non-fatal if app_settings migration has not run yet
+  });
+}
+
 function saveRestaurantClosureState(): void {
+  persistAppSettingToSupabase('restaurant_closure', restaurantClosureState);
+  if (IS_VERCEL) return;
   try {
     fs.writeFileSync(RESTAURANT_CLOSURE_FILE, JSON.stringify(restaurantClosureState, null, 2), 'utf-8');
   } catch (err) {
@@ -1409,39 +1443,46 @@ let memoryOrderCounter = 1002;
 let orderStatusOverrides: OrderStatusOverrideRecord[] = [];
 let memoryCustomerLocations: CustomerLocationRecord[] = [];
 
+const DEFAULT_FLAT_DELIVERY_CHARGE = 0;
 const DELIVERY_RATE_PER_KM = 7;
 
 const DEFAULT_DELIVERY_PRICING: DeliveryPricingConfig = {
   pricing_mode: 'per_km_round',
+  delivery_charge: 0,
+  flat_delivery_charge: 0,
   rate_per_km: DELIVERY_RATE_PER_KM,
-  max_delivery_radius_km: 8,
+  max_delivery_km: 0,
+  max_delivery_radius_km: 0,
   radius_restriction_enabled: false,
-  tiers: [
-    { id: 'tier-0-2', label: '0–2 KM', min_km: 0, max_km: 2, charge: 14 },
-    { id: 'tier-2-5', label: '2–5 KM', min_km: 2, max_km: 5, charge: 35 },
-    { id: 'tier-5-8', label: '5–8 KM', min_km: 5, max_km: 8, charge: 56 },
-  ],
+  tiers: [],
   above_10km_mode: 'per_km',
-  above_10km_flat_fee: 70,
+  above_10km_flat_fee: 0,
   above_10km_per_km_rate: DELIVERY_RATE_PER_KM,
   above_10km_message:
-    'Delivery charges are calculated automatically based on road driving distance from Sri Sathya Sai Mess (₹7/km).',
+    'Doorstep delivery available from Alair at ₹7 per km (no distance limit).',
   updated_at: new Date().toISOString(),
 };
 
 let deliveryPricingConfig: DeliveryPricingConfig = {
   ...DEFAULT_DELIVERY_PRICING,
-  tiers: DEFAULT_DELIVERY_PRICING.tiers.map((t) => ({ ...t })),
+  tiers: [],
 };
 
-const MAX_DELIVERY_RADIUS_KM =
-  Number(process.env.MAX_DELIVERY_RADIUS_KM) > 0
-    ? Number(process.env.MAX_DELIVERY_RADIUS_KM)
-    : 8;
+const MAX_DELIVERY_RADIUS_KM = 0;
+
+function getEffectiveRatePerKm(): number {
+  const configured = Number(
+    deliveryPricingConfig.above_10km_per_km_rate ?? deliveryPricingConfig.rate_per_km
+  );
+  return Number.isFinite(configured) && configured > 0 ? configured : DELIVERY_RATE_PER_KM;
+}
 
 function getEffectiveMaxRadiusKm(): number {
-  const configured = Number(deliveryPricingConfig.max_delivery_radius_km);
-  return Number.isFinite(configured) && configured > 0 ? configured : MAX_DELIVERY_RADIUS_KM;
+  return 0;
+}
+
+function getEffectiveFlatDeliveryCharge(): number {
+  return 0;
 }
 
 function isRadiusRestrictionEnabled(): boolean {
@@ -1452,39 +1493,23 @@ function loadDeliveryPricingConfig(): void {
   try {
     if (fs.existsSync(DELIVERY_PRICING_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DELIVERY_PRICING_FILE, 'utf-8'));
-      if (parsed && Array.isArray(parsed.tiers) && parsed.tiers.length > 0) {
-        const parsedMode =
-          parsed.pricing_mode === 'slabs' || parsed.pricing_mode === 'per_km_ceil' || parsed.pricing_mode === 'per_km_round'
-            ? parsed.pricing_mode
-            : 'per_km_round';
-        const parsedMaxRadius = Number(parsed.max_delivery_radius_km);
+      if (parsed && typeof parsed === 'object') {
+        const parsedRate = Number(parsed.above_10km_per_km_rate ?? parsed.rate_per_km);
+        const effectiveRate =
+          Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : DELIVERY_RATE_PER_KM;
         deliveryPricingConfig = {
-          pricing_mode: parsedMode,
-          rate_per_km: Math.max(0, Number(parsed.rate_per_km ?? DELIVERY_RATE_PER_KM)),
-          max_delivery_radius_km:
-            Number.isFinite(parsedMaxRadius) && parsedMaxRadius > 0
-              ? parsedMaxRadius
-              : MAX_DELIVERY_RADIUS_KM,
+          pricing_mode: 'per_km_round',
+          delivery_charge: 0,
+          flat_delivery_charge: 0,
+          rate_per_km: effectiveRate,
+          max_delivery_km: 0,
+          max_delivery_radius_km: 0,
           radius_restriction_enabled: false,
-          tiers: parsed.tiers
-            .map((t: any, idx: number) => ({
-              id: String(t.id || `tier-${idx}`),
-              label: String(t.label || `${t.min_km}–${t.max_km} KM`),
-              min_km: Number(t.min_km) || 0,
-              max_km: Number(t.max_km) || 0,
-              charge: Math.max(0, Number(t.charge) || 0),
-            }))
-            .sort((a: DeliveryPricingTier, b: DeliveryPricingTier) => a.min_km - b.min_km),
-          above_10km_mode:
-            parsed.above_10km_mode === 'flat' || parsed.above_10km_mode === 'per_km' || parsed.above_10km_mode === 'check_availability'
-              ? parsed.above_10km_mode
-              : 'per_km',
-          above_10km_flat_fee: Math.max(0, Number(parsed.above_10km_flat_fee ?? 70)),
-          above_10km_per_km_rate: Math.max(0, Number(parsed.above_10km_per_km_rate ?? DELIVERY_RATE_PER_KM)),
-          above_10km_message:
-            typeof parsed.above_10km_message === 'string' && parsed.above_10km_message.trim()
-              ? parsed.above_10km_message.trim()
-              : DEFAULT_DELIVERY_PRICING.above_10km_message,
+          tiers: [],
+          above_10km_mode: 'per_km',
+          above_10km_flat_fee: 0,
+          above_10km_per_km_rate: effectiveRate,
+          above_10km_message: `Doorstep delivery available from Alair at ₹${effectiveRate} per km (no distance limit).`,
           updated_at: parsed.updated_at || new Date().toISOString(),
         };
         return;
@@ -1497,6 +1522,8 @@ function loadDeliveryPricingConfig(): void {
 }
 
 function saveDeliveryPricingConfig(): boolean {
+  persistAppSettingToSupabase('delivery_pricing', deliveryPricingConfig);
+  if (IS_VERCEL) return true;
   try {
     const tmp = `${DELIVERY_PRICING_FILE}.tmp.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(deliveryPricingConfig, null, 2), 'utf-8');
@@ -1520,7 +1547,7 @@ function calculateHaversineKm(lat1: number, lon1: number, lat2: number, lon2: nu
   return Number((EARTH_RADIUS_KM * c).toFixed(2));
 }
 
-function evaluateDeliveryCharge(distanceKm: number, distanceMeters?: number): {
+function evaluateDeliveryCharge(distanceKm: number, _distanceMeters?: number): {
   available: boolean;
   eligible: boolean;
   deliveryFee: number;
@@ -1529,14 +1556,12 @@ function evaluateDeliveryCharge(distanceKm: number, distanceMeters?: number): {
   tierLabel: string;
   message?: string;
 } {
-  const effectiveMeters =
-    typeof distanceMeters === 'number' && Number.isFinite(distanceMeters)
-      ? Math.max(0, Math.round(distanceMeters))
-      : Math.max(0, Math.round((Number(distanceKm) || 0) * 1000));
-  const effectiveDistanceKm = Number((effectiveMeters / 1000).toFixed(2));
-  const ratePerKm: number = DELIVERY_RATE_PER_KM; // ₹7/km strictly enforced on backend
+  const effectiveDistanceKm = Number.isFinite(distanceKm) && distanceKm > 0
+    ? Number(distanceKm.toFixed(2))
+    : 0;
+  const ratePerKm = getEffectiveRatePerKm();
   const deliveryFee =
-    effectiveMeters > 0 ? Math.max(1, Math.round(effectiveDistanceKm * ratePerKm)) : 0;
+    effectiveDistanceKm > 0 ? Math.max(1, Math.round(effectiveDistanceKm * ratePerKm)) : 0;
 
   return {
     available: true,
@@ -1544,10 +1569,8 @@ function evaluateDeliveryCharge(distanceKm: number, distanceMeters?: number): {
     deliveryFee,
     billableKm: effectiveDistanceKm,
     ratePerKm,
-    tierLabel:
-      effectiveMeters === 0
-        ? 'At Restaurant (₹0)'
-        : `${effectiveDistanceKm.toFixed(1)} km × ₹${ratePerKm}/km`,
+    tierLabel: `${effectiveDistanceKm.toFixed(1)} km × ₹${ratePerKm}/km`,
+    message: `Great! We deliver to your location (${effectiveDistanceKm.toFixed(1)} km away · ₹${deliveryFee} delivery)`,
   };
 }
 
@@ -1893,7 +1916,14 @@ const customerSessions = new Map<string, string>();
 
 const ADMIN_SESSIONS_FILE = path.resolve(__dirname, '.admin-sessions.json');
 
+const ADMIN_SESSION_TTL_MS = 30 * 24 * 3600 * 1000; // 30 days
+
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
+}
+
 function loadAdminSessions(): void {
+  if (IS_VERCEL) return;
   try {
     if (fs.existsSync(ADMIN_SESSIONS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(ADMIN_SESSIONS_FILE, 'utf-8'));
@@ -1911,6 +1941,7 @@ function loadAdminSessions(): void {
 }
 
 function saveAdminSessions(): void {
+  if (IS_VERCEL) return;
   try {
     const tmp = `${ADMIN_SESSIONS_FILE}.tmp.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(Array.from(activeSessions), null, 2), 'utf-8');
@@ -1920,7 +1951,84 @@ function saveAdminSessions(): void {
   }
 }
 
-// Load admin sessions at startup
+async function persistAdminSession(
+  token: string,
+  meta?: { email?: string; userId?: string }
+): Promise<void> {
+  if (!token) return;
+  activeSessions.add(token);
+  saveAdminSessions();
+
+  if (supabase && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      const expiresAt = new Date(Date.now() + ADMIN_SESSION_TTL_MS).toISOString();
+      await supabase.from('admin_sessions').upsert(
+        [
+          {
+            token_hash: hashSessionToken(token),
+            admin_email: meta?.email || adminSlotState.admin_email || OWNER_ADMIN_EMAIL || null,
+            admin_user_id: meta?.userId || null,
+            expires_at: expiresAt,
+          },
+        ],
+        { onConflict: 'token_hash' }
+      );
+    } catch (err) {
+      console.warn('[ADMIN SESSIONS] Could not persist session to Supabase:', err);
+    }
+  }
+}
+
+async function verifyAdminSessionToken(token: string): Promise<{ valid: boolean; email?: string }> {
+  if (!token) return { valid: false };
+  loadAdminSessions();
+  if (activeSessions.has(token)) {
+    return { valid: true, email: adminSlotState.admin_email || OWNER_ADMIN_EMAIL };
+  }
+  if (supabase && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      const { data, error } = await supabase
+        .from('admin_sessions')
+        .select('admin_email, expires_at')
+        .eq('token_hash', hashSessionToken(token))
+        .maybeSingle();
+      if (!error && data?.expires_at && new Date(data.expires_at).getTime() > Date.now()) {
+        activeSessions.add(token);
+        return { valid: true, email: data.admin_email || adminSlotState.admin_email || OWNER_ADMIN_EMAIL };
+      }
+    } catch {
+      // Fall through to JWT check
+    }
+  }
+  return { valid: false };
+}
+
+async function revokeAdminSession(token: string): Promise<void> {
+  if (!token) return;
+  activeSessions.delete(token);
+  saveAdminSessions();
+  if (supabase && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      await supabase.from('admin_sessions').delete().eq('token_hash', hashSessionToken(token));
+    } catch {
+      // Non-fatal
+    }
+  }
+}
+
+async function clearAllAdminSessions(): Promise<void> {
+  activeSessions.clear();
+  saveAdminSessions();
+  if (supabase && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      await supabase.from('admin_sessions').delete().neq('token_hash', '');
+    } catch {
+      // Non-fatal
+    }
+  }
+}
+
+// Load admin sessions at startup (local dev only)
 loadAdminSessions();
 
 const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -1935,8 +2043,8 @@ const requireAdmin = async (req: Request, res: Response, next: NextFunction): Pr
     res.status(403).json({ error: 'Forbidden: Access denied. Owner administrator privileges required. Customer accounts cannot manage API keys or system settings.' });
     return;
   }
-  loadAdminSessions();
-  if (activeSessions.has(token)) {
+  const sessionCheck = await verifyAdminSessionToken(token);
+  if (sessionCheck.valid) {
     next();
     return;
   }
@@ -2881,6 +2989,7 @@ function loadCustomerSessions(): void {
 }
 
 function saveCustomerSessions(): void {
+  if (IS_VERCEL) return;
   try {
     const tmp = `${CUSTOMER_SESSIONS_FILE}.tmp.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(activeCustomerSessions, null, 2), 'utf-8');
@@ -3601,6 +3710,7 @@ function getEffectivePromoCouponStatus(coupon: PromoCoupon): 'active' | 'inactiv
 }
 
 function loadPersistedPromoCoupons(): void {
+  if (IS_VERCEL) return;
   try {
     if (fs.existsSync(PROMO_COUPONS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(PROMO_COUPONS_FILE, 'utf-8'));
@@ -3617,14 +3727,52 @@ function loadPersistedPromoCoupons(): void {
 }
 
 function savePersistedPromoCoupons(): void {
+  if (IS_VERCEL) return;
   scheduleCoalescedDiskWrite(PROMO_COUPONS_FILE, () => memoryPromoCoupons, 250, false);
 }
 
-async function syncPromoCouponToSupabase(coupon: PromoCoupon): Promise<void> {
-  const writeClient = getSupabaseWriteClient() || supabase;
-  if (!writeClient || !isSupabaseConfigured) return;
+interface SupabaseCouponSyncResult {
+  ok: boolean;
+  error?: string;
+  notConfigured?: boolean;
+}
+
+function normalizePromoCouponRow(row: any): PromoCoupon {
+  const normalized: PromoCoupon = {
+    id: String(row.id),
+    code: String(row.code || '').toUpperCase(),
+    offer_type: row.offer_type === 'fixed' ? 'fixed' : 'percentage',
+    discount_value: Number(row.discount_value || 0),
+    min_order_value: Number(row.min_order_value || 0),
+    max_discount_cap: Number(row.max_discount_cap || 0),
+    valid_days: Number(row.valid_days || 7),
+    valid_from: String(row.valid_from || '').slice(0, 10),
+    valid_until: String(row.valid_until || '').slice(0, 10),
+    status: (row.status || 'active') as 'active' | 'inactive' | 'expired',
+    usage_count: Number(row.usage_count || 0),
+    max_uses: row.max_uses !== null && row.max_uses !== undefined ? Number(row.max_uses) : null,
+    description: row.description || undefined,
+    created_at: row.created_at || new Date().toISOString(),
+    updated_at: row.updated_at || new Date().toISOString(),
+  };
+  normalized.status = getEffectivePromoCouponStatus(normalized);
+  return normalized;
+}
+
+async function syncPromoCouponToSupabase(
+  coupon: PromoCoupon,
+  accessToken?: string
+): Promise<SupabaseCouponSyncResult> {
+  const writeClient = getSupabaseWriteClient(accessToken) || supabase;
+  if (!writeClient || !isSupabaseConfigured) {
+    return {
+      ok: false,
+      notConfigured: true,
+      error: 'Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the server.',
+    };
+  }
   try {
-    await writeClient.from('promo_coupons').upsert(
+    const { error } = await writeClient.from('promo_coupons').upsert(
       [
         {
           id: coupon.id,
@@ -3646,63 +3794,67 @@ async function syncPromoCouponToSupabase(coupon: PromoCoupon): Promise<void> {
       ],
       { onConflict: 'id' }
     );
-  } catch {
-    // promo_coupons table may not yet be created in Supabase
+    if (error) {
+      console.error('[COUPONS] Supabase upsert failed:', error.message);
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    const message = err?.message || 'Unexpected Supabase error saving coupon.';
+    console.error('[COUPONS] Supabase upsert exception:', message);
+    return { ok: false, error: message };
   }
 }
 
-async function deletePromoCouponFromSupabase(id: string): Promise<void> {
-  const writeClient = getSupabaseWriteClient() || supabase;
-  if (!writeClient || !isSupabaseConfigured) return;
+async function deletePromoCouponFromSupabase(
+  id: string,
+  accessToken?: string
+): Promise<SupabaseCouponSyncResult> {
+  const writeClient = getSupabaseWriteClient(accessToken) || supabase;
+  if (!writeClient || !isSupabaseConfigured) {
+    return {
+      ok: false,
+      notConfigured: true,
+      error: 'Supabase is not configured on the server.',
+    };
+  }
   try {
-    await writeClient.from('promo_coupons').delete().eq('id', id);
-  } catch {
-    // Non-fatal
+    const { error } = await writeClient.from('promo_coupons').delete().eq('id', id);
+    if (error) {
+      console.error('[COUPONS] Supabase delete failed:', error.message);
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to delete coupon from Supabase.' };
   }
 }
 
-async function refreshPromoCouponsFromSupabase(): Promise<void> {
-  const readClient = getSupabaseWriteClient() || supabase;
-  if (!readClient || !isSupabaseConfigured) return;
+async function refreshPromoCouponsFromSupabase(
+  accessToken?: string
+): Promise<SupabaseCouponSyncResult> {
+  const readClient = getSupabaseWriteClient(accessToken) || supabase;
+  if (!readClient || !isSupabaseConfigured) {
+    return { ok: false, notConfigured: true, error: 'Supabase is not configured on the server.' };
+  }
   try {
     const { data, error } = await readClient
       .from('promo_coupons')
       .select('id, code, offer_type, discount_value, min_order_value, max_discount_cap, valid_days, valid_from, valid_until, status, usage_count, max_uses, description, created_at, updated_at')
       .order('created_at', { ascending: false });
-    if (!error && Array.isArray(data)) {
-      const byId = new Map<string, PromoCoupon>();
-      for (const local of memoryPromoCoupons) {
-        byId.set(local.id, local);
-      }
-      for (const row of data as any[]) {
-        const local = byId.get(row.id);
-        const normalized: PromoCoupon = {
-          id: String(row.id),
-          code: String(row.code || '').toUpperCase(),
-          offer_type: row.offer_type === 'fixed' ? 'fixed' : 'percentage',
-          discount_value: Number(row.discount_value || 0),
-          min_order_value: Number(row.min_order_value || 0),
-          max_discount_cap: Number(row.max_discount_cap || 0),
-          valid_days: Number(row.valid_days || 7),
-          valid_from: String(row.valid_from || '').slice(0, 10),
-          valid_until: String(row.valid_until || '').slice(0, 10),
-          status: (row.status || 'active') as 'active' | 'inactive' | 'expired',
-          usage_count: Math.max(Number(row.usage_count || 0), Number(local?.usage_count || 0)),
-          max_uses: row.max_uses !== null && row.max_uses !== undefined ? Number(row.max_uses) : null,
-          description: row.description || undefined,
-          created_at: row.created_at || new Date().toISOString(),
-          updated_at: row.updated_at || new Date().toISOString(),
-        };
-        normalized.status = getEffectivePromoCouponStatus(normalized);
-        byId.set(normalized.id, normalized);
-      }
-      memoryPromoCoupons = Array.from(byId.values()).sort(
-        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-      );
+    if (error) {
+      console.warn('[COUPONS] Supabase fetch failed:', error.message);
+      return { ok: false, error: error.message };
+    }
+    if (Array.isArray(data)) {
+      memoryPromoCoupons = (data as any[])
+        .map(normalizePromoCouponRow)
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
       savePersistedPromoCoupons();
     }
-  } catch {
-    // Non-fatal
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to fetch coupons from Supabase.' };
   }
 }
 
@@ -4439,8 +4591,7 @@ app.post('/api/auth/register-single-admin', async (req: Request, res: Response):
 
   // Generate active session token
   const sessionToken = supabaseSessionToken || `sess_${crypto.randomBytes(24).toString('hex')}`;
-  activeSessions.add(sessionToken);
-  saveAdminSessions();
+  await persistAdminSession(sessionToken, { email: cleanEmail, userId: supabaseUserId || 'owner-admin-1' });
 
   res.status(201).json({
     success: true,
@@ -4673,8 +4824,10 @@ app.post('/api/auth/login', async (req: Request, res: Response): Promise<void> =
     try {
       const { data, error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
       if (!error && data?.session) {
-        activeSessions.add(data.session.access_token);
-        saveAdminSessions();
+        await persistAdminSession(data.session.access_token, {
+          email: data.user.email || cleanEmail,
+          userId: data.user.id,
+        });
         res.json({
           token: data.session.access_token,
           user: {
@@ -4699,8 +4852,10 @@ app.post('/api/auth/login', async (req: Request, res: Response): Promise<void> =
     (passwordHash === adminSlotState.password_hash || (Boolean(currentOwnerPassword) && password === currentOwnerPassword))
   ) {
     const sessionToken = `sess_${crypto.randomBytes(24).toString('hex')}`;
-    activeSessions.add(sessionToken);
-    saveAdminSessions();
+    await persistAdminSession(sessionToken, {
+      email: cleanEmail,
+      userId: adminSlotState.supabase_user_id || 'owner-admin-1',
+    });
     res.json({
       token: sessionToken,
       user: {
@@ -4721,8 +4876,10 @@ app.post('/api/auth/login', async (req: Request, res: Response): Promise<void> =
     password === currentOwnerPassword
   ) {
     const sessionToken = `sess_${crypto.randomBytes(24).toString('hex')}`;
-    activeSessions.add(sessionToken);
-    saveAdminSessions();
+    await persistAdminSession(sessionToken, {
+      email: OWNER_ADMIN_EMAIL,
+      userId: 'owner-admin-1',
+    });
     res.json({
       token: sessionToken,
       user: {
@@ -4739,28 +4896,54 @@ app.post('/api/auth/login', async (req: Request, res: Response): Promise<void> =
 });
 
 // Admin Auth: Verify token
-app.get('/api/auth/verify', (req: Request, res: Response): void => {
+app.get('/api/auth/verify', async (req: Request, res: Response): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ valid: false });
     return;
   }
   const token = authHeader.split(' ')[1];
-  loadAdminSessions();
-  if (activeSessions.has(token)) {
-    res.json({ valid: true, user: { email: adminSlotState.admin_email || OWNER_ADMIN_EMAIL, role: 'owner' } });
-  } else {
-    res.status(401).json({ valid: false });
+  const check = await verifyAdminSessionToken(token);
+  if (check.valid) {
+    res.json({ valid: true, user: { email: check.email || adminSlotState.admin_email || OWNER_ADMIN_EMAIL, role: 'owner' } });
+    return;
   }
+  if (token.includes('.')) {
+    try {
+      const supaUser = await verifySupabaseAccessToken(token);
+      if (supaUser?.email) {
+        const userEmail = supaUser.email.toLowerCase().trim();
+        let allowed = userEmail === OWNER_ADMIN_EMAIL.toLowerCase().trim();
+        if (!allowed && supabase && isSupabaseConfigured) {
+          const { data: cfg } = await supabase
+            .from('admin_config')
+            .select('admin_email, auth_user_id')
+            .limit(1)
+            .maybeSingle();
+          if (cfg) {
+            allowed =
+              cfg.auth_user_id === supaUser.id ||
+              String(cfg.admin_email || '').toLowerCase().trim() === userEmail;
+          }
+        }
+        if (allowed) {
+          res.json({ valid: true, user: { email: userEmail, role: 'owner' } });
+          return;
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+  res.status(401).json({ valid: false });
 });
 
 // Admin Auth: Logout
-app.post('/api/auth/logout', (req: Request, res: Response): void => {
+app.post('/api/auth/logout', async (req: Request, res: Response): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1];
-    activeSessions.delete(token);
-    saveAdminSessions();
+    await revokeAdminSession(token);
   }
   res.json({ success: true });
 });
@@ -4948,25 +5131,27 @@ app.post('/api/auth/reset-password', async (req: Request, res: Response): Promis
   saveOwnerPassword(newPassword);
 
   // Revoke all existing sessions for security
-  activeSessions.clear();
+  await clearAllAdminSessions();
 
-  // Persist updated password to .env if available
-  try {
-    const envPath = path.resolve(__dirname, '.env');
-    if (fs.existsSync(envPath)) {
-      let envContent = fs.readFileSync(envPath, 'utf-8');
-      if (envContent.includes('OWNER_ADMIN_PASSWORD=')) {
-        envContent = envContent.replace(
-          /OWNER_ADMIN_PASSWORD="?[^"\r\n]*"?/,
-          `OWNER_ADMIN_PASSWORD="${newPassword}"`
-        );
-      } else {
-        envContent += `\nOWNER_ADMIN_PASSWORD="${newPassword}"\n`;
+  // Persist updated password to .env if available (local dev only)
+  if (!IS_VERCEL) {
+    try {
+      const envPath = path.resolve(__dirname, '.env');
+      if (fs.existsSync(envPath)) {
+        let envContent = fs.readFileSync(envPath, 'utf-8');
+        if (envContent.includes('OWNER_ADMIN_PASSWORD=')) {
+          envContent = envContent.replace(
+            /OWNER_ADMIN_PASSWORD="?[^"\r\n]*"?/,
+            `OWNER_ADMIN_PASSWORD="${newPassword}"`
+          );
+        } else {
+          envContent += `\nOWNER_ADMIN_PASSWORD="${newPassword}"\n`;
+        }
+        fs.writeFileSync(envPath, envContent, 'utf-8');
       }
-      fs.writeFileSync(envPath, envContent, 'utf-8');
+    } catch (fsErr) {
+      console.warn('Could not persist updated password to .env:', fsErr);
     }
-  } catch (fsErr) {
-    console.warn('Could not persist updated password to .env:', fsErr);
   }
 
   console.log(`[PASSWORD RESET] Successfully updated password for ${record.email}. Previous sessions cleared.`);
@@ -7555,9 +7740,18 @@ Sri Sathya Sai Mess 🍽️`;
 // =========================================================================
 
 // List all owner-generated promo coupons (Admin / Owner Only)
-app.get('/api/admin/promo-coupons', requireAdmin, async (_req: Request, res: Response): Promise<void> => {
+app.get('/api/admin/promo-coupons', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const bearerToken = req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.split(' ')[1]
+    : undefined;
   loadPersistedPromoCoupons();
-  await refreshPromoCouponsFromSupabase();
+  const syncRes = await refreshPromoCouponsFromSupabase(bearerToken);
+  if (!syncRes.ok && IS_VERCEL) {
+    res.status(syncRes.notConfigured ? 503 : 500).json({
+      error: syncRes.error || 'Could not load promo coupons from Supabase.',
+    });
+    return;
+  }
   const refreshed = memoryPromoCoupons.map((c) => ({
     ...c,
     status: getEffectivePromoCouponStatus(c),
@@ -7569,7 +7763,11 @@ app.get('/api/admin/promo-coupons', requireAdmin, async (_req: Request, res: Res
 
 // Create a new promo coupon (Admin / Owner Only)
 app.post('/api/admin/promo-coupons', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const bearerToken = req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.split(' ')[1]
+    : undefined;
   loadPersistedPromoCoupons();
+  await refreshPromoCouponsFromSupabase(bearerToken);
   const {
     code,
     offer_type,
@@ -7655,9 +7853,16 @@ app.post('/api/admin/promo-coupons', requireAdmin, async (req: Request, res: Res
   };
   newCoupon.status = getEffectivePromoCouponStatus(newCoupon);
 
+  const syncRes = await syncPromoCouponToSupabase(newCoupon, bearerToken);
+  if (!syncRes.ok && (IS_VERCEL || isSupabaseConfigured)) {
+    res.status(syncRes.notConfigured ? 503 : 500).json({
+      error: `Could not save coupon to Supabase: ${syncRes.error || 'Unknown database error'}. Run the promo_coupons SQL migration in Supabase SQL Editor and verify SUPABASE_SERVICE_ROLE_KEY.`,
+    });
+    return;
+  }
+
   memoryPromoCoupons.unshift(newCoupon);
   savePersistedPromoCoupons();
-  await syncPromoCouponToSupabase(newCoupon);
 
   res.status(201).json({
     success: true,
@@ -7668,7 +7873,11 @@ app.post('/api/admin/promo-coupons', requireAdmin, async (req: Request, res: Res
 
 // Toggle active/inactive status of a promo coupon (Admin / Owner Only)
 app.patch('/api/admin/promo-coupons/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const bearerToken = req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.split(' ')[1]
+    : undefined;
   loadPersistedPromoCoupons();
+  await refreshPromoCouponsFromSupabase(bearerToken);
   const { id } = req.params;
   const idx = memoryPromoCoupons.findIndex((c) => c.id === id);
   if (idx === -1) {
@@ -7676,7 +7885,7 @@ app.patch('/api/admin/promo-coupons/:id', requireAdmin, async (req: Request, res
     return;
   }
 
-  const current = memoryPromoCoupons[idx];
+  const current = { ...memoryPromoCoupons[idx] };
   const requestedStatus = req.body?.status;
   if (requestedStatus === 'active' || requestedStatus === 'inactive') {
     current.status = requestedStatus;
@@ -7684,8 +7893,16 @@ app.patch('/api/admin/promo-coupons/:id', requireAdmin, async (req: Request, res
   current.updated_at = new Date().toISOString();
   current.status = getEffectivePromoCouponStatus(current);
 
+  const syncRes = await syncPromoCouponToSupabase(current, bearerToken);
+  if (!syncRes.ok && (IS_VERCEL || isSupabaseConfigured)) {
+    res.status(syncRes.notConfigured ? 503 : 500).json({
+      error: `Could not update coupon in Supabase: ${syncRes.error || 'Unknown database error'}.`,
+    });
+    return;
+  }
+
+  memoryPromoCoupons[idx] = current;
   savePersistedPromoCoupons();
-  await syncPromoCouponToSupabase(current);
 
   res.json({
     success: true,
@@ -7695,7 +7912,11 @@ app.patch('/api/admin/promo-coupons/:id', requireAdmin, async (req: Request, res
 
 // Delete a promo coupon (Admin / Owner Only)
 app.delete('/api/admin/promo-coupons/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  const bearerToken = req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.split(' ')[1]
+    : undefined;
   loadPersistedPromoCoupons();
+  await refreshPromoCouponsFromSupabase(bearerToken);
   const { id } = req.params;
   const existing = memoryPromoCoupons.find((c) => c.id === id);
   if (!existing) {
@@ -7703,9 +7924,16 @@ app.delete('/api/admin/promo-coupons/:id', requireAdmin, async (req: Request, re
     return;
   }
 
+  const delRes = await deletePromoCouponFromSupabase(id, bearerToken);
+  if (!delRes.ok && (IS_VERCEL || isSupabaseConfigured)) {
+    res.status(delRes.notConfigured ? 503 : 500).json({
+      error: `Could not delete coupon from Supabase: ${delRes.error || 'Unknown database error'}.`,
+    });
+    return;
+  }
+
   memoryPromoCoupons = memoryPromoCoupons.filter((c) => c.id !== id);
   savePersistedPromoCoupons();
-  await deletePromoCouponFromSupabase(id);
 
   res.json({
     success: true,
@@ -7851,19 +8079,47 @@ app.post('/api/coupons/record-use', async (req: Request, res: Response): Promise
   }
 
   loadPersistedPromoCoupons();
-  const promo = memoryPromoCoupons.find((c) => c.code.toUpperCase() === cleanCode);
-  if (promo) {
-    promo.usage_count = (promo.usage_count || 0) + 1;
-    promo.updated_at = new Date().toISOString();
-    promo.status = getEffectivePromoCouponStatus(promo);
-    savePersistedPromoCoupons();
-    await syncPromoCouponToSupabase(promo);
+  const writeClient = getSupabaseWriteClient() || supabase;
+  let updatedPromo: PromoCoupon | undefined;
+
+  if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      const { data: rpcRows, error: rpcErr } = await writeClient.rpc('increment_promo_coupon_usage', {
+        p_code: cleanCode,
+      });
+      if (!rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0) {
+        const hit = memoryPromoCoupons.find((c) => c.code.toUpperCase() === cleanCode);
+        if (hit) {
+          hit.usage_count = Number(rpcRows[0].usage_count || hit.usage_count + 1);
+          hit.status = getEffectivePromoCouponStatus(hit);
+          updatedPromo = hit;
+        }
+      }
+    } catch {
+      // Fallback to refresh + upsert below
+    }
+  }
+
+  if (!updatedPromo) {
+    await refreshPromoCouponsFromSupabase();
+    const promo = memoryPromoCoupons.find((c) => c.code.toUpperCase() === cleanCode);
+    if (promo) {
+      promo.usage_count = (promo.usage_count || 0) + 1;
+      promo.updated_at = new Date().toISOString();
+      promo.status = getEffectivePromoCouponStatus(promo);
+      savePersistedPromoCoupons();
+      await syncPromoCouponToSupabase(promo);
+      updatedPromo = promo;
+    }
+  }
+
+  if (updatedPromo) {
     createAdminNotification({
       type: 'coupon_redeemed',
-      title: `🎟️ Coupon Applied: ${promo.code}`,
-      message: `${customer_name || 'Customer'} used coupon ${promo.code}${order_number ? ` on Order #${order_number}` : ''} (Saved ₹${Math.round(Number(discount_amount || 0))}).`,
+      title: `🎟️ Coupon Applied: ${updatedPromo.code}`,
+      message: `${customer_name || 'Customer'} used coupon ${updatedPromo.code}${order_number ? ` on Order #${order_number}` : ''} (Saved ₹${Math.round(Number(discount_amount || 0))}).`,
       customer_name: customer_name || undefined,
-      coupon_code: promo.code,
+      coupon_code: updatedPromo.code,
       order_number: order_number || undefined,
     });
   }
@@ -8532,10 +8788,10 @@ app.post(
 );
 
 // -----------------------------------------------------------------------------
-// DELIVERY DISTANCE & DYNAMIC CHARGES (₹7 PER KM VIA GOOGLE MAPS ROUTES API)
+// DELIVERY DISTANCE (10 KM HAVERSINE RADIUS & FLAT ₹39 CHARGE)
 // -----------------------------------------------------------------------------
 const RESTAURANT_ORIGIN_FILE = path.resolve(__dirname, '.restaurant-origin.json');
-const OFFICIAL_RESTAURANT_MAPS_URL = 'https://maps.app.goo.gl/sTF3Pd9644NwyzRb8';
+const OFFICIAL_RESTAURANT_MAPS_URL = 'https://maps.app.goo.gl/AChFmMX3kSAQvrVX6?g_st=aw';
 const OFFICIAL_RESTAURANT_PLACE_ID = 'ChIJJaM8KwBfyzsRGP_ODhB1WrE'; // FTID 0x3bcb5f002b3ca325:0xb15a75100eceff18
 const OFFICIAL_RESTAURANT_VERIFIED_LAT = 17.6529488;
 const OFFICIAL_RESTAURANT_VERIFIED_LNG = 79.072832;
@@ -8572,18 +8828,20 @@ const GMP_SOLUTION_ID = 'gmp_mcp_codeassist_v1_aistudio';
 const ORIGIN_CACHE_TTL_MS = 5 * 60 * 1000; // 5m TTL so Supabase restaurant updates take effect promptly
 
 function saveRestaurantOriginToDisk(): boolean {
+  const payload = {
+    name: RESTAURANT_ORIGIN.name,
+    address: RESTAURANT_ORIGIN.address,
+    place_id: RESTAURANT_ORIGIN.place_id,
+    latitude: RESTAURANT_ORIGIN.latitude,
+    longitude: RESTAURANT_ORIGIN.longitude,
+    maps_url: RESTAURANT_ORIGIN.maps_url,
+    rate_per_km: deliveryPricingConfig.rate_per_km ?? RESTAURANT_ORIGIN.rate_per_km ?? 7,
+    resolved_at: RESTAURANT_ORIGIN.resolved_at || Date.now(),
+  };
+  persistAppSettingToSupabase('restaurant_origin', payload);
+  if (IS_VERCEL) return true;
   try {
     const tmp = `${RESTAURANT_ORIGIN_FILE}.tmp.${Date.now()}`;
-    const payload = {
-      name: RESTAURANT_ORIGIN.name,
-      address: RESTAURANT_ORIGIN.address,
-      place_id: RESTAURANT_ORIGIN.place_id,
-      latitude: RESTAURANT_ORIGIN.latitude,
-      longitude: RESTAURANT_ORIGIN.longitude,
-      maps_url: RESTAURANT_ORIGIN.maps_url,
-      rate_per_km: deliveryPricingConfig.rate_per_km ?? RESTAURANT_ORIGIN.rate_per_km ?? 7,
-      resolved_at: RESTAURANT_ORIGIN.resolved_at || Date.now(),
-    };
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
     fs.renameSync(tmp, RESTAURANT_ORIGIN_FILE);
     return true;
@@ -10010,7 +10268,13 @@ async function resolveAndVerifyDeliveryDetails(input: {
     resolvedLon = parsedCoords.longitude;
   }
 
-  const routeResult = await computeGoogleRoadDistance(resolvedLat, resolvedLon);
+  const origin = await ensureRestaurantOriginResolved().catch(() => ({
+    id: RESTAURANT_ORIGIN.id,
+    latitude: RESTAURANT_ORIGIN.latitude ?? OFFICIAL_RESTAURANT_VERIFIED_LAT,
+    longitude: RESTAURANT_ORIGIN.longitude ?? OFFICIAL_RESTAURANT_VERIFIED_LNG,
+    place_id: RESTAURANT_ORIGIN.place_id,
+    source: 'persisted_origin' as const,
+  }));
   if (!resolvedAddress || (locationSource === 'gps' && (!resolvedCity || !resolvedPincode))) {
     const rev = await reverseGeocodeWithGoogle(resolvedLat, resolvedLon).catch(() => null);
     if (rev) {
@@ -10020,16 +10284,15 @@ async function resolveAndVerifyDeliveryDetails(input: {
       if (!resolvedState) resolvedState = rev.state;
     }
   }
-  const pricingEval = evaluateDeliveryCharge(routeResult.distanceKm, routeResult.distanceMeters);
   const haversineKm = calculateHaversineKm(
-    routeResult.restaurantLatitude,
-    routeResult.restaurantLongitude,
+    origin.latitude,
+    origin.longitude,
     resolvedLat,
     resolvedLon
   );
+  const pricingEval = evaluateDeliveryCharge(haversineKm, Math.round(haversineKm * 1000));
   const activeMaxRadiusKm = getEffectiveMaxRadiusKm();
-  const restrictionEnabled = false;
-  // Kilometer delivery limit removed: all verified coordinates are eligible for ordering
+  const restrictionEnabled = true;
   const finalAvailable = pricingEval.available;
   const finalEligible = pricingEval.eligible;
   const finalMessage = pricingEval.message;
@@ -10037,9 +10300,9 @@ async function resolveAndVerifyDeliveryDetails(input: {
   return {
     latitude: resolvedLat,
     longitude: resolvedLon,
-    restaurantLatitude: routeResult.restaurantLatitude,
-    restaurantLongitude: routeResult.restaurantLongitude,
-    restaurantSource: routeResult.restaurantSource,
+    restaurantLatitude: origin.latitude,
+    restaurantLongitude: origin.longitude,
+    restaurantSource: origin.source,
     formatted_address: resolvedAddress,
     city: resolvedCity,
     pincode: resolvedPincode,
@@ -10049,15 +10312,15 @@ async function resolveAndVerifyDeliveryDetails(input: {
     haversineKm,
     maxRadiusKm: activeMaxRadiusKm,
     radiusRestrictionEnabled: restrictionEnabled,
-    distanceKm: routeResult.distanceKm,
-    distanceMiles: routeResult.distanceMiles,
+    distanceKm: haversineKm,
+    distanceMiles: Number((haversineKm * 0.621371).toFixed(2)),
     billableKm: pricingEval.billableKm,
-    ratePerKm: pricingEval.ratePerKm,
-    distanceMeters: routeResult.distanceMeters,
-    durationText: routeResult.durationText,
-    polyline: routeResult.polyline,
-    travelMode: routeResult.travelMode,
-    distanceSource: routeResult.distanceSource,
+    ratePerKm: 0,
+    distanceMeters: Math.round(haversineKm * 1000),
+    durationText: `${Math.max(10, Math.round(haversineKm * 3.5))} mins`,
+    polyline: null,
+    travelMode: AUTHORITATIVE_TRAVEL_MODE,
+    distanceSource: 'haversine',
     deliveryFee: finalAvailable ? pricingEval.deliveryFee : 0,
     deliveryAvailable: finalAvailable,
     eligible: finalEligible,
@@ -10066,14 +10329,17 @@ async function resolveAndVerifyDeliveryDetails(input: {
   };
 }
 
-// Endpoint: Server-side Haversine distance lookup (all distances eligible)
+// Endpoint: Server-side Haversine 10 km radius validation
 app.post('/api/delivery/validate-radius', async (req: Request, res: Response): Promise<void> => {
-  const parsed = parseValidCoordinates(req.body?.customer_latitude, req.body?.customer_longitude);
+  const lat = req.body?.customer_lat ?? req.body?.customer_latitude;
+  const lng = req.body?.customer_lng ?? req.body?.customer_longitude;
+  const parsed = parseValidCoordinates(lat, lng);
   if (!parsed) {
     res.status(400).json({
       success: false,
       eligible: false,
-      error: 'Valid customer_latitude and customer_longitude are required.',
+      delivery_available: false,
+      error: 'Valid customer latitude and longitude are required.',
     });
     return;
   }
@@ -10089,16 +10355,23 @@ app.post('/api/delivery/validate-radius', async (req: Request, res: Response): P
     parsed.latitude,
     parsed.longitude
   );
-  const activeMaxRadiusKm = getEffectiveMaxRadiusKm();
+  const ratePerKm = getEffectiveRatePerKm();
+  const deliveryFee =
+    haversineKm > 0 ? Math.max(1, Math.round(haversineKm * ratePerKm)) : 0;
 
-  res.json({
+  res.status(200).json({
     success: true,
     eligible: true,
     delivery_available: true,
     haversine_km: haversineKm,
-    max_radius_km: activeMaxRadiusKm,
+    distance_km: haversineKm,
+    rate_per_km: ratePerKm,
+    max_radius_km: 0,
+    max_delivery_km: 0,
+    delivery_charge: deliveryFee,
+    delivery_fee: deliveryFee,
     radius_restriction_enabled: false,
-    message: 'Great! We deliver to your location.',
+    message: `Great! We deliver to your location (${haversineKm.toFixed(1)} km away · ₹${deliveryFee} delivery)`,
   });
 });
 
@@ -10374,92 +10647,48 @@ app.get('/api/admin/delivery-pricing', requireAdmin, (_req: Request, res: Respon
   });
 });
 
-// Endpoint: Admin Update Delivery Pricing Rate, Radius & Slabs
+// Endpoint: Admin Update Delivery Charge (Per-KM ₹, unlimited distance)
 app.put('/api/admin/delivery-pricing', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   const {
-    pricing_mode,
-    rate_per_km,
-    max_delivery_radius_km,
-    radius_restriction_enabled,
-    tiers,
-    above_10km_mode,
-    above_10km_flat_fee,
     above_10km_per_km_rate,
+    rate_per_km,
     above_10km_message,
   } = req.body || {};
 
-  const incomingTiers = Array.isArray(tiers) && tiers.length > 0 ? tiers : deliveryPricingConfig.tiers;
-  const sanitizedTiers: DeliveryPricingTier[] = [];
-  for (let i = 0; i < incomingTiers.length; i++) {
-    const t = incomingTiers[i];
-    const minKm = Number(t?.min_km);
-    const maxKm = Number(t?.max_km);
-    const charge = Number(t?.charge);
-    if (!Number.isFinite(minKm) || !Number.isFinite(maxKm) || !Number.isFinite(charge) || minKm < 0 || maxKm <= minKm || charge < 0) {
-      res.status(400).json({
-        success: false,
-        error: `Invalid delivery tier at row ${i + 1}: max_km must be greater than min_km and charge cannot be negative.`,
-      });
-      return;
-    }
-    sanitizedTiers.push({
-      id: String(t?.id || `tier-${minKm}-${maxKm}`),
-      label: typeof t?.label === 'string' && t.label.trim() ? t.label.trim() : `${minKm}–${maxKm} KM`,
-      min_km: minKm,
-      max_km: maxKm,
-      charge: Math.round(charge),
+  const incomingRate = above_10km_per_km_rate ?? rate_per_km ?? getEffectiveRatePerKm();
+  const nextRate = Number(incomingRate);
+  if (!Number.isFinite(nextRate) || nextRate <= 0 || nextRate > 500) {
+    res.status(400).json({
+      success: false,
+      error: 'Per-km delivery rate (₹/km) must be a valid amount between 1 and 500.',
     });
+    return;
   }
-  sanitizedTiers.sort((a, b) => a.min_km - b.min_km);
-
-  const validMode =
-    above_10km_mode === 'flat' || above_10km_mode === 'per_km' || above_10km_mode === 'check_availability'
-      ? above_10km_mode
-      : deliveryPricingConfig.above_10km_mode;
-
-  const validPricingMode =
-    pricing_mode === 'slabs' || pricing_mode === 'per_km_ceil' || pricing_mode === 'per_km_round'
-      ? pricing_mode
-      : deliveryPricingConfig.pricing_mode || 'per_km_round';
-
-  const nextRatePerKm = Math.max(0, Number(rate_per_km ?? deliveryPricingConfig.rate_per_km ?? 7));
-
-  let nextMaxRadiusKm = getEffectiveMaxRadiusKm();
-  if (max_delivery_radius_km !== undefined && max_delivery_radius_km !== null && String(max_delivery_radius_km).trim() !== '') {
-    const parsedMax = Number(max_delivery_radius_km);
-    if (!Number.isFinite(parsedMax) || parsedMax <= 0 || parsedMax > 200) {
-      res.status(400).json({
-        success: false,
-        error: 'Max delivery radius (KM) must be a valid number between 0.1 and 200 KM.',
-      });
-      return;
-    }
-    nextMaxRadiusKm = Number(parsedMax.toFixed(2));
-  }
-
-  const nextRestrictionEnabled = false;
 
   deliveryPricingConfig = {
-    pricing_mode: validPricingMode,
-    rate_per_km: nextRatePerKm,
-    max_delivery_radius_km: nextMaxRadiusKm,
-    radius_restriction_enabled: nextRestrictionEnabled,
-    tiers: sanitizedTiers,
-    above_10km_mode: validMode,
-    above_10km_flat_fee: Math.max(0, Math.round(Number(above_10km_flat_fee ?? deliveryPricingConfig.above_10km_flat_fee))),
-    above_10km_per_km_rate: Math.max(0, Number(above_10km_per_km_rate ?? nextRatePerKm)),
+    pricing_mode: 'per_km_round',
+    delivery_charge: 0,
+    flat_delivery_charge: 0,
+    rate_per_km: nextRate,
+    max_delivery_km: 0,
+    max_delivery_radius_km: 0,
+    radius_restriction_enabled: false,
+    tiers: [],
+    above_10km_mode: 'per_km',
+    above_10km_flat_fee: 0,
+    above_10km_per_km_rate: nextRate,
     above_10km_message:
       typeof above_10km_message === 'string' && above_10km_message.trim()
         ? above_10km_message.trim()
-        : deliveryPricingConfig.above_10km_message,
+        : `Doorstep delivery available from Alair at ₹${nextRate} per km (no distance limit).`,
     updated_at: new Date().toISOString(),
   };
 
-  RESTAURANT_ORIGIN.rate_per_km = nextRatePerKm;
+  RESTAURANT_ORIGIN.rate_per_km = nextRate;
   saveRestaurantOriginToDisk();
 
   if (!saveDeliveryPricingConfig()) {
-    res.status(500).json({ success: false, error: 'Failed to save delivery pricing settings to database.' });
+    res.status(500).json({ success: false, error: 'Failed to save delivery settings.' });
     return;
   }
 
@@ -10468,23 +10697,44 @@ app.put('/api/admin/delivery-pricing', requireAdmin, async (req: Request, res: R
       await supabase.from('delivery_pricing_config').upsert([
         {
           id: 'default',
-          tiers: deliveryPricingConfig.tiers,
-          above_10km_mode: deliveryPricingConfig.above_10km_mode,
-          above_10km_flat_fee: deliveryPricingConfig.above_10km_flat_fee,
-          above_10km_per_km_rate: deliveryPricingConfig.above_10km_per_km_rate,
+          tiers: [],
+          above_10km_mode: 'per_km',
+          above_10km_flat_fee: 0,
+          above_10km_per_km_rate: nextRate,
           above_10km_message: deliveryPricingConfig.above_10km_message,
+          delivery_charge: 0,
+          max_delivery_km: 0,
+          radius_restriction_enabled: false,
           updated_at: deliveryPricingConfig.updated_at,
         },
       ]);
     } catch {
-      // Optional cloud table if schema wasn't migrated yet
+      // Optional cloud columns
+    }
+    try {
+      const tableName = process.env.SUPABASE_RESTAURANT_TABLE?.trim() || 'restaurants';
+      const { data: restRow } = await supabase.from(tableName).select('id').limit(1).maybeSingle();
+      if (restRow?.id) {
+        await supabase
+          .from(tableName)
+          .update({
+            max_delivery_meters: null,
+            max_delivery_km: null,
+            delivery_charge: 0,
+            rate_per_km: nextRate,
+            updated_at: deliveryPricingConfig.updated_at,
+          })
+          .eq('id', restRow.id);
+      }
+    } catch {
+      // Optional cloud columns
     }
   }
 
   res.json({
     success: true,
     pricing: deliveryPricingConfig,
-    message: 'Delivery pricing slabs saved successfully.',
+    message: `Delivery settings saved: ₹${nextRate}/km with no distance limit.`,
   });
 });
 
@@ -10599,7 +10849,11 @@ app.get('/api/locations', async (req: Request, res: Response): Promise<void> => 
 
   const authHeader = req.headers.authorization;
   const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : undefined;
-  const isAdmin = Boolean(bearerToken && activeSessions.has(bearerToken) && !customerSessions.has(bearerToken));
+  const isAdmin = Boolean(
+    bearerToken &&
+      !customerSessions.has(bearerToken) &&
+      (await verifyAdminSessionToken(bearerToken)).valid
+  );
 
   if (isAdmin) {
     const filterCid = typeof customer_id === 'string' ? customer_id.trim() : '';
@@ -10693,9 +10947,7 @@ app.post('/api/delivery/calculate-distance', async (req: Request, res: Response)
       delivery_charge: result.deliveryAvailable ? result.deliveryFee : 0,
       delivery_fee: result.deliveryAvailable ? result.deliveryFee : 0,
       pricing_config: deliveryPricingConfig,
-      calculation_formula: result.deliveryAvailable
-        ? `Distance: ${result.distanceKm.toFixed(1)} km, Delivery charge: ₹${result.deliveryFee} (₹${result.ratePerKm}/km)`
-        : result.availabilityMessage || result.deliveryTierLabel,
+      calculation_formula: `${result.haversineKm.toFixed(1)} km × ₹${result.ratePerKm}/km = ₹${result.deliveryFee}`,
     });
   } catch (err: any) {
     if (err instanceof GoogleMapsApiError) {
@@ -10853,6 +11105,8 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
     customer_phone,
     customer_email,
     delivery_address,
+    customer_lat,
+    customer_lng,
     customer_latitude,
     customer_longitude,
     items,
@@ -10861,6 +11115,8 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
     customer_id,
     coupon_code,
   } = req.body;
+  const effectiveReqLat = customer_lat ?? customer_latitude;
+  const effectiveReqLng = customer_lng ?? customer_longitude;
 
   // 2. Mandatory Authentication & Complete Profile Registration Validation (derived strictly from verified session)
   const authCustomer = await resolveAuthenticatedCustomer(req);
@@ -10988,13 +11244,13 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
 
     discountAmount = Math.round(discountAmount);
 
-    // Server-side authoritative road distance & slab delivery fee verification (Google Maps Routes API: DRIVE)
-    // NEVER trust client-supplied delivery_fee or distance_km.
+    // Server-side authoritative Haversine radius & flat delivery charge verification.
+    // NEVER trust client-supplied subtotal, delivery_charge, delivery_fee, total_amount, final_total, or distance_km.
     let verifiedDelivery: Awaited<ReturnType<typeof resolveAndVerifyDeliveryDetails>>;
     try {
       verifiedDelivery = await resolveAndVerifyDeliveryDetails({
-        customer_latitude,
-        customer_longitude,
+        customer_latitude: effectiveReqLat,
+        customer_longitude: effectiveReqLng,
         delivery_address,
         location_source: req.body.location_source,
         destination_place_id: req.body.destination_place_id,
@@ -11009,24 +11265,12 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
         return;
       }
       res.status(502).json({
-        error: `Unable to verify delivery distance via Google Maps: ${err?.message || 'Unknown error'}`,
+        error: `Unable to verify delivery distance: ${err?.message || 'Unknown error'}`,
       });
       return;
     }
 
-    if (!verifiedDelivery.eligible || !verifiedDelivery.deliveryAvailable) {
-      res.status(400).json({
-        error:
-          verifiedDelivery.availabilityMessage ||
-          `Sorry! Currently, we deliver only within ${verifiedDelivery.maxRadiusKm} KM of Sri Sathya Sai Mess.`,
-        out_of_delivery_radius: true,
-        max_radius_km: verifiedDelivery.maxRadiusKm,
-        haversine_km: verifiedDelivery.haversineKm,
-      });
-      return;
-    }
-
-    const distanceKm = verifiedDelivery.distanceKm;
+    const distanceKm = verifiedDelivery.haversineKm;
     const deliveryFee = verifiedDelivery.deliveryFee;
     const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + deliveryFee;
 
@@ -11087,6 +11331,8 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
       delivery_address: delivery_address.trim(),
       city: verifiedDelivery.city,
       pincode: verifiedDelivery.pincode,
+      customer_lat: verifiedDelivery.latitude,
+      customer_lng: verifiedDelivery.longitude,
       customer_latitude: verifiedDelivery.latitude,
       customer_longitude: verifiedDelivery.longitude,
       restaurant_latitude: verifiedDelivery.restaurantLatitude,
@@ -11098,14 +11344,16 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
       duration_text: verifiedDelivery.durationText,
       route_polyline: verifiedDelivery.polyline,
       billable_km: verifiedDelivery.billableKm,
-      delivery_rate_per_km: verifiedDelivery.ratePerKm,
+      delivery_rate_per_km: 0,
       delivery_tier_label: verifiedDelivery.deliveryTierLabel,
       location_share_consent: locationShareConsent,
       whatsapp_status: locationShareConsent ? 'pending' : 'skipped_no_consent',
       subtotal: calculatedSubtotal,
       discount_amount: discountAmount > 0 ? discountAmount : undefined,
       coupon_code: appliedCoupon ? appliedCoupon.code : undefined,
+      delivery_charge: deliveryFee,
       delivery_fee: deliveryFee,
+      total_amount: finalTotal,
       final_total: finalTotal,
       payment_method: payment_method || 'cash_on_delivery',
       payment_status: 'pending',
@@ -11236,7 +11484,6 @@ function buildOwnerWhatsAppMessage(order: Order): string {
     Number.isFinite(Number(order.distance_km))
       ? Number(order.distance_km)
       : null;
-  const rateNum = Number(order.delivery_rate_per_km ?? 7) || 7;
 
   const paymentMethodLabel =
     order.payment_method === 'razorpay_online'
@@ -11250,15 +11497,16 @@ function buildOwnerWhatsAppMessage(order: Order): string {
 
   const noteParts: string[] = [];
   if (distKmNum !== null && distKmNum > 0) {
-    noteParts.push(`Distance: ${distKmNum.toFixed(2)} KM`);
+    noteParts.push(`Distance: ${distKmNum.toFixed(1)} km`);
   }
   if (cleanNotes) {
     noteParts.push(cleanNotes);
   }
   const notesLine = noteParts.length > 0 ? `*Order Notes:* ${noteParts.join(' | ')}\n` : '';
 
-  const deliveryFeeNum = Number(order.delivery_fee || 0);
-  const deliveryLine = `*Delivery Charges:* ₹${deliveryFeeNum} (₹${rateNum}/km)`;
+  const deliveryFeeNum = Number(order.delivery_charge ?? order.delivery_fee ?? 0);
+  const grandTotalNum = Number(order.total_amount ?? order.final_total ?? 0);
+  const deliveryLine = `*Delivery charge:* ₹${deliveryFeeNum}`;
 
   return `🍽️ *Sri Sathya Sai Mess – New Order*
 ----------------------------------------
@@ -11271,9 +11519,9 @@ function buildOwnerWhatsAppMessage(order: Order): string {
 *Ordered Items & Quantities:*
 ${itemSummary}
 ----------------------------------------
-*Food Subtotal:* ₹${order.subtotal}
+*Item total (subtotal):* ₹${order.subtotal}
 ${deliveryLine}
-${order.discount_amount ? `*Discount${order.coupon_code ? ` (${order.coupon_code})` : ''}:* -₹${order.discount_amount}\n` : ''}*Final Order Total:* ₹${order.final_total}
+${order.discount_amount ? `*Discount${order.coupon_code ? ` (${order.coupon_code})` : ''}:* -₹${order.discount_amount}\n` : ''}*Grand total:* ₹${grandTotalNum}
 *Payment Method:* ${paymentMethodLabel}
 ${order.razorpay_payment_id ? `*Payment ID:* ${order.razorpay_payment_id}\n` : ''}*Order Date & Time:* ${orderTimeFormatted}
 ${notesLine}----------------------------------------`;
@@ -11800,12 +12048,12 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req: Request, res: Resp
 });
 
 // Real-time Server-Sent Events (SSE) Stream for Admin Dashboard
-app.get('/api/admin/orders/stream', (req: Request, res: Response): void => {
+app.get('/api/admin/orders/stream', async (req: Request, res: Response): Promise<void> => {
   const token = (req.headers.authorization?.startsWith('Bearer ')
     ? req.headers.authorization.split(' ')[1]
     : req.query.token as string);
 
-  if (!token || !activeSessions.has(token)) {
+  if (!token || !(await verifyAdminSessionToken(token)).valid) {
     res.status(401).json({ error: 'Unauthorized: Owner session token required' });
     return;
   }
@@ -12543,7 +12791,7 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     return;
   }
 
-  const distanceKm = verifiedDeliveryRzp.distanceKm;
+  const distanceKm = verifiedDeliveryRzp.haversineKm;
   const deliveryFee = verifiedDeliveryRzp.deliveryFee;
   const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + deliveryFee;
 
@@ -12613,6 +12861,8 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     delivery_address: (delivery_address || '').trim(),
     city: verifiedDeliveryRzp.city,
     pincode: verifiedDeliveryRzp.pincode,
+    customer_lat: verifiedDeliveryRzp.latitude,
+    customer_lng: verifiedDeliveryRzp.longitude,
     customer_latitude: verifiedDeliveryRzp.latitude,
     customer_longitude: verifiedDeliveryRzp.longitude,
     restaurant_latitude: verifiedDeliveryRzp.restaurantLatitude,
@@ -12624,14 +12874,16 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     duration_text: verifiedDeliveryRzp.durationText,
     route_polyline: verifiedDeliveryRzp.polyline,
     billable_km: verifiedDeliveryRzp.billableKm,
-    delivery_rate_per_km: verifiedDeliveryRzp.ratePerKm,
+    delivery_rate_per_km: 0,
     delivery_tier_label: verifiedDeliveryRzp.deliveryTierLabel,
     location_share_consent: locationShareConsentRzp,
     whatsapp_status: locationShareConsentRzp ? 'pending' : 'skipped_no_consent',
     subtotal: calculatedSubtotal,
     discount_amount: discountAmount > 0 ? discountAmount : undefined,
     coupon_code: appliedCoupon ? appliedCoupon.code : undefined,
+    delivery_charge: deliveryFee,
     delivery_fee: deliveryFee,
+    total_amount: finalTotal,
     final_total: finalTotal,
     payment_method: 'razorpay_online',
     payment_status: 'paid',
@@ -13280,6 +13532,11 @@ app.delete('/api/admin/api-settings/:provider', requireAdmin, (req: Request, res
   });
 });
 
+// Always return JSON (never HTML) for unknown /api routes
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API route not found' });
+});
+
 // -----------------------------------------------------------------------------
 // VITE DEV SERVER / STATIC ASSETS
 // -----------------------------------------------------------------------------
@@ -13354,7 +13611,12 @@ async function startServer() {
   process.on('SIGINT', gracefulShutdown);
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!IS_VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+export { app };
+export default app;

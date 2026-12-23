@@ -22,6 +22,8 @@ const LANGUAGES: Array<{ code: LocationLanguage; label: string }> = [
 export const LocationPermissionModal: React.FC = () => {
   const {
     isPermissionModalOpen,
+    locationVerified,
+    isLocationEnabled,
     isRequesting,
     modalError,
     language,
@@ -285,7 +287,7 @@ export const LocationPermissionModal: React.FC = () => {
           </div>
 
           <p className="mt-4 text-[11px] text-stone-400">
-            Distance-based delivery from Sri Sathya Sai Mess, Alair
+            Delivery within {maxRadiusKm} km of Sri Sathya Sai Mess, Alair
           </p>
         </div>
       </div>

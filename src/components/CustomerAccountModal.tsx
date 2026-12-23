@@ -1724,11 +1724,21 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2.5">
-                            <div className="text-right mr-1">
-                              <span className="text-[10px] text-stone-400 block uppercase">Total Paid</span>
-                              <span className="font-serif font-bold text-base text-stone-900">
-                                ₹{order.final_total}
-                              </span>
+                            <div className="text-right mr-1 text-[11px] text-stone-500 space-y-0.5 tabular-nums">
+                              <div>
+                                Subtotal: <span className="font-semibold text-stone-700">₹{order.subtotal}</span>
+                                {' · '}
+                                Delivery charge:{' '}
+                                <span className="font-semibold text-stone-700">
+                                  ₹{Number((order as any).delivery_charge ?? order.delivery_fee ?? 0)}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-stone-400 uppercase mr-1">Grand total</span>
+                                <span className="font-serif font-bold text-base text-stone-900">
+                                  ₹{Number((order as any).total_amount ?? order.final_total ?? 0)}
+                                </span>
+                              </div>
                             </div>
 
                             {!isCancelled && (

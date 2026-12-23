@@ -1,28 +1,35 @@
 // Easy-to-edit restaurant location & delivery pricing configuration
-// Resolved from Sri Sathya Sai Mess, Alair, Saigudem, Telangana:
-// https://maps.app.goo.gl/sTF3Pd9644NwyzRb8
+// Resolved from Sri Sathya Sai Mess, Alair, Saigudem, Telangana 508101:
+// https://maps.app.goo.gl/AChFmMX3kSAQvrVX6?g_st=aw
 
 export const RESTAURANT_LAT = 17.6529488;
 export const RESTAURANT_LNG = 79.072832;
-export const RESTAURANT_GOOGLE_MAPS_LINK = 'https://maps.app.goo.gl/sTF3Pd9644NwyzRb8';
+export const RESTAURANT_GOOGLE_MAPS_LINK = 'https://maps.app.goo.gl/AChFmMX3kSAQvrVX6?g_st=aw';
 export const RESTAURANT_NAME = 'Sri Sathya Sai Mess';
 export const RESTAURANT_DISPLAY_LOCATION = 'Alair, Saigudem, Telangana';
 
-export const DELIVERY_RATE_PER_KM = 7; // ₹7 per km
+// Per-km delivery rate (₹7 per km from customer location to restaurant)
+export const DELIVERY_RATE_PER_KM = 7;
+
+// Flat delivery charge disabled (pricing is strictly ₹7 per km)
+export const DELIVERY_CHARGE = 0;
+
+// Maximum delivery radius disabled (0 = unlimited distance)
+export const MAX_DELIVERY_KM = 0;
 export const UNLIMITED_DELIVERY_ENABLED = true;
 
-// 0 indicates unlimited delivery distance (no kilometer cap)
-export const MAX_DELIVERY_KM = 0;
-
 /**
- * Calculates distance-based delivery charge rounded to the nearest rupee (₹7/km default).
+ * Returns the distance-based delivery charge at ₹7 per km (no distance limit).
+ * Returns 0 if distance is invalid or 0.
  */
 export function getDeliveryCharge(
   distanceKm: number,
-  ratePerKm: number = DELIVERY_RATE_PER_KM
+  ratePerKm: number = DELIVERY_RATE_PER_KM,
+  _maxDeliveryKm?: number
 ): number {
   if (!Number.isFinite(distanceKm) || distanceKm <= 0) return 0;
-  const effectiveRate = Number.isFinite(ratePerKm) && ratePerKm > 0 ? ratePerKm : DELIVERY_RATE_PER_KM;
+  const effectiveRate =
+    Number.isFinite(ratePerKm) && ratePerKm > 0 ? ratePerKm : DELIVERY_RATE_PER_KM;
   return Math.max(1, Math.round(distanceKm * effectiveRate));
 }
 

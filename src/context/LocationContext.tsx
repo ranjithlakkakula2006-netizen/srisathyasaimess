@@ -3,6 +3,7 @@ import {
   RESTAURANT_LAT,
   RESTAURANT_LNG,
   RESTAURANT_GOOGLE_MAPS_LINK,
+  DELIVERY_CHARGE,
   DELIVERY_RATE_PER_KM,
   MAX_DELIVERY_KM,
   getDeliveryCharge,
@@ -18,10 +19,13 @@ import {
 } from '../utils/locationI18n';
 import { invokeDeliveryDistanceCalculation } from '../services/deliveryDistanceService';
 import {
+  BrowserEnvironmentInfo,
   DevicePlatform,
+  detectBrowserEnvironment,
   getDevicePlatform,
   hasNativeAndroidLocationBridge,
   isNativeAndroidLocationEnabled,
+  saveCustomerLocationToDatabase,
   tryOpenDeviceLocationSettings,
 } from '../utils/locationService';
 import { supabase } from '../supabaseClient';
@@ -74,6 +78,7 @@ export interface LocationContextValue {
   distanceSource: 'road' | 'haversine' | null;
   detectedAddress: string | null;
   deliveryCharge: number;
+  flatDeliveryCharge: number;
   ratePerKm: number;
   maxRadiusKm: number;
   radiusRestrictionEnabled: boolean;
@@ -94,6 +99,8 @@ export interface LocationContextValue {
   t: LocationTranslationStrings;
   hasNativeBridge: boolean;
   devicePlatform: DevicePlatform;
+  browserInfo: BrowserEnvironmentInfo;
+  locationJustDetected: boolean;
   showManualSettingsGuide: boolean;
   setLanguage: (lang: LocationLanguage) => void;
   setPrecisionMode: (mode: LocationPrecisionMode) => void;
@@ -292,8 +299,9 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     longitude: RESTAURANT_LNG,
     mapsUrl: RESTAURANT_GOOGLE_MAPS_LINK,
   });
-  const [maxRadiusKm, setMaxRadiusKm] = useState<number>(MAX_DELIVERY_KM);
+  const [maxRadiusKm, setMaxRadiusKm] = useState<number>(0);
   const [radiusRestrictionEnabled, setRadiusRestrictionEnabled] = useState<boolean>(false);
+  const [flatDeliveryCharge, setFlatDeliveryCharge] = useState<number>(0);
   const [ratePerKm, setRatePerKm] = useState<number>(DELIVERY_RATE_PER_KM);
 
   const [latitude, setLatitude] = useState<number | null>(null);
@@ -321,6 +329,9 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const hasNativeBridge = hasNativeAndroidLocationBridge();
   const devicePlatform = getDevicePlatform();
+  const browserInfo = detectBrowserEnvironment();
+  const [locationJustDetected, setLocationJustDetected] = useState<boolean>(false);
+  const justDetectedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gpsWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -356,6 +367,8 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   maxRadiusKmRef.current = maxRadiusKm;
   const restrictionEnabledRef = useRef<boolean>(radiusRestrictionEnabled);
   restrictionEnabledRef.current = radiusRestrictionEnabled;
+  const flatDeliveryChargeRef = useRef<number>(flatDeliveryCharge);
+  flatDeliveryChargeRef.current = flatDeliveryCharge;
   const ratePerKmRef = useRef<number>(ratePerKm);
   ratePerKmRef.current = ratePerKm;
   const tRef = useRef<LocationTranslationStrings>(t);
@@ -364,7 +377,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const isLocationEnabled = isValidCoordinatePair(latitude, longitude);
   isLocationEnabledRef.current = isLocationEnabled;
 
-  // Straight-line Haversine distance from restaurant center for display & fallback fee calculation
+  // Straight-line Haversine distance from restaurant center
   const haversineDistanceKm =
     isLocationEnabled && latitude !== null && longitude !== null
       ? calculateHaversineDistanceKm(
@@ -377,11 +390,15 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const computedDistanceKm =
     isLocationEnabled && latitude !== null && longitude !== null
-      ? distanceKm ?? haversineDistanceKm
+      ? haversineDistanceKm ?? distanceKm
       : null;
 
+  const isWithinDeliveryRadius = isLocationEnabled;
+
   const deliveryCharge =
-    computedDistanceKm !== null ? getDeliveryCharge(computedDistanceKm, ratePerKm) : 0;
+    isLocationEnabled && computedDistanceKm !== null
+      ? getDeliveryCharge(computedDistanceKm, ratePerKm)
+      : 0;
 
   const latRef = useRef<number | null>(latitude);
   latRef.current = latitude;
@@ -391,9 +408,6 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   computedDistanceKmRef.current = computedDistanceKm;
   const deliveryChargeRef = useRef<number>(deliveryCharge);
   deliveryChargeRef.current = deliveryCharge;
-
-  // Unlimited distance delivery enabled: any verified GPS location at any KM can order
-  const isWithinDeliveryRadius = isLocationEnabled;
 
   const canOrder = locationVerified && isLocationEnabled;
 
@@ -426,6 +440,9 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         forceRefresh,
       });
 
+      let nextMaxKm = MAX_DELIVERY_KM;
+      let nextFlatCharge = DELIVERY_CHARGE;
+
       if (restData) {
         const rLat = Number(restData.latitude);
         const rLng = Number(restData.longitude);
@@ -439,14 +456,23 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 : RESTAURANT_GOOGLE_MAPS_LINK,
           });
         }
-        const serverRate = Number(restData.rate_per_km);
-        if (Number.isFinite(serverRate) && serverRate >= 0) {
-          setRatePerKm(serverRate);
+      }
+      let nextRate = DELIVERY_RATE_PER_KM;
+      if (restData && Number.isFinite(Number(restData.rate_per_km)) && Number(restData.rate_per_km) > 0) {
+        nextRate = Number(restData.rate_per_km);
+      }
+      if (priceData) {
+        if (
+          Number.isFinite(Number(priceData.above_10km_per_km_rate)) &&
+          Number(priceData.above_10km_per_km_rate) > 0
+        ) {
+          nextRate = Number(priceData.above_10km_per_km_rate);
+        } else if (Number.isFinite(Number(priceData.rate_per_km)) && Number(priceData.rate_per_km) > 0) {
+          nextRate = Number(priceData.rate_per_km);
         }
       }
-      if (priceData && Number.isFinite(Number(priceData.above_10km_per_km_rate))) {
-        setRatePerKm(Number(priceData.above_10km_per_km_rate));
-      }
+      setFlatDeliveryCharge(0);
+      setRatePerKm(nextRate);
       setMaxRadiusKm(0);
       setRadiusRestrictionEnabled(false);
     } catch {
@@ -460,8 +486,11 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const handleConfigUpdate = () => {
       import('../services/supabaseService').then(({ invalidateRestaurantConfigCache }) => {
         invalidateRestaurantConfigCache();
-        refreshDeliveryConfig(true);
       });
+      import('../services/deliveryDistanceService').then(({ invalidateDeliveryDistanceCache }) => {
+        invalidateDeliveryDistanceCache();
+      });
+      refreshDeliveryConfig(true);
     };
     window.addEventListener('sai_mess_delivery_config_updated', handleConfigUpdate);
     return () => {
@@ -505,28 +534,21 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         if (res.ok && typeof res.data?.distance_km === 'number' && Number.isFinite(res.data.distance_km)) {
-          const distKm = Number(res.data.distance_km.toFixed(2));
-          const serverHaversine =
-            typeof res.data.haversine_km === 'number' && Number.isFinite(res.data.haversine_km)
-              ? Number(res.data.haversine_km.toFixed(2))
-              : haversineFallback;
-          const rawServerFee =
-            typeof res.data.delivery_charge === 'number' && Number.isFinite(res.data.delivery_charge)
-              ? Math.round(res.data.delivery_charge)
-              : typeof res.data.delivery_fee === 'number' && Number.isFinite(res.data.delivery_fee)
-              ? Math.round(res.data.delivery_fee)
-              : getDeliveryCharge(distKm, ratePerKmRef.current || 7);
-          const serverFee =
-            distKm > 0 && rawServerFee <= 0
-              ? getDeliveryCharge(distKm, 7)
-              : rawServerFee;
+          const distKm = Number((res.data.haversine_km ?? res.data.distance_km).toFixed(2));
+          const activeRate =
+            Number.isFinite(Number(res.data.rate_per_km)) && Number(res.data.rate_per_km) > 0
+              ? Number(res.data.rate_per_km)
+              : ratePerKmRef.current > 0
+              ? ratePerKmRef.current
+              : DELIVERY_RATE_PER_KM;
+          const computedFee = getDeliveryCharge(distKm, activeRate);
 
           return {
-            haversineKm: serverHaversine,
+            haversineKm: distKm,
             distanceKm: distKm,
-            deliveryCharge: serverFee,
+            deliveryCharge: computedFee,
             eligible: true,
-            source: res.data?.distance_source === 'haversine' ? 'haversine' : 'road',
+            source: 'haversine',
             maxRadiusKm: 0,
             radiusRestrictionEnabled: false,
             formattedAddress: resolvedFormattedAddress,
@@ -554,10 +576,11 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
 
+      const fallbackRate = ratePerKmRef.current > 0 ? ratePerKmRef.current : DELIVERY_RATE_PER_KM;
       return {
         haversineKm: haversineFallback,
         distanceKm: haversineFallback,
-        deliveryCharge: getDeliveryCharge(haversineFallback, ratePerKmRef.current),
+        deliveryCharge: getDeliveryCharge(haversineFallback, fallbackRate),
         eligible: true,
         source: 'haversine',
         maxRadiusKm: 0,
@@ -655,23 +678,24 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         accuracy: acc,
         haversineDistanceKm: initialHaversine,
         distanceKm: initialHaversine,
-        deliveryCharge: getDeliveryCharge(initialHaversine, ratePerKmRef.current),
+        deliveryCharge: getDeliveryCharge(initialHaversine, ratePerKmRef.current || DELIVERY_RATE_PER_KM),
         distanceSource: 'haversine',
         precisionMode: precisionModeRef.current,
         persistence,
         timestamp: Date.now(),
       });
 
-      // Compute exact road + Haversine distance & reverse-geocoded address via backend
+      // Verify Haversine distance, ₹7/km delivery charge, & reverse-geocoded address via backend
       const resolved = await resolveAuthoritativeDistance(lat, lng);
       const finalAddress =
         resolved.formattedAddress || `GPS (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
 
       setDistanceKm(resolved.distanceKm);
       setDistanceSource(resolved.source);
-      setMaxRadiusKm(resolved.maxRadiusKm);
-      setRadiusRestrictionEnabled(resolved.radiusRestrictionEnabled);
+      setMaxRadiusKm(0);
+      setRadiusRestrictionEnabled(false);
       setDetectedAddress(finalAddress);
+      setFlatDeliveryCharge(0);
 
       saveStoredGrant({
         latitude: lat,
@@ -687,9 +711,39 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         timestamp: Date.now(),
       });
 
-      setIsOutOfRangeModalOpen(false);
-      if (options?.showSuccessToast !== false) {
-        showToast(tRef.current.withinRadiusSuccess, 'success', 3800);
+      setLocationJustDetected(true);
+      if (justDetectedTimerRef.current) clearTimeout(justDetectedTimerRef.current);
+      justDetectedTimerRef.current = setTimeout(() => {
+        setLocationJustDetected(false);
+      }, 2200);
+
+      // Save customer coordinates immediately in Supabase
+      saveCustomerLocationToDatabase({
+        latitude: lat,
+        longitude: lng,
+        delivery_address: finalAddress,
+        gps_accuracy: acc ?? undefined,
+        location_permission_status: 'granted',
+        location_updated_at: new Date().toISOString(),
+        source: 'gps',
+      }).catch(() => {});
+
+      setIsOutOfRangeModalOpen(!resolved.eligible);
+      if (!resolved.eligible) {
+        setModalError('out_of_radius');
+        if (options?.showSuccessToast !== false) {
+          showToast(
+            `Location detected — outside ${resolved.maxRadiusKm} km (${resolved.distanceKm.toFixed(1)} km away).`,
+            'error',
+            4500
+          );
+        }
+      } else if (options?.showSuccessToast !== false) {
+        showToast(
+          'Location detected successfully',
+          'success',
+          3800
+        );
       }
 
       return resolved;
@@ -870,7 +924,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (gpsWatchdogRef.current) {
         clearTimeout(gpsWatchdogRef.current);
       }
-      const watchdogMs = options?.silentOnFail ? 7500 : 10000;
+      const watchdogMs = options?.silentOnFail ? 16000 : 22000;
       gpsWatchdogRef.current = setTimeout(() => {
         if (attemptId !== attemptIdRef.current || !inFlightRef.current) return;
         inFlightRef.current = false;
@@ -894,9 +948,10 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         },
         (err) => {
           if (attemptId !== attemptIdRef.current) return;
-          // If high-accuracy GPS timed out or reported unavailable while Wi-Fi/Network
-          // location accuracy is available, try one fast Google Location Accuracy read.
-          if (err.code === 3 || (err.code === 2 && !options?.silentOnFail)) {
+          // Indoors on Android, turning ON Phone Location enables Wi-Fi/cell positioning immediately
+          // while satellite GPS can emit code 2 (UNAVAILABLE) or 3 (TIMEOUT) for 10–20s.
+          // Always try a fast balanced-accuracy fallback before reporting GPS unavailable.
+          if (err.code === 2 || err.code === 3) {
             geo.getCurrentPosition(
               (fallbackPos) => {
                 if (attemptId !== attemptIdRef.current) return;
@@ -914,8 +969,8 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               },
               {
                 enableHighAccuracy: false,
-                timeout: 4500,
-                maximumAge: 8000,
+                timeout: 8000,
+                maximumAge: 15000,
               }
             );
             return;
@@ -924,7 +979,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         },
         {
           enableHighAccuracy: true,
-          timeout: options?.silentOnFail ? 5500 : 7500,
+          timeout: options?.silentOnFail ? 7000 : 12000,
           maximumAge: 0,
         }
       );
@@ -1044,15 +1099,15 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     setShowManualSettingsGuide(true);
     showToast(
-      'Swipe down from the top bar → Turn ON Location. This website will open automatically once GPS is detected.',
+      'Checking Android phone location... Swipe down Quick Settings and turn ON Location if it is still OFF.',
       'warning',
       4500
     );
 
-    // Run a synchronous user-gesture geolocation check right away so if GPS was just enabled
-    // (or if Chrome can now open its Location/Location Accuracy prompt), the site unlocks immediately.
+    // Run an active user-gesture geolocation check (with spinner & Wi-Fi/cell fallback)
+    // so if Android phone Location is already ON, the storefront unlocks immediately.
     requestCurrentGpsPosition(persistenceRef.current || 'while_using', {
-      silentOnFail: true,
+      silentOnFail: false,
       showSuccessToast: true,
       useNativeBridge: false,
       forceRestart: true,
@@ -1077,10 +1132,33 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const notifyOrderBlocked = useCallback(
     (openPopupIfOff = true) => {
-      showToast(tRef.current.turnOnToOrder, 'warning', 3200);
-      if (openPopupIfOff && !isLocationEnabledRef.current) {
-        setIsPermissionModalOpen(true);
+      if (!isLocationEnabledRef.current) {
+        showToast(tRef.current.turnOnToOrder, 'warning', 3600);
+        if (openPopupIfOff) {
+          setIsPermissionModalOpen(true);
+          try {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          } catch {}
+        }
+        return;
       }
+
+      const distKm = computedDistanceKmRef.current;
+      const limitKm = maxRadiusKmRef.current;
+      if (distKm !== null && distKm > limitKm) {
+        showToast(
+          `Sorry, we deliver only within ${limitKm} km. You are ${distKm.toFixed(1)} km away.`,
+          'error',
+          4200
+        );
+        setIsOutOfRangeModalOpen(true);
+        try {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        } catch {}
+        return;
+      }
+
+      showToast(tRef.current.turnOnToOrder, 'warning', 3600);
     },
     [showToast]
   );
@@ -1109,43 +1187,17 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (prePerm === 'denied') {
       clearVerifiedLocation('permission_denied');
       setIsPermissionModalOpen(true);
-      return { ok: false, reason: tRef.current.paymentRecheckFailed };
-    }
-
-    // Location was already verified before entering the website — reuse it immediately without reloading GPS
-    if (
-      isLocationEnabledRef.current &&
-      isValidCoordinatePair(latRef.current, lngRef.current)
-    ) {
-      const verifiedLat = latRef.current as number;
-      const verifiedLng = lngRef.current as number;
-      const distKm =
-        computedDistanceKmRef.current ??
-        calculateHaversineDistanceKm(
-          restaurantCoordsRef.current.latitude,
-          restaurantCoordsRef.current.longitude,
-          verifiedLat,
-          verifiedLng
-        );
-      const charge =
-        deliveryChargeRef.current || getDeliveryCharge(distKm, ratePerKmRef.current);
-
-      return {
-        ok: true,
-        latitude: verifiedLat,
-        longitude: verifiedLng,
-        distanceKm: distKm,
-        deliveryCharge: charge,
-      };
+      return { ok: false, reason: 'Please allow location to order food' };
     }
 
     const geo = getActiveGeolocation();
     if (!geo) {
-      clearVerifiedLocation('gps_off');
+      clearVerifiedLocation('unavailable');
       setIsPermissionModalOpen(true);
-      return { ok: false, reason: tRef.current.gpsOffSteps };
+      return { ok: false, reason: 'Location unavailable. Please turn on GPS and tap Retry.' };
     }
 
+    // ALWAYS re-check live GPS location at checkout so it cannot be changed after adding items
     setIsRequesting(true);
     return new Promise((resolve) => {
       geo.getCurrentPosition(
@@ -1154,16 +1206,16 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const lng = pos.coords.longitude;
           if (!isValidCoordinatePair(lat, lng)) {
             setIsRequesting(false);
-            clearVerifiedLocation('gps_off');
+            clearVerifiedLocation('unavailable');
             setIsPermissionModalOpen(true);
-            resolve({ ok: false, reason: tRef.current.gpsOffSteps });
+            resolve({ ok: false, reason: 'Location unavailable. Please tap Retry.' });
             return;
           }
 
           const resolved = await applyVerifiedCoordinates(
             pos,
             persistenceRef.current || 'while_using',
-            { showSuccessToast: false, closeModal: true, showOutOfRangeModal: false }
+            { showSuccessToast: false, closeModal: true, showOutOfRangeModal: true }
           );
 
           const haversineKm =
@@ -1174,15 +1226,31 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               lat,
               lng
             );
-          const distKm = resolved?.distanceKm ?? haversineKm;
+          const limitKm = maxRadiusKmRef.current;
+
+          if (haversineKm > limitKm) {
+            const msg = `Sorry, we deliver only within ${limitKm} km. You are ${haversineKm.toFixed(1)} km away.`;
+            resolve({
+              ok: false,
+              latitude: lat,
+              longitude: lng,
+              distanceKm: haversineKm,
+              deliveryCharge: 0,
+              reason: msg,
+            });
+            return;
+          }
+
           const charge =
-            resolved?.deliveryCharge ?? getDeliveryCharge(distKm, ratePerKmRef.current);
+            typeof resolved?.deliveryCharge === 'number' && resolved.deliveryCharge >= 0
+              ? resolved.deliveryCharge
+              : getDeliveryCharge(haversineKm, flatDeliveryChargeRef.current, limitKm);
 
           resolve({
             ok: true,
             latitude: lat,
             longitude: lng,
-            distanceKm: distKm,
+            distanceKm: haversineKm,
             deliveryCharge: charge,
           });
         },
@@ -1195,17 +1263,27 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             setIsPermissionModalOpen(true);
             resolve({
               ok: false,
-              reason: isBlocked ? tRef.current.permissionDeniedSteps : tRef.current.gpsOffSteps,
+              reason: 'Please allow location to order food',
+            });
+          } else if (err.code === 3) {
+            clearVerifiedLocation('timeout');
+            setIsPermissionModalOpen(true);
+            resolve({
+              ok: false,
+              reason: 'Location request timed out. Please tap Retry.',
             });
           } else {
-            clearVerifiedLocation('gps_off');
+            clearVerifiedLocation('unavailable');
             setIsPermissionModalOpen(true);
-            resolve({ ok: false, reason: tRef.current.gpsOffSteps });
+            resolve({
+              ok: false,
+              reason: 'Location unavailable. Please enable GPS and tap Retry.',
+            });
           }
         },
         {
           enableHighAccuracy: true,
-          timeout: 10000,
+          timeout: 12000,
           maximumAge: 0,
         }
       );
@@ -1259,7 +1337,11 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
-      if (!gpsEnabled || reason === 'RESOLUTION_CANCELLED' || reason === 'GPS_DISABLED') {
+      if (
+        !gpsEnabled ||
+        reason === 'RESOLUTION_CANCELLED' ||
+        reason === 'GPS_DISABLED'
+      ) {
         inFlightRef.current = false;
         setIsRequesting(false);
         setModalError('gps_off');
@@ -1508,7 +1590,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const canProbeSilently =
         permState === 'granted' ||
-        (permState === 'unsupported' &&
+        ((permState === 'unsupported' || hasNativeAndroidLocationBridge()) &&
           userActivatedLocationRef.current &&
           (modalErrorRef.current === 'gps_off' ||
             modalErrorRef.current === 'timeout' ||
@@ -1516,7 +1598,15 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       if (!canProbeSilently) return;
 
-      startWaitingWatch();
+      if (hasNativeAndroidLocationBridge() && isNativeAndroidLocationEnabled() === true) {
+        startWaitingWatch();
+      } else if (!hasNativeAndroidLocationBridge()) {
+        startWaitingWatch();
+      } else {
+        // Native Android OS explicitly reports device Location is still OFF
+        return;
+      }
+
       probeInFlight = true;
       probeHighAccuracy = !probeHighAccuracy;
       geo.getCurrentPosition(
@@ -1535,8 +1625,8 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         },
         {
           enableHighAccuracy: probeHighAccuracy,
-          timeout: 6000,
-          maximumAge: 10000,
+          timeout: 7000,
+          maximumAge: 15000,
         }
       );
     }, 1800);
@@ -1579,6 +1669,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         distanceSource,
         detectedAddress,
         deliveryCharge,
+        flatDeliveryCharge,
         ratePerKm,
         maxRadiusKm,
         radiusRestrictionEnabled,
@@ -1599,6 +1690,8 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         t,
         hasNativeBridge,
         devicePlatform,
+        browserInfo,
+        locationJustDetected,
         showManualSettingsGuide,
         setLanguage,
         setPrecisionMode,

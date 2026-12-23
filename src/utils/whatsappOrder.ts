@@ -58,7 +58,6 @@ export function buildOwnerWhatsAppMessage(
     Number.isFinite(Number(order.distance_km))
       ? Number(order.distance_km)
       : null;
-  const rateNum = Number(order.delivery_rate_per_km ?? 7) || 7;
 
   const paymentMethodLabel =
     order.payment_method === 'razorpay_online'
@@ -78,15 +77,16 @@ export function buildOwnerWhatsAppMessage(
 
   const noteParts: string[] = [];
   if (distKmNum !== null && distKmNum > 0) {
-    noteParts.push(`Distance: ${distKmNum.toFixed(2)} KM`);
+    noteParts.push(`Distance: ${distKmNum.toFixed(1)} km`);
   }
   if (cleanNotes) {
     noteParts.push(cleanNotes);
   }
   const notesLine = noteParts.length > 0 ? `*Order Notes:* ${noteParts.join(' | ')}\n` : '';
 
-  const deliveryFeeNum = Number(order.delivery_fee || 0);
-  const deliveryLine = `*Delivery Charges:* ₹${deliveryFeeNum} (₹${rateNum}/km)`;
+  const deliveryFeeNum = Number(order.delivery_charge ?? order.delivery_fee ?? 0);
+  const grandTotalNum = Number(order.total_amount ?? order.final_total ?? 0);
+  const deliveryLine = `*Delivery charge:* ₹${deliveryFeeNum}`;
 
   return `🍽️ *Sri Sathya Sai Mess – New Order*
 ----------------------------------------
@@ -99,9 +99,9 @@ export function buildOwnerWhatsAppMessage(
 *Ordered Items & Quantities:*
 ${itemsText}
 ----------------------------------------
-*Food Subtotal:* ₹${order.subtotal}
+*Item total (subtotal):* ₹${order.subtotal}
 ${deliveryLine}
-${order.discount_amount ? `*Discount:* -₹${order.discount_amount}\n` : ''}*Final Order Total:* ₹${order.final_total}
+${order.discount_amount ? `*Discount:* -₹${order.discount_amount}\n` : ''}*Grand total:* ₹${grandTotalNum}
 *Payment Method:* ${paymentMethodLabel}
 ${order.razorpay_payment_id ? `*Payment ID:* ${order.razorpay_payment_id}\n` : ''}*Order Date & Time:* ${orderTimeFormatted}
 ${notesLine}----------------------------------------`;

@@ -75,9 +75,10 @@ export const LOCATION_TRANSLATIONS: Record<LocationLanguage, LocationTranslation
     browserSettingsNote:
       'Android Chrome does not allow websites to launch System Settings directly. After turning ON Location in your phone Quick Settings, come back to this screen.',
     withinRadiusSuccess: 'Great! We deliver to your location.',
-    outsideRadiusWithLimit: (_maxKm: number) => 'Great! We deliver to any distance.',
+    outsideRadiusWithLimit: (maxKm: number) =>
+      `Sorry, we deliver only within ${maxKm} km.`,
     browseMenuOnly: 'Close',
-    updateLocationBtn: 'Update Location',
+    updateLocationBtn: 'Refresh location',
     popupTitlePrefix: 'Allow ',
     popupTitleRestaurant: 'Sri Sathya Sai Mess',
     popupTitleSuffix: " to access this device's location?",
@@ -87,35 +88,35 @@ export const LOCATION_TRANSLATIONS: Record<LocationLanguage, LocationTranslation
     whileUsingSite: 'While using the site',
     onlyThisTime: 'Only this time',
     dontAllow: 'Cancel',
-    tryAgain: 'Retry Location',
-    tryingToFind: 'Detecting your GPS location...',
-    locationEnabledToast: 'Great! We deliver to your location.',
-    permissionDeniedTitle: 'Browser Location Permission Blocked',
+    tryAgain: 'Try again',
+    tryingToFind: 'Checking your location...',
+    locationEnabledToast: 'Location detected successfully',
+    permissionDeniedTitle: 'Please allow location access in Chrome settings.',
     permissionDeniedSteps:
-      'Tap the lock or site-settings icon in Chrome address bar → Permissions → Location → Allow, then tap "Retry Location".',
-    gpsOffTitle: 'Phone Location is OFF',
+      'In Chrome: tap the lock/info icon next to the address bar → Permissions → Location → Allow, then tap "Try again". On iPhone Safari: Settings → Safari → Location → Allow.',
+    gpsOffTitle: 'Please turn ON your phone location (GPS) to continue.',
     gpsOffSteps:
-      'Your phone location is turned OFF. Please turn ON Location in your Android phone settings.',
-    timeoutTitle: 'Location Detection Timed Out',
+      'Turn ON Location (GPS) in your phone Quick Settings or Settings → Location. Return to Chrome and location detection will retry automatically.',
+    timeoutTitle: 'Location request timed out',
     timeoutSteps:
-      'GPS took too long to respond. Make sure your phone Location (GPS) is turned ON and Location Accuracy is enabled, then tap "Retry Location".',
-    unavailableTitle: 'Location Currently Unavailable',
+      'Could not get your GPS location in time. Make sure Location is turned ON and tap "Retry".',
+    unavailableTitle: 'Location unavailable',
     unavailableSteps:
-      'Unable to detect your coordinates right now. Ensure your phone Location (GPS) is ON, move near a window or open sky if indoors, and tap "Retry Location".',
+      'Unable to detect your coordinates right now. Move near a window or turn ON GPS accuracy, then tap "Retry".',
     insecureTitle: 'HTTPS Required for Location',
     insecureSteps: 'Please open this website using HTTPS so your browser can access GPS location.',
     iframeBlockedTitle: 'Open Direct Website in Chrome',
     iframeBlockedSteps:
       'Browser permissions inside an embedded preview frame are blocking GPS access. Open the website directly in a normal Chrome tab to enable Location.',
     openDirectWebsiteBtn: 'Open in Chrome Tab',
-    turnOnToOrder: "Please enable your phone's GPS location to order food from Sri Sathya Sai Mess.",
-    outsideRadiusMsg: 'Delivery available to any distance.',
-    outsideRadiusShort: 'Delivery available to any distance.',
-    recheckRadiusBtn: 'Retry Location',
+    turnOnToOrder: 'Please allow location to order food',
+    outsideRadiusMsg: 'Sorry, we deliver only within 10 km.',
+    outsideRadiusShort: 'Outside 10 km delivery area',
+    recheckRadiusBtn: 'Refresh location',
     paymentRecheckFailed:
-      'Your phone location is turned OFF. Please turn ON Location in your Android phone settings.',
-    deliverySummaryLabel: (distanceOneDec, charge, ratePerKm) =>
-      `Distance: ${distanceOneDec} km, Delivery charge: ₹${charge} (₹${ratePerKm}/km)`,
+      'Please allow location to order food before placing your order.',
+    deliverySummaryLabel: (distanceOneDec, charge) =>
+      `Distance: ${distanceOneDec} km • Delivery charge: ₹${charge}`,
   },
   te: {
     languageLabel: 'తెలుగు',
@@ -179,8 +180,8 @@ export const LOCATION_TRANSLATIONS: Record<LocationLanguage, LocationTranslation
     recheckRadiusBtn: 'Retry Location',
     paymentRecheckFailed:
       'Your phone location is turned OFF. Please turn ON Location in your Android phone settings.',
-    deliverySummaryLabel: (distanceOneDec, charge, ratePerKm) =>
-      `దూరం: ${distanceOneDec} km, డెలివరీ ఛార్జ్: ₹${charge} (₹${ratePerKm}/km)`,
+    deliverySummaryLabel: (distanceOneDec, charge) =>
+      `దూరం: ${distanceOneDec} km • డెలివరీ ఛార్జ్: ₹${charge}`,
   },
   hi: {
     languageLabel: 'हिन्दी',
@@ -244,7 +245,7 @@ export const LOCATION_TRANSLATIONS: Record<LocationLanguage, LocationTranslation
     recheckRadiusBtn: 'Retry Location',
     paymentRecheckFailed:
       'Your phone location is turned OFF. Please turn ON Location in your Android phone settings.',
-    deliverySummaryLabel: (distanceOneDec, charge, ratePerKm) =>
-      `दूरी: ${distanceOneDec} km, डिलीवरी शुल्क: ₹${charge} (₹${ratePerKm}/km)`,
+    deliverySummaryLabel: (distanceOneDec, charge) =>
+      `दूरी: ${distanceOneDec} km • डिलीवरी शुल्क: ₹${charge}`,
   },
 };

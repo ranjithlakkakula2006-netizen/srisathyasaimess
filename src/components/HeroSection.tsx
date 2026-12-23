@@ -24,7 +24,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
   const videoRef = useRef<HTMLVideoElement>(null);
 
   const { cart, subtotal, deliveryFee, finalTotal, distanceKm, ratePerKm, confirmedAddress, userCoords } = useCart();
-  const { latitude, longitude, detectedAddress, distanceKm: gateDistKm, deliveryCharge: gateFee, ratePerKm: gateRate } = useLocation();
+  const { latitude, longitude, detectedAddress, distanceKm: gateDistKm, deliveryCharge: gateFee, ratePerKm: gateRate, canOrder, notifyOrderBlocked } = useLocation();
   const { customer } = useCustomerAuth();
 
   const effectiveCoords =
@@ -178,6 +178,12 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                     href={quickWhatsAppUrl}
                     target="_blank"
                     rel="noopener noreferrer"
+                    onClick={(e) => {
+                      if (!canOrder) {
+                        e.preventDefault();
+                        notifyOrderBlocked(true);
+                      }
+                    }}
                     className="inline-flex items-center justify-center gap-1.5 min-h-[34px] sm:min-h-[38px] px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white font-bold text-[11px] sm:text-xs shadow-md border border-emerald-400/40 transition-all whitespace-nowrap"
                   >
                     <MessageCircle className="w-3.5 h-3.5 shrink-0" />

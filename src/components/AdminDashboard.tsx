@@ -1999,22 +1999,78 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const db = await getAdminDb();
       if (!db) return;
-      const [{ data }, { data: restData }] = await Promise.all([
-        db
-          .from('delivery_pricing_config')
-          .select('id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, updated_at')
-          .eq('id', 'default')
-          .maybeSingle(),
-        db.from('restaurants').select('max_delivery_meters, rate_per_km').limit(1).maybeSingle(),
-      ]);
-      if (data) {
-        setDeliveryPricing({
-          ...(data as DeliveryPricingConfig),
-          rate_per_km: Number((data as any).rate_per_km ?? data.above_10km_per_km_rate ?? restData?.rate_per_km ?? 7),
-          max_delivery_radius_km: 0,
-          radius_restriction_enabled: false,
-        });
+
+      let data: any = null;
+      let restData: any = null;
+
+      try {
+        const [pRes, rRes] = await Promise.all([
+          db
+            .from('delivery_pricing_config')
+            .select(
+              'id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, delivery_charge, max_delivery_km, radius_restriction_enabled, updated_at'
+            )
+            .eq('id', 'default')
+            .maybeSingle(),
+          db
+            .from('restaurants')
+            .select('max_delivery_meters, max_delivery_km, delivery_charge, rate_per_km')
+            .limit(1)
+            .maybeSingle(),
+        ]);
+        if (!pRes.error) data = pRes.data;
+        if (!rRes.error) restData = rRes.data;
+      } catch {}
+
+      if (!data) {
+        const [pLegacy, rLegacy] = await Promise.all([
+          db
+            .from('delivery_pricing_config')
+            .select(
+              'id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, updated_at'
+            )
+            .eq('id', 'default')
+            .maybeSingle(),
+          db
+            .from('restaurants')
+            .select('max_delivery_meters, rate_per_km')
+            .limit(1)
+            .maybeSingle(),
+        ]);
+        data = pLegacy.data;
+        restData = restData || rLegacy.data;
       }
+
+      const resolvedFlatCharge = Number(
+        data?.delivery_charge ??
+          data?.above_10km_flat_fee ??
+          restData?.delivery_charge ??
+          39
+      );
+      const resolvedMaxKm = Number(
+        data?.max_delivery_km ??
+          restData?.max_delivery_km ??
+          (restData?.max_delivery_meters > 0
+            ? Number(restData.max_delivery_meters) / 1000
+            : 10)
+      );
+
+      setDeliveryPricing({
+        ...(data || {
+          id: 'default',
+          tiers: [],
+          above_10km_mode: 'flat_fee',
+          above_10km_flat_fee: 39,
+          above_10km_per_km_rate: 0,
+        }),
+        delivery_charge: Number.isFinite(resolvedFlatCharge) && resolvedFlatCharge >= 0 ? Math.round(resolvedFlatCharge) : 39,
+        flat_delivery_charge: Number.isFinite(resolvedFlatCharge) && resolvedFlatCharge >= 0 ? Math.round(resolvedFlatCharge) : 39,
+        max_delivery_km: Number.isFinite(resolvedMaxKm) && resolvedMaxKm > 0 ? resolvedMaxKm : 10,
+        max_delivery_radius_km: Number.isFinite(resolvedMaxKm) && resolvedMaxKm > 0 ? resolvedMaxKm : 10,
+        radius_restriction_enabled: true,
+        pricing_mode: 'flat',
+        rate_per_km: 0,
+      } as DeliveryPricingConfig);
     } catch (err) {
       console.warn('Failed to load delivery pricing config:', err);
     } finally {
@@ -2029,66 +2085,159 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const db = await getAdminDb();
       if (!db) throw new Error('Supabase is not configured.');
-      const nextRate = Math.max(0, Number(deliveryPricing.rate_per_km ?? 7));
+      const nextFlatCharge = Math.max(
+        0,
+        Math.round(
+          Number(
+            (deliveryPricing as any).delivery_charge ??
+              (deliveryPricing as any).flat_delivery_charge ??
+              deliveryPricing.above_10km_flat_fee ??
+              39
+          )
+        )
+      );
+      const nextMaxKmRaw = Number(
+        (deliveryPricing as any).max_delivery_km ??
+          deliveryPricing.max_delivery_radius_km ??
+          10
+      );
+      const nextMaxKm = Number.isFinite(nextMaxKmRaw) && nextMaxKmRaw > 0 ? nextMaxKmRaw : 10;
       const now = new Date().toISOString();
 
-      const payload: Record<string, any> = {
-        ...deliveryPricing,
+      // Sync via Express server endpoint if available so disk config + Supabase stay aligned
+      if (token) {
+        try {
+          await fetch('/api/admin/delivery-pricing', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+          body: JSON.stringify({
+            delivery_charge: nextFlatCharge,
+            flat_delivery_charge: nextFlatCharge,
+            max_delivery_km: nextMaxKm,
+            max_delivery_radius_km: nextMaxKm,
+            radius_restriction_enabled: true,
+            above_10km_flat_fee: nextFlatCharge,
+            above_10km_per_km_rate: 0,
+            above_10km_mode: 'flat_fee',
+            pricing_mode: 'flat',
+            tiers: deliveryPricing.tiers || [],
+            above_10km_message:
+              deliveryPricing.above_10km_message ||
+              `Sorry, we deliver only within ${nextMaxKm} km of Alair.`,
+          }),
+        });
+        } catch {}
+      }
+
+      let savedData: any = null;
+      let saveError: any = null;
+
+      const extendedRow = {
         id: 'default',
-        rate_per_km: nextRate,
-        above_10km_per_km_rate: nextRate,
-        max_delivery_radius_km: 0,
-        radius_restriction_enabled: false,
+        tiers: deliveryPricing.tiers || [],
+        above_10km_mode: 'flat_fee',
+        above_10km_flat_fee: nextFlatCharge,
+        above_10km_per_km_rate: 0,
+        above_10km_message:
+          deliveryPricing.above_10km_message ||
+          `Sorry, we deliver only within ${nextMaxKm} km of Alair.`,
+        delivery_charge: nextFlatCharge,
+        max_delivery_km: nextMaxKm,
+        radius_restriction_enabled: true,
         updated_at: now,
       };
 
-      const { data, error } = await db
+      const extRes = await db
         .from('delivery_pricing_config')
-        .upsert([{
-          id: 'default',
-          tiers: payload.tiers || [],
-          above_10km_mode: payload.above_10km_mode || 'per_km',
-          above_10km_flat_fee: Number(payload.above_10km_flat_fee ?? 70),
-          above_10km_per_km_rate: nextRate,
-          above_10km_message: payload.above_10km_message || null,
-          updated_at: now,
-        }], { onConflict: 'id' })
-        .select('id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, updated_at')
+        .upsert([extendedRow], { onConflict: 'id' })
+        .select('*')
         .single();
 
-      // Keep restaurants.max_delivery_meters = 0 (unlimited) and rate_per_km synchronized
+      if (!extRes.error && extRes.data) {
+        savedData = extRes.data;
+      } else {
+        // Fallback if new SQL migration columns aren't applied yet in Supabase
+        const legacyRes = await db
+          .from('delivery_pricing_config')
+          .upsert(
+            [
+              {
+                id: 'default',
+                tiers: deliveryPricing.tiers || [],
+                above_10km_mode: 'flat_fee',
+                above_10km_flat_fee: nextFlatCharge,
+                above_10km_per_km_rate: 0,
+                above_10km_message: extendedRow.above_10km_message,
+                updated_at: now,
+              },
+            ],
+            { onConflict: 'id' }
+          )
+          .select(
+            'id, tiers, above_10km_mode, above_10km_flat_fee, above_10km_per_km_rate, above_10km_message, updated_at'
+          )
+          .single();
+        savedData = legacyRes.data;
+        saveError = legacyRes.error;
+      }
+
+      // Sync restaurants table max_delivery_meters & delivery_charge
       try {
         const { data: restRow } = await db.from('restaurants').select('id').limit(1).maybeSingle();
         if (restRow?.id) {
-          await db
+          const restExt = await db
             .from('restaurants')
             .update({
-              rate_per_km: nextRate,
-              max_delivery_meters: 0,
+              delivery_charge: nextFlatCharge,
+              max_delivery_km: nextMaxKm,
+              max_delivery_meters: Math.round(nextMaxKm * 1000),
+              rate_per_km: 0,
               updated_at: now,
             })
             .eq('id', restRow.id);
+          if (restExt.error) {
+            await db
+              .from('restaurants')
+              .update({
+                max_delivery_meters: Math.round(nextMaxKm * 1000),
+                rate_per_km: 0,
+                updated_at: now,
+              })
+              .eq('id', restRow.id);
+          }
         }
       } catch {}
 
-      if (!error && data) {
-        setDeliveryPricing(data as DeliveryPricingConfig);
+      if (!saveError && savedData) {
+        setDeliveryPricing({
+          ...(savedData as DeliveryPricingConfig),
+          delivery_charge: nextFlatCharge,
+          flat_delivery_charge: nextFlatCharge,
+          max_delivery_km: nextMaxKm,
+          max_delivery_radius_km: nextMaxKm,
+          radius_restriction_enabled: true,
+          pricing_mode: 'flat',
+          rate_per_km: 0,
+        } as DeliveryPricingConfig);
         window.dispatchEvent(new CustomEvent('sai_mess_delivery_config_updated'));
         setPricingToast({
           type: 'success',
-          message: 'Unlimited distance delivery & ₹/km rate settings saved to Supabase!',
+          message: `Saved! Flat delivery charge ₹${nextFlatCharge} within ${nextMaxKm} km radius.`,
         });
         setTimeout(() => setPricingToast(null), 5000);
       } else {
         setPricingToast({
           type: 'error',
-          message: error?.message || 'Failed to save delivery pricing.',
+          message: saveError?.message || 'Failed to save delivery settings.',
         });
       }
     } catch (err: any) {
       setPricingToast({
         type: 'error',
-        message: err.message || 'Error saving delivery pricing.',
+        message: err.message || 'Error saving delivery settings.',
       });
     } finally {
       setIsSavingPricing(false);
@@ -2383,9 +2532,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }),
       });
 
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        setCouponModalError(
+          `Server returned an invalid response (HTTP ${res.status}). Check that /api routes are deployed on Vercel.`
+        );
+        return;
+      }
       if (!res.ok) {
-        setCouponModalError(data?.error || 'Could not create coupon.');
+        setCouponModalError(data?.error || `Could not create coupon (HTTP ${res.status}).`);
         return;
       }
 
@@ -2420,7 +2578,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         },
         body: JSON.stringify({ status: nextStatus }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        setCouponActionToast({
+          type: 'error',
+          message: `Server returned an invalid response (HTTP ${res.status}).`,
+        });
+        setTimeout(() => setCouponActionToast(null), 4000);
+        return;
+      }
       if (res.ok && data?.coupon) {
         setPromoCoupons((prev) => prev.map((c) => (c.id === coupon.id ? data.coupon : c)));
         setCouponActionToast({
@@ -2428,6 +2597,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           message: `Coupon ${coupon.code} marked ${data.coupon.status}.`,
         });
         setTimeout(() => setCouponActionToast(null), 3500);
+      } else {
+        setCouponActionToast({
+          type: 'error',
+          message: data?.error || 'Could not update coupon status.',
+        });
+        setTimeout(() => setCouponActionToast(null), 4000);
       }
     } catch (err) {
       console.warn('Failed to toggle coupon status:', err);
@@ -3516,49 +3691,56 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div className="py-6 text-center text-xs text-slate-500">Loading delivery pricing configuration...</div>
                 ) : deliveryPricing ? (
                   <div className="space-y-4 text-xs">
-                    {/* Primary Delivery Pricing Mode & Rate Per KM */}
+                    {/* Primary Flat Delivery Charge & Max Delivery Radius */}
                     <div className="p-3 bg-white rounded-lg border border-slate-200 grid grid-cols-1 md:grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
-                          Delivery Pricing Mode
-                        </label>
-                        <select
-                          value={deliveryPricing.pricing_mode || 'per_km_round'}
-                          onChange={(e) =>
-                            setDeliveryPricing({
-                              ...deliveryPricing,
-                              pricing_mode: e.target.value as 'per_km_round' | 'per_km_ceil' | 'slabs',
-                            })
-                          }
-                          className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded text-slate-900 text-xs focus:outline-hidden focus:border-amber-500"
-                        >
-                          <option value="per_km_round">Exact Proportional (₹7/km Rounded — Default)</option>
-                          <option value="per_km_ceil">Per Kilometre Rounded Up (Ceil)</option>
-                          <option value="slabs">Distance Slabs (KM)</option>
-                        </select>
-                      </div>
-
-                      <div>
                         <label className="block text-[10px] text-amber-700 uppercase font-bold mb-1">
-                          Delivery Rate Per Kilometre (₹/KM)
+                          Flat Delivery Charge (₹ per order)
                         </label>
                         <input
                           type="number"
                           min="0"
                           step="1"
-                          value={deliveryPricing.rate_per_km ?? 7}
-                          onChange={(e) =>
+                          value={(deliveryPricing as any).delivery_charge ?? deliveryPricing.above_10km_flat_fee ?? 39}
+                          onChange={(e) => {
+                            const val = Math.max(0, Math.round(Number(e.target.value) || 0));
                             setDeliveryPricing({
                               ...deliveryPricing,
-                              rate_per_km: Math.max(0, Number(e.target.value)),
-                            })
-                          }
+                              delivery_charge: val,
+                              flat_delivery_charge: val,
+                              above_10km_flat_fee: val,
+                              pricing_mode: 'flat',
+                            } as DeliveryPricingConfig);
+                          }}
                           className="w-full px-2.5 py-2 bg-white border border-amber-400 rounded text-amber-800 font-bold text-xs tabular-nums focus:outline-hidden focus:border-amber-600"
                         />
                         <p className="text-[10px] text-slate-500 mt-1">
-                          {(deliveryPricing.pricing_mode || 'per_km_round') === 'per_km_round'
-                            ? `Proportional: e.g. 4.5 km × ₹${deliveryPricing.rate_per_km ?? 7} = ₹${Math.round(4.5 * (deliveryPricing.rate_per_km ?? 7))}.`
-                            : `Rounds driving distance UP to whole km (e.g. 3.4 km → 4 km × ₹${deliveryPricing.rate_per_km ?? 7} = ₹${4 * (deliveryPricing.rate_per_km ?? 7)}).`}
+                          Example: Item total ₹250 + Delivery charge ₹{(deliveryPricing as any).delivery_charge ?? 39} = Grand total ₹{250 + Number((deliveryPricing as any).delivery_charge ?? 39)}.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] text-amber-700 uppercase font-bold mb-1">
+                          Max Delivery Radius (km from Alair)
+                        </label>
+                        <input
+                          type="number"
+                          min="0.5"
+                          step="0.5"
+                          value={(deliveryPricing as any).max_delivery_km ?? deliveryPricing.max_delivery_radius_km ?? 10}
+                          onChange={(e) => {
+                            const val = Math.max(0.5, Number(e.target.value) || 10);
+                            setDeliveryPricing({
+                              ...deliveryPricing,
+                              max_delivery_km: val,
+                              max_delivery_radius_km: val,
+                              radius_restriction_enabled: true,
+                            } as DeliveryPricingConfig);
+                          }}
+                          className="w-full px-2.5 py-2 bg-white border border-amber-400 rounded text-amber-800 font-bold text-xs tabular-nums focus:outline-hidden focus:border-amber-600"
+                        />
+                        <p className="text-[10px] text-slate-500 mt-1">
+                          Orders beyond {(deliveryPricing as any).max_delivery_km ?? 10} km are blocked on both frontend and server.
                         </p>
                       </div>
                     </div>
@@ -4864,30 +5046,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Razorpay Box */}
+              {/* Payment Mode Box */}
               <div className="p-5 bg-white rounded-xl border border-slate-200 space-y-3 flex flex-col justify-between shadow-2xs">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                      <DollarSign className="w-4 h-4 text-amber-600" />
-                      Razorpay Gateway
+                      <DollarSign className="w-4 h-4 text-emerald-600" />
+                      Payment Mode
                     </span>
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded ${
-                        systemConfig?.razorpay_configured
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-amber-50 text-amber-800 border border-amber-200'
-                      }`}
-                    >
-                      {systemConfig?.razorpay_configured ? 'LIVE VERIFIED' : 'TEST MODE'}
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      COD ONLY ACTIVE
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Server-side order creation at <code className="text-slate-800">/.netlify/functions/create-razorpay-order</code> and cryptographic HMAC-SHA256 signature verification.
+                    Cash on Delivery (COD) is active for all customer orders. No Razorpay API keys are required on Vercel.
                   </p>
                 </div>
                 <div className="pt-3 border-t border-slate-200 text-[11px] text-slate-500">
-                  Configure via <code className="text-slate-700">RAZORPAY_KEY_ID</code> &amp; <code className="text-slate-700">RAZORPAY_KEY_SECRET</code>
+                  API routes hosted at <code className="text-slate-700">/api/*</code> via Vercel Serverless Function
                 </div>
               </div>
 
@@ -6770,16 +6946,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </form>
             </div>
 
-            {/* Section B: Proportional Delivery Rate & Unlimited Distance Delivery */}
+            {/* Section B: Flat Delivery Charge & Max Delivery Radius */}
             <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
                     <DollarSign className="w-4 h-4 text-[#C8792C]" />
-                    <span>Delivery Charge Per KM &amp; Unlimited Distance Delivery</span>
+                    <span>Flat Delivery Charge &amp; Delivery Radius Limit</span>
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Configure per-kilometer delivery pricing (default ₹7/km). Customers can order from any kilometer distance with no radius limit.
+                    Set the flat delivery charge (default ₹39) and maximum delivery radius in kilometers (default 10 km from Alair).
                   </p>
                 </div>
               </div>
@@ -6805,40 +6981,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="space-y-4 text-xs">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
                     <div>
-                      <label className="block text-[10px] text-slate-600 uppercase font-bold mb-1">
-                        Calculation Formula
-                      </label>
-                      <select
-                        value={deliveryPricing.pricing_mode || 'per_km_round'}
-                        onChange={(e) =>
-                          setDeliveryPricing({
-                            ...deliveryPricing,
-                            pricing_mode: e.target.value as 'per_km_round' | 'per_km_ceil' | 'slabs',
-                          })
-                        }
-                        className="w-full px-3 py-2 bg-white border border-slate-300 focus:border-[#C8792C] outline-none rounded-lg text-slate-900 text-xs"
-                      >
-                        <option value="per_km_round">Exact Proportional (₹/km Rounded)</option>
-                        <option value="per_km_ceil">Round Up Whole KM (Ceil)</option>
-                        <option value="slabs">Custom Distance Slabs</option>
-                      </select>
-                    </div>
-
-                    <div>
                       <label className="block text-[10px] text-[#C8792C] uppercase font-bold mb-1">
-                        Delivery Rate (₹ per km)
+                        Flat Delivery Charge (₹)
                       </label>
                       <input
                         type="number"
                         min="0"
                         step="1"
-                        value={deliveryPricing.rate_per_km ?? 7}
-                        onChange={(e) =>
+                        value={(deliveryPricing as any).delivery_charge ?? deliveryPricing.above_10km_flat_fee ?? 39}
+                        onChange={(e) => {
+                          const val = Math.max(0, Math.round(Number(e.target.value) || 0));
                           setDeliveryPricing({
                             ...deliveryPricing,
-                            rate_per_km: Math.max(0, Number(e.target.value)),
-                          })
-                        }
+                            delivery_charge: val,
+                            flat_delivery_charge: val,
+                            above_10km_flat_fee: val,
+                            pricing_mode: 'flat',
+                          } as DeliveryPricingConfig);
+                        }}
+                        className="w-full px-3 py-2 bg-white border border-amber-300 focus:border-[#C8792C] outline-none rounded-lg text-amber-800 font-bold text-xs tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] text-[#C8792C] uppercase font-bold mb-1">
+                        Max Delivery Radius (km)
+                      </label>
+                      <input
+                        type="number"
+                        min="0.5"
+                        step="0.5"
+                        value={(deliveryPricing as any).max_delivery_km ?? deliveryPricing.max_delivery_radius_km ?? 10}
+                        onChange={(e) => {
+                          const val = Math.max(0.5, Number(e.target.value) || 10);
+                          setDeliveryPricing({
+                            ...deliveryPricing,
+                            max_delivery_km: val,
+                            max_delivery_radius_km: val,
+                            radius_restriction_enabled: true,
+                          } as DeliveryPricingConfig);
+                        }}
                         className="w-full px-3 py-2 bg-white border border-amber-300 focus:border-[#C8792C] outline-none rounded-lg text-amber-800 font-bold text-xs tabular-nums"
                       />
                     </div>
@@ -6847,18 +7029,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
                     <div>
                       <span className="font-bold text-emerald-700 block">
-                        Unlimited Delivery Distance Active (No KM Cap)
+                        Radius Restriction Active (Within {(deliveryPricing as any).max_delivery_km ?? 10} km of Alair)
                       </span>
                       <span className="text-[11px] text-slate-600">
-                        All customers can place orders from any kilometer distance, charged proportionally at ₹{deliveryPricing.rate_per_km ?? 7}/km.
+                        Customers within {(deliveryPricing as any).max_delivery_km ?? 10} km pay a flat ₹{(deliveryPricing as any).delivery_charge ?? 39} delivery charge. Outside orders are rejected.
                       </span>
                     </div>
 
                     <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
                       <div className="text-[11px] text-slate-700">
-                        <span className="text-slate-500 block text-[10px]">Sample (4.5 km):</span>
+                        <span className="text-slate-500 block text-[10px]">Sample Bill (₹250):</span>
                         <strong className="text-amber-800 tabular-nums">
-                          ₹{Math.round(4.5 * (deliveryPricing.rate_per_km ?? 7))}
+                          ₹250 + ₹{(deliveryPricing as any).delivery_charge ?? 39} = ₹{250 + Number((deliveryPricing as any).delivery_charge ?? 39)}
                         </strong>
                       </div>
                       <button
@@ -7663,18 +7845,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                   <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
                     <div className="p-2 bg-white rounded border border-slate-200">
-                      <span className="text-slate-500 block text-[10px]">Distance &amp; Tier</span>
+                      <span className="text-slate-500 block text-[10px]">Distance from Alair</span>
                       <span className="font-bold text-amber-800 tabular-nums">
                         {selectedOrder.distance_km !== null && selectedOrder.distance_km !== undefined
-                          ? `${Number(selectedOrder.distance_km).toFixed(1)} KM`
+                          ? `${Number(selectedOrder.distance_km).toFixed(1)} km`
                           : 'N/A'}
-                        {selectedOrder.delivery_tier_label ? ` (${selectedOrder.delivery_tier_label})` : ''}
                       </span>
                     </div>
                     <div className="p-2 bg-white rounded border border-slate-200">
-                      <span className="text-slate-500 block text-[10px]">Delivery Charge</span>
+                      <span className="text-slate-500 block text-[10px]">Delivery charge</span>
                       <span className="font-bold text-slate-900 tabular-nums">
-                        {selectedOrder.delivery_fee === 0 ? 'FREE' : `₹${selectedOrder.delivery_fee}`}
+                        ₹{Number((selectedOrder as any).delivery_charge ?? selectedOrder.delivery_fee ?? 0)}
                       </span>
                     </div>
                   </div>
@@ -7911,24 +8092,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   <div className="pt-2 border-t border-slate-200 space-y-1 text-slate-600">
                     <div className="flex justify-between">
-                      <span>Food Subtotal</span>
+                      <span>Item total (subtotal)</span>
                       <span className="tabular-nums text-slate-900 font-semibold">₹{selectedOrder.subtotal}</span>
                     </div>
+                    {Number(selectedOrder.discount_amount || 0) > 0 && (
+                      <div className="flex justify-between text-emerald-700 font-semibold">
+                        <span>Discount{selectedOrder.coupon_code ? ` (${selectedOrder.coupon_code})` : ''}</span>
+                        <span className="tabular-nums">-₹{selectedOrder.discount_amount}</span>
+                      </div>
+                    )}
                     <div className="flex justify-between">
-                      <span>
-                        Delivery Charge ({selectedOrder.delivery_tier_label || 'Distance Based'}
-                        {selectedOrder.distance_km !== null && selectedOrder.distance_km !== undefined
-                          ? ` • ${Number(selectedOrder.distance_km).toFixed(1)} KM`
-                          : ''}
-                        )
-                      </span>
+                      <span>Delivery charge</span>
                       <span className="tabular-nums text-slate-900 font-semibold">
-                        {selectedOrder.delivery_fee === 0 ? 'FREE' : `₹${selectedOrder.delivery_fee}`}
+                        ₹{Number((selectedOrder as any).delivery_charge ?? selectedOrder.delivery_fee ?? 0)}
                       </span>
                     </div>
                     <div className="flex justify-between text-base font-bold text-[#C8792C] pt-1 border-t border-slate-200">
-                      <span>Total</span>
-                      <span className="tabular-nums">₹{selectedOrder.final_total}</span>
+                      <span>Grand total</span>
+                      <span className="tabular-nums">
+                        ₹{Number((selectedOrder as any).total_amount ?? selectedOrder.final_total ?? 0)}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -8118,7 +8301,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                       <div className="space-y-1 border-b border-dashed border-slate-400 pb-3 tabular-nums">
                         <div className="flex justify-between">
-                          <span>Food Subtotal</span>
+                          <span>Item total (subtotal)</span>
                           <span>₹{receiptOrder.subtotal}</span>
                         </div>
                         {discountAmt > 0 && (
@@ -8131,22 +8314,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                         )}
                         <div className="flex justify-between">
+                          <span>Delivery charge</span>
                           <span>
-                            Delivery
-                            {receiptOrder.distance_km !== null &&
-                            receiptOrder.distance_km !== undefined
-                              ? ` (${Number(receiptOrder.distance_km).toFixed(1)} km)`
-                              : ''}
-                          </span>
-                          <span>
-                            {receiptOrder.delivery_fee === 0
-                              ? 'FREE'
-                              : `₹${receiptOrder.delivery_fee}`}
+                            ₹{Number((receiptOrder as any).delivery_charge ?? receiptOrder.delivery_fee ?? 0)}
                           </span>
                         </div>
                         <div className="flex justify-between text-sm font-bold pt-1.5 border-t border-slate-300">
                           <span>GRAND TOTAL</span>
-                          <span>₹{receiptOrder.final_total}</span>
+                          <span>
+                            ₹{Number((receiptOrder as any).total_amount ?? receiptOrder.final_total ?? 0)}
+                          </span>
                         </div>
                       </div>
 

@@ -3,7 +3,6 @@ import {
   RESTAURANT_LNG,
   RESTAURANT_GOOGLE_MAPS_LINK,
   DELIVERY_RATE_PER_KM,
-  MAX_DELIVERY_KM,
   getDeliveryCharge,
 } from '../config/deliveryConfig';
 import { supabase } from '../supabaseClient';
@@ -28,7 +27,6 @@ let cachedOriginAndRate: {
     latitude: number;
     longitude: number;
     ratePerKm: number;
-    maxRadiusKm: number;
     restaurant: any;
     pricingConfig: any;
   };
@@ -38,16 +36,19 @@ let inFlightOriginPromise: Promise<{
   latitude: number;
   longitude: number;
   ratePerKm: number;
-  maxRadiusKm: number;
   restaurant: any;
   pricingConfig: any;
 }> | null = null;
 
-async function fetchOriginAndRateFromSupabase(): Promise<{
+export function invalidateDeliveryDistanceCache(): void {
+  cachedOriginAndRate = null;
+  deliveryDistanceCache.clear();
+}
+
+async function fetchOriginAndConfigFromSupabase(): Promise<{
   latitude: number;
   longitude: number;
   ratePerKm: number;
-  maxRadiusKm: number;
   restaurant: any;
   pricingConfig: any;
 }> {
@@ -59,61 +60,63 @@ async function fetchOriginAndRateFromSupabase(): Promise<{
   }
 
   inFlightOriginPromise = (async () => {
-  const fallbackRestaurant = {
-    id: 'sri-sathya-sai-mess',
-    name: 'Sri Sathya Sai Mess – Veg & Non-Veg',
-    address: 'Alair, Saigudem, Telangana – 508101, India.',
-    latitude: RESTAURANT_LAT,
-    longitude: RESTAURANT_LNG,
-    maps_url: RESTAURANT_GOOGLE_MAPS_LINK,
-    rate_per_km: DELIVERY_RATE_PER_KM,
-  };
+    const fallbackRestaurant = {
+      id: 'sri-sathya-sai-mess',
+      name: 'Sri Sathya Sai Mess – Veg & Non-Veg',
+      address: 'Alair, Saigudem, Telangana – 508101, India.',
+      latitude: RESTAURANT_LAT,
+      longitude: RESTAURANT_LNG,
+      maps_url: RESTAURANT_GOOGLE_MAPS_LINK,
+      delivery_charge: 0,
+      max_delivery_km: 0,
+      rate_per_km: DELIVERY_RATE_PER_KM,
+    };
 
-  let restaurant = fallbackRestaurant;
-  let pricingConfig: any = null;
-  let ratePerKm = DELIVERY_RATE_PER_KM;
-  let maxRadiusKm = MAX_DELIVERY_KM;
+    let restaurant = fallbackRestaurant;
+    let pricingConfig: any = null;
+    let ratePerKm = DELIVERY_RATE_PER_KM;
 
-  try {
-    const { restaurant: restData, pricingConfig: priceData } = await loadRestaurantAndPricingConfig();
+    try {
+      const { restaurant: restData, pricingConfig: priceData } = await loadRestaurantAndPricingConfig();
 
-    if (restData) {
-      const rLat = Number(restData.latitude);
-      const rLng = Number(restData.longitude);
-      restaurant = {
-        ...fallbackRestaurant,
-        ...restData,
-        latitude: Number.isFinite(rLat) ? rLat : RESTAURANT_LAT,
-        longitude: Number.isFinite(rLng) ? rLng : RESTAURANT_LNG,
-      };
-      if (Number.isFinite(Number(restData.rate_per_km))) {
-        ratePerKm = Number(restData.rate_per_km);
+      if (restData) {
+        const rLat = Number(restData.latitude);
+        const rLng = Number(restData.longitude);
+        restaurant = {
+          ...fallbackRestaurant,
+          ...restData,
+          latitude: Number.isFinite(rLat) ? rLat : RESTAURANT_LAT,
+          longitude: Number.isFinite(rLng) ? rLng : RESTAURANT_LNG,
+        };
+        if (Number.isFinite(Number(restData.rate_per_km)) && Number(restData.rate_per_km) > 0) {
+          ratePerKm = Number(restData.rate_per_km);
+        }
       }
-      if (Number.isFinite(Number(restData.max_delivery_meters)) && Number(restData.max_delivery_meters) > 0) {
-        maxRadiusKm = Number(restData.max_delivery_meters) / 1000;
+
+      if (priceData) {
+        pricingConfig = priceData;
+        if (
+          Number.isFinite(Number(priceData.above_10km_per_km_rate)) &&
+          Number(priceData.above_10km_per_km_rate) > 0
+        ) {
+          ratePerKm = Number(priceData.above_10km_per_km_rate);
+        } else if (Number.isFinite(Number(priceData.rate_per_km)) && Number(priceData.rate_per_km) > 0) {
+          ratePerKm = Number(priceData.rate_per_km);
+        }
       }
+    } catch {
+      // Use config defaults cleanly (₹7/km, no distance limit)
     }
 
-    if (priceData) {
-      pricingConfig = priceData;
-      if (Number.isFinite(Number(priceData.above_10km_per_km_rate))) {
-        ratePerKm = Number(priceData.above_10km_per_km_rate);
-      }
-    }
-  } catch {
-    // Use defaults cleanly
-  }
-
-  const resolved = {
-    latitude: restaurant.latitude,
-    longitude: restaurant.longitude,
-    ratePerKm,
-    maxRadiusKm,
-    restaurant,
-    pricingConfig,
-  };
-  cachedOriginAndRate = { value: resolved, expiresAt: Date.now() + 5 * 60 * 1000 };
-  return resolved;
+    const resolved = {
+      latitude: restaurant.latitude,
+      longitude: restaurant.longitude,
+      ratePerKm,
+      restaurant: { ...restaurant, rate_per_km: ratePerKm, max_delivery_km: 0 },
+      pricingConfig,
+    };
+    cachedOriginAndRate = { value: resolved, expiresAt: Date.now() + 2 * 60 * 1000 };
+    return resolved;
   })().finally(() => {
     inFlightOriginPromise = null;
   });
@@ -176,32 +179,9 @@ async function reverseGeocodeNominatim(
   };
 }
 
-async function queryOsrmDrivingRoute(
-  originLat: number,
-  originLng: number,
-  destLat: number,
-  destLng: number
-): Promise<{ distanceMeters: number; durationSeconds: number; polyline: string | null } | null> {
-  const url = `https://router.project-osrm.org/route/v1/driving/${originLng},${originLat};${destLng},${destLat}?overview=simplified&geometries=polyline`;
-  const res = await safeFetchJson<any>(url);
-  if (!res.ok || res.data?.code !== 'Ok' || !Array.isArray(res.data?.routes) || res.data.routes.length === 0) {
-    return null;
-  }
-  const route = res.data.routes[0];
-  if (typeof route.distance !== 'number') return null;
-  return {
-    distanceMeters: route.distance,
-    durationSeconds: Number(route.duration || 0),
-    polyline: typeof route.geometry === 'string' ? route.geometry : null,
-  };
-}
-
 /**
- * Calculates driving distance and ₹7/km delivery charge using:
- * 1) Netlify Function `/.netlify/functions/delivery-distance` (if deployed with Functions)
- * 2) Express backend `/api/delivery/calculate-distance` (if running full-stack server.ts)
- * 3) Supabase Edge Function `calculate-delivery-distance` (if deployed)
- * 4) Direct client-side OSRM driving route + Nominatim + Supabase backend RPC (`calculate_delivery_charge_backend`) / Haversine
+ * Calculates Haversine delivery distance from customer location to restaurant
+ * with NO maximum distance limit, charging ₹7 per km.
  */
 export async function invokeDeliveryDistanceCalculation(params: {
   customerLatitude?: number;
@@ -221,7 +201,7 @@ export async function invokeDeliveryDistanceCalculation(params: {
     params.locationSource === 'address'
       ? `addr:${(params.destinationPlaceId || params.deliveryAddress || '').trim().toLowerCase()}`
       : hasValidCoords
-      ? `gps:${params.customerLatitude!.toFixed(3)},${params.customerLongitude!.toFixed(3)}`
+      ? `gps:${params.customerLatitude!.toFixed(4)},${params.customerLongitude!.toFixed(4)}`
       : '';
 
   if (cacheKey) {
@@ -244,7 +224,7 @@ export async function invokeDeliveryDistanceCalculation(params: {
         }
         deliveryDistanceCache.set(cacheKey, {
           result,
-          expiresAt: Date.now() + 5 * 60 * 1000,
+          expiresAt: Date.now() + 2 * 60 * 1000,
         });
       }
       return result;
@@ -284,7 +264,45 @@ async function computeDeliveryDistanceUncached(
           location_source: 'gps',
         };
 
-  // 1. Netlify Function (skip on subsequent calls once 404/HTML host is detected)
+  // 1. Express API (server.ts — authoritative ₹7/km, unlimited distance)
+  const expressRes = await safeFetchJson('/api/delivery/calculate-distance', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(requestPayload),
+  });
+
+  if (expressRes.ok && expressRes.data && typeof expressRes.data.distance_km === 'number') {
+    const distKm = Number((expressRes.data.haversine_km ?? expressRes.data.distance_km).toFixed(2));
+    const ratePerKm =
+      Number.isFinite(Number(expressRes.data.rate_per_km)) && Number(expressRes.data.rate_per_km) > 0
+        ? Number(expressRes.data.rate_per_km)
+        : DELIVERY_RATE_PER_KM;
+    const fee = getDeliveryCharge(distKm, ratePerKm);
+
+    return {
+      ok: true,
+      status: expressRes.status,
+      data: {
+        ...expressRes.data,
+        eligible: true,
+        delivery_available: true,
+        radius_restriction_enabled: false,
+        max_radius_km: 0,
+        max_delivery_km: 0,
+        distance_km: distKm,
+        haversine_km: distKm,
+        billable_km: distKm,
+        rate_per_km: ratePerKm,
+        delivery_charge: fee,
+        delivery_fee: fee,
+        pricing_tier_label: `${distKm.toFixed(1)} km × ₹${ratePerKm}/km`,
+        availability_message: `Great! We deliver to your location (${distKm.toFixed(1)} km away · ₹${fee} delivery)`,
+      },
+      source: 'express_api',
+    };
+  }
+
+  // 2. Netlify Function fallback (skip after 404/HTML host detection)
   if (netlifyDistanceSupported !== false) {
     const netlifyRes = await safeFetchJson('/.netlify/functions/delivery-distance', {
       method: 'POST',
@@ -294,23 +312,28 @@ async function computeDeliveryDistanceUncached(
 
     if (netlifyRes.ok && netlifyRes.data && typeof netlifyRes.data.distance_km === 'number') {
       netlifyDistanceSupported = true;
-      const distKm = Number(netlifyRes.data.distance_km);
-      const rate = DELIVERY_RATE_PER_KM;
-      const rawFee =
-        typeof netlifyRes.data.delivery_charge === 'number'
-          ? netlifyRes.data.delivery_charge
-          : typeof netlifyRes.data.delivery_fee === 'number'
-          ? netlifyRes.data.delivery_fee
-          : getDeliveryCharge(distKm, rate);
-      const normalizedFee = distKm > 0 && rawFee <= 0 ? getDeliveryCharge(distKm, rate) : rawFee;
+      const origin = await fetchOriginAndConfigFromSupabase();
+      const distKm = Number((netlifyRes.data.haversine_km ?? netlifyRes.data.distance_km).toFixed(2));
+      const ratePerKm = origin.ratePerKm;
+      const fee = getDeliveryCharge(distKm, ratePerKm);
       return {
         ok: true,
         status: netlifyRes.status,
         data: {
           ...netlifyRes.data,
-          rate_per_km: rate,
-          delivery_charge: normalizedFee,
-          delivery_fee: normalizedFee,
+          eligible: true,
+          delivery_available: true,
+          radius_restriction_enabled: false,
+          max_radius_km: 0,
+          max_delivery_km: 0,
+          distance_km: distKm,
+          haversine_km: distKm,
+          billable_km: distKm,
+          rate_per_km: ratePerKm,
+          delivery_charge: fee,
+          delivery_fee: fee,
+          pricing_tier_label: `${distKm.toFixed(1)} km × ₹${ratePerKm}/km`,
+          availability_message: `Great! We deliver to your location (${distKm.toFixed(1)} km away · ₹${fee} delivery)`,
         },
         source: 'netlify_function',
       };
@@ -321,82 +344,8 @@ async function computeDeliveryDistanceUncached(
     }
   }
 
-  // 2. Express API (when running server.ts)
-  const expressRes = await safeFetchJson('/api/delivery/calculate-distance', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(requestPayload),
-  });
-
-  if (expressRes.ok && expressRes.data && typeof expressRes.data.distance_km === 'number') {
-    const distKm = Number(expressRes.data.distance_km);
-    const rate = DELIVERY_RATE_PER_KM;
-    const rawFee =
-      typeof expressRes.data.delivery_charge === 'number'
-        ? expressRes.data.delivery_charge
-        : typeof expressRes.data.delivery_fee === 'number'
-        ? expressRes.data.delivery_fee
-        : getDeliveryCharge(distKm, rate);
-    const normalizedFee = distKm > 0 && rawFee <= 0 ? getDeliveryCharge(distKm, rate) : rawFee;
-    return {
-      ok: true,
-      status: expressRes.status,
-      data: {
-        ...expressRes.data,
-        rate_per_km: rate,
-        delivery_charge: normalizedFee,
-        delivery_fee: normalizedFee,
-      },
-      source: 'express_api',
-    };
-  }
-
-  // 3. Supabase Edge Function (if deployed)
-  if (supabase && params.locationSource === 'gps' && hasValidCoords) {
-    try {
-      const { data: edgeData, error: edgeErr } = await supabase.functions.invoke(
-        'calculate-delivery-distance',
-        {
-          body: {
-            customer_latitude: params.customerLatitude,
-            customer_longitude: params.customerLongitude,
-          },
-        }
-      );
-
-      if (!edgeErr && edgeData && typeof edgeData.distance_meters === 'number') {
-        const distKm = Number((edgeData.distance_meters / 1000).toFixed(2));
-        const distMiles = Number((distKm * 0.621371).toFixed(2));
-        const rate = DELIVERY_RATE_PER_KM;
-        const fee = getDeliveryCharge(distKm, rate);
-        return {
-          ok: true,
-          status: 200,
-          source: 'supabase_edge_function',
-          data: {
-            ...edgeData,
-            success: true,
-            eligible: true,
-            delivery_available: true,
-            radius_restriction_enabled: false,
-            max_radius_km: 0,
-            distance_km: distKm,
-            distance_miles: distMiles,
-            rate_per_km: rate,
-            delivery_charge: fee,
-            delivery_fee: fee,
-            pricing_tier_label: `${distKm.toFixed(1)} km × ₹${rate}/km`,
-            availability_message: `Deliverable (${distKm.toFixed(1)} KM away • Unlimited Distance)`,
-          },
-        };
-      }
-    } catch {
-      // Continue to OSRM + Supabase backend RPC fallback
-    }
-  }
-
-  // 4. Static-hosting friendly OSRM + Nominatim + Supabase origin + Supabase Backend RPC
-  const origin = await fetchOriginAndRateFromSupabase();
+  // 3. Supabase origin + Haversine + Nominatim fallback (₹7/km, no distance limit)
+  const origin = await fetchOriginAndConfigFromSupabase();
 
   let destLat = hasValidCoords ? (params.customerLatitude as number) : NaN;
   let destLng = hasValidCoords ? (params.customerLongitude as number) : NaN;
@@ -421,7 +370,7 @@ async function computeDeliveryDistanceUncached(
         source: 'osrm_haversine',
         data: {
           error:
-            'Could not locate this address on the map. Please include area/town/pincode (e.g. Alair, Yadadri, 508101) or use Live GPS.',
+            'Could not locate this address on the map. Please include area/town/pincode (e.g. Alair, Yadadri, 508101) or enable Live GPS.',
         },
       };
     }
@@ -442,52 +391,36 @@ async function computeDeliveryDistanceUncached(
     };
   }
 
-  const haversineKm = calculateHaversineDistanceKm(
-    origin.latitude,
-    origin.longitude,
-    destLat,
-    destLng
-  );
-  const osrmRoute = await queryOsrmDrivingRoute(
-    origin.latitude,
-    origin.longitude,
-    destLat,
-    destLng
-  );
-
-  const distMeters = osrmRoute ? Math.round(osrmRoute.distanceMeters) : Math.round(haversineKm * 1000);
-  let distKm = Number((distMeters / 1000).toFixed(2));
-  const distMiles = Number((distKm * 0.621371).toFixed(2));
-  const durationMins = osrmRoute ? Math.max(1, Math.round(osrmRoute.durationSeconds / 60)) : Math.max(5, Math.round(distKm * 2.5));
-  let ratePerKm = DELIVERY_RATE_PER_KM;
+  let distKm = calculateHaversineDistanceKm(origin.latitude, origin.longitude, destLat, destLng);
+  let ratePerKm = origin.ratePerKm;
   let deliveryCharge = getDeliveryCharge(distKm, ratePerKm);
   let resolvedSource: DeliveryCalculationApiResult['source'] = 'osrm_haversine';
 
-  // Confirm fee via Supabase PostgreSQL backend RPC when available
   if (supabase) {
     try {
       const { data: rpcData, error: rpcErr } = await supabase.rpc('calculate_delivery_charge_backend', {
         p_customer_latitude: destLat,
         p_customer_longitude: destLng,
-        p_distance_km: distKm > 0 ? distKm : null,
+        p_distance_km: distKm,
       });
       if (!rpcErr && rpcData) {
         const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
-        if (row && typeof row.delivery_fee === 'number') {
-          if (typeof row.distance_km === 'number' && row.distance_km > 0) {
-            distKm = Number(Number(row.distance_km).toFixed(2));
-          }
+        if (row && typeof row.distance_km === 'number' && Number.isFinite(row.distance_km)) {
+          distKm = Number(Number(row.distance_km).toFixed(2));
           if (typeof row.rate_per_km === 'number' && row.rate_per_km > 0) {
             ratePerKm = Number(row.rate_per_km);
           }
-          deliveryCharge = Number(row.delivery_fee);
+          deliveryCharge = getDeliveryCharge(distKm, ratePerKm);
           resolvedSource = 'supabase_rpc';
         }
       }
     } catch {
-      // Keep local ₹7/km calculation if RPC hasn't been migrated yet
+      // Keep Haversine ₹7/km calculation cleanly
     }
   }
+
+  const distMiles = Number((distKm * 0.621371).toFixed(2));
+  const estMins = Math.max(10, Math.round(distKm * 3.5));
 
   return {
     ok: true,
@@ -498,20 +431,21 @@ async function computeDeliveryDistanceUncached(
       eligible: true,
       delivery_available: true,
       radius_restriction_enabled: false,
-      distance_source: osrmRoute ? 'road' : 'haversine',
-      distance_meters: distMeters,
+      distance_source: 'haversine',
+      distance_meters: Math.round(distKm * 1000),
       distance_km: distKm,
-      haversine_km: haversineKm,
+      haversine_km: distKm,
       distance_miles: distMiles,
       billable_km: distKm,
       rate_per_km: ratePerKm,
       delivery_charge: deliveryCharge,
       delivery_fee: deliveryCharge,
       max_radius_km: 0,
-      duration_text: `${durationMins} mins`,
-      polyline: osrmRoute?.polyline || null,
+      max_delivery_km: 0,
+      duration_text: `${estMins} mins`,
+      polyline: null,
       pricing_tier_label: `${distKm.toFixed(1)} km × ₹${ratePerKm}/km`,
-      availability_message: `Deliverable (${distKm.toFixed(1)} KM away • Unlimited Distance)`,
+      availability_message: `Great! We deliver to your location (${distKm.toFixed(1)} km away · ₹${deliveryCharge} delivery)`,
       restaurant: origin.restaurant,
       pricing_config: origin.pricingConfig,
       customer_location: {

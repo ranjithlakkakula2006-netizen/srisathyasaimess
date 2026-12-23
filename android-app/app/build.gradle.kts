@@ -14,11 +14,17 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        // Sri Sathya Sai Mess live HTTPS website URL
+        // Sri Sathya Sai Mess live HTTPS website URL (change to "https://srisathyasaimess.com" for production domain)
         buildConfigField(
             "String",
             "WEBSITE_URL",
             "\"https://ais-pre-nhcxom6l5trpu7ab7wdzar-374489365300.asia-northeast1.run.app\""
+        )
+        // Optional Vercel deployment hostname (e.g. "your-app.vercel.app") — added to trustedHosts when non-empty
+        buildConfigField(
+            "String",
+            "VERCEL_HOST",
+            "\"\""
         )
     }
 

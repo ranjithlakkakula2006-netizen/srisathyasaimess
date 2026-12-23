@@ -4,7 +4,9 @@
   "place_id": "ChIJJaM8KwBfyzsRGP_ODhB1WrE",
   "latitude": 17.6529488,
   "longitude": 79.072832,
-  "maps_url": "https://maps.app.goo.gl/3qZboiWj8c8sk1PN7?g_st=ac",
-  "rate_per_km": 7,
+  "maps_url": "https://maps.app.goo.gl/AChFmMX3kSAQvrVX6?g_st=aw",
+  "rate_per_km": 0,
+  "delivery_charge": 39,
+  "max_delivery_km": 10,
   "resolved_at": 1795617409203
 }

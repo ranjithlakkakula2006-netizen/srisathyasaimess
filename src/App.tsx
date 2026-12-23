@@ -22,7 +22,7 @@ import { CustomerAccountModal } from './components/CustomerAccountModal';
 import { MandatoryLocationModal } from './components/MandatoryLocationModal';
 import { LocationGate } from './components/LocationGate';
 import { LocationPermissionModal } from './components/LocationPermissionModal';
-import { LocationProvider } from './context/LocationContext';
+import { LocationProvider, useLocation } from './context/LocationContext';
 import { FloatingBottomCartBar } from './components/FloatingBottomCartBar';
 import { FlyToCartOverlay } from './components/FlyToCartOverlay';
 import { Footer } from './components/Footer';
@@ -52,6 +52,7 @@ function MainApp() {
     reorderItems,
   } = useCart();
   const { isClosedToday, statusData } = useRestaurantStatus();
+  const { canOrder, notifyOrderBlocked } = useLocation();
   const {
     customer,
     openAuthModal,
@@ -140,6 +141,10 @@ function MainApp() {
   const handleRepeatLastOrder = React.useCallback(
     (summary: LastOrderSummary) => {
       if (!summary?.items?.length || isClosedToday) return;
+      if (!canOrder) {
+        notifyOrderBlocked(true);
+        return;
+      }
       const mapped = summary.items.map((it) => {
         const liveMatch = foodItems.find(
           (f) =>
@@ -160,16 +165,24 @@ function MainApp() {
       const availableItems = mapped.filter((m) => m.is_available !== false);
       reorderItems(availableItems.length > 0 ? availableItems : mapped);
     },
-    [foodItems, isClosedToday, reorderItems]
+    [canOrder, foodItems, isClosedToday, notifyOrderBlocked, reorderItems]
   );
 
   const handleGuardedOpenCart = React.useCallback(() => {
+    if (!canOrder) {
+      notifyOrderBlocked(true);
+      return;
+    }
     setIsCartOpen(true);
-  }, [setIsCartOpen]);
+  }, [canOrder, notifyOrderBlocked, setIsCartOpen]);
 
   const handleGuardedProceedToCheckout = React.useCallback(() => {
+    if (!canOrder) {
+      notifyOrderBlocked(true);
+      return;
+    }
     setIsCheckoutOpen(true);
-  }, []);
+  }, [canOrder, notifyOrderBlocked]);
 
   const syncActiveTrackedOrder = React.useCallback((order: Order | null) => {
     if (order && order.order_number) {
