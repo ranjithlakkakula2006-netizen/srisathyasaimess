@@ -75,8 +75,8 @@ export const LOCATION_TRANSLATIONS: Record<LocationLanguage, LocationTranslation
     browserSettingsNote:
       'Android Chrome does not allow websites to launch System Settings directly. After turning ON Location in your phone Quick Settings, come back to this screen.',
     withinRadiusSuccess: 'Great! We deliver to your location.',
-    outsideRadiusWithLimit: (maxKm: number) =>
-      `Sorry, we deliver only within ${maxKm} km.`,
+    outsideRadiusWithLimit: (_maxKm: number) =>
+      'Delivery available at ₹7 per km (no distance limit).',
     browseMenuOnly: 'Close',
     updateLocationBtn: 'Refresh location',
     popupTitlePrefix: 'Allow ',
@@ -110,8 +110,8 @@ export const LOCATION_TRANSLATIONS: Record<LocationLanguage, LocationTranslation
       'Browser permissions inside an embedded preview frame are blocking GPS access. Open the website directly in a normal Chrome tab to enable Location.',
     openDirectWebsiteBtn: 'Open in Chrome Tab',
     turnOnToOrder: 'Please allow location to order food',
-    outsideRadiusMsg: 'Sorry, we deliver only within 10 km.',
-    outsideRadiusShort: 'Outside 10 km delivery area',
+    outsideRadiusMsg: 'Delivery available at ₹7 per km (no distance limit).',
+    outsideRadiusShort: 'Delivery at ₹7/km (no distance limit)',
     recheckRadiusBtn: 'Refresh location',
     paymentRecheckFailed:
       'Please allow location to order food before placing your order.',

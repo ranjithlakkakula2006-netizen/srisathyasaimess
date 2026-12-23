@@ -2114,19 +2114,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               Authorization: `Bearer ${token}`,
             },
           body: JSON.stringify({
-            delivery_charge: nextFlatCharge,
-            flat_delivery_charge: nextFlatCharge,
-            max_delivery_km: nextMaxKm,
-            max_delivery_radius_km: nextMaxKm,
-            radius_restriction_enabled: true,
-            above_10km_flat_fee: nextFlatCharge,
-            above_10km_per_km_rate: 0,
-            above_10km_mode: 'flat_fee',
-            pricing_mode: 'flat',
-            tiers: deliveryPricing.tiers || [],
+            delivery_charge: 0,
+            flat_delivery_charge: 0,
+            rate_per_km:
+              Number(deliveryPricing.above_10km_per_km_rate || deliveryPricing.rate_per_km) > 0
+                ? Number(deliveryPricing.above_10km_per_km_rate || deliveryPricing.rate_per_km)
+                : 7,
+            max_delivery_km: 0,
+            max_delivery_radius_km: 0,
+            radius_restriction_enabled: false,
+            above_10km_flat_fee: 0,
+            above_10km_per_km_rate:
+              Number(deliveryPricing.above_10km_per_km_rate || deliveryPricing.rate_per_km) > 0
+                ? Number(deliveryPricing.above_10km_per_km_rate || deliveryPricing.rate_per_km)
+                : 7,
+            above_10km_mode: 'per_km',
+            pricing_mode: 'per_km_round',
+            tiers: [],
             above_10km_message:
-              deliveryPricing.above_10km_message ||
-              `Sorry, we deliver only within ${nextMaxKm} km of Alair.`,
+              'Doorstep delivery available from Alair at ₹7 per km (no distance limit).',
           }),
         });
         } catch {}
@@ -2135,18 +2141,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       let savedData: any = null;
       let saveError: any = null;
 
+      const effectiveSaveRate =
+        Number(deliveryPricing.above_10km_per_km_rate || deliveryPricing.rate_per_km) > 0
+          ? Number(deliveryPricing.above_10km_per_km_rate || deliveryPricing.rate_per_km)
+          : 7;
+
       const extendedRow = {
         id: 'default',
-        tiers: deliveryPricing.tiers || [],
-        above_10km_mode: 'flat_fee',
-        above_10km_flat_fee: nextFlatCharge,
-        above_10km_per_km_rate: 0,
+        tiers: [],
+        above_10km_mode: 'per_km',
+        above_10km_flat_fee: 0,
+        above_10km_per_km_rate: effectiveSaveRate,
         above_10km_message:
-          deliveryPricing.above_10km_message ||
-          `Sorry, we deliver only within ${nextMaxKm} km of Alair.`,
-        delivery_charge: nextFlatCharge,
-        max_delivery_km: nextMaxKm,
-        radius_restriction_enabled: true,
+          `Doorstep delivery available from Alair at ₹${effectiveSaveRate} per km (no distance limit).`,
+        delivery_charge: 0,
+        max_delivery_km: null,
+        radius_restriction_enabled: false,
         updated_at: now,
       };
 

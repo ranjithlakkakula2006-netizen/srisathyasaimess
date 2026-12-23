@@ -287,7 +287,7 @@ export const LocationPermissionModal: React.FC = () => {
           </div>
 
           <p className="mt-4 text-[11px] text-stone-400">
-            Delivery within {maxRadiusKm} km of Sri Sathya Sai Mess, Alair
+            Delivery from Sri Sathya Sai Mess, Alair · ₹7 per km (no distance limit)
           </p>
         </div>
       </div>

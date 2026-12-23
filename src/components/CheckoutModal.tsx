@@ -978,7 +978,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setIsSubmitting(false);
       setErrorMessage(
         recheck.reason ||
-          `Please allow location access to confirm you are within ${maxRadiusKm} km of Alair.`
+          'Please allow location access to calculate your delivery charge (₹7/km from Alair).'
       );
       return;
     }
@@ -997,13 +997,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         ? recheck.deliveryCharge
         : flatDeliveryCharge;
 
-    if (typeof recheckedDistanceKm === 'number' && recheckedDistanceKm > maxRadiusKm) {
-      setIsSubmitting(false);
-      setErrorMessage(
-        `Sorry, we deliver only within ${maxRadiusKm} km. You are ${recheckedDistanceKm.toFixed(1)} km away.`
-      );
-      return;
-    }
+    const _verifiedDistanceKm = recheckedDistanceKm;
+    void _verifiedDistanceKm;
 
     setIsSubmitting(true);
     const clientGeneratedIdempotencyKey = `idemp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
@@ -1198,9 +1193,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       // -------------------------------------------------------------
       // 3. PAY ONLINE WITH RAZORPAY FLOW
       // -------------------------------------------------------------
-      if (radiusRestrictionEnabled && !isWithinDeliveryRadius) {
-        throw new Error(blockedTooltip);
-      }
+      // No delivery radius limit: customers at any distance can order at ₹7/km
 
       const custSupabase = await getCustomerSupabaseClient().catch(() => null);
       const authHeaders = getCustomerAuthHeaders({ 'Content-Type': 'application/json' });
@@ -2182,7 +2175,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>Delivery not available for this distance</span>
                 </button>
-              ) : !canOrder || (radiusRestrictionEnabled && !isWithinDeliveryRadius) ? (
+              ) : !canOrder ? (
                 <button
                   type="button"
                   disabled

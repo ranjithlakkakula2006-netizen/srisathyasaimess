@@ -822,12 +822,11 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (typeof gateFlatDeliveryCharge === 'number' && gateFlatDeliveryCharge >= 0) {
         setFlatDeliveryCharge(gateFlatDeliveryCharge);
       }
-      setDeliveryAvailable(gateWithinRadius);
-      setDeliveryFee(gateWithinRadius ? gateDeliveryCharge : 0);
+      const effectiveRate = gateRatePerKm ?? DELIVERY_RATE_PER_KM;
+      setDeliveryAvailable(true);
+      setDeliveryFee(gateDeliveryCharge);
       setAvailabilityMessage(
-        gateWithinRadius
-          ? `Great! We deliver to your location (${gateDistanceKm.toFixed(1)} km away)`
-          : `Sorry, we deliver only within ${gateMaxRadiusKm} km. You are ${gateDistanceKm.toFixed(1)} km away.`
+        `Great! We deliver to your location (${gateDistanceKm.toFixed(1)} km away · ₹${effectiveRate}/km)`
       );
       if (deliveryStatus === 'idle' || deliveryStatus === 'calculated') {
         setDeliveryStatus('calculated');

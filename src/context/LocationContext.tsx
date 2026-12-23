@@ -728,17 +728,8 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         source: 'gps',
       }).catch(() => {});
 
-      setIsOutOfRangeModalOpen(!resolved.eligible);
-      if (!resolved.eligible) {
-        setModalError('out_of_radius');
-        if (options?.showSuccessToast !== false) {
-          showToast(
-            `Location detected — outside ${resolved.maxRadiusKm} km (${resolved.distanceKm.toFixed(1)} km away).`,
-            'error',
-            4500
-          );
-        }
-      } else if (options?.showSuccessToast !== false) {
+      setIsOutOfRangeModalOpen(false);
+      if (options?.showSuccessToast !== false) {
         showToast(
           'Location detected successfully',
           'success',
@@ -1143,9 +1134,10 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
+      // Delivery radius limit removed: customers at any distance can order at ₹7/km
       const distKm = computedDistanceKmRef.current;
       const limitKm = maxRadiusKmRef.current;
-      if (distKm !== null && distKm > limitKm) {
+      if (restrictionEnabledRef.current && limitKm > 0 && distKm !== null && distKm > limitKm) {
         showToast(
           `Sorry, we deliver only within ${limitKm} km. You are ${distKm.toFixed(1)} km away.`,
           'error',
@@ -1228,7 +1220,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             );
           const limitKm = maxRadiusKmRef.current;
 
-          if (haversineKm > limitKm) {
+          if (restrictionEnabledRef.current && limitKm > 0 && haversineKm > limitKm) {
             const msg = `Sorry, we deliver only within ${limitKm} km. You are ${haversineKm.toFixed(1)} km away.`;
             resolve({
               ok: false,
@@ -1244,7 +1236,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const charge =
             typeof resolved?.deliveryCharge === 'number' && resolved.deliveryCharge >= 0
               ? resolved.deliveryCharge
-              : getDeliveryCharge(haversineKm, flatDeliveryChargeRef.current, limitKm);
+              : getDeliveryCharge(haversineKm, ratePerKmRef.current);
 
           resolve({
             ok: true,

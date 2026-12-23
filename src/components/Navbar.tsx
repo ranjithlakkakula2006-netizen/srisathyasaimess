@@ -154,7 +154,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               canOrder
                 ? 'Open Cart'
                 : isLocationEnabled
-                ? `Delivery only within ${maxRadiusKm} km`
+                ? 'Delivery available at ₹7/km from Alair'
                 : 'Turn on location to open cart'
             }
             className={`relative flex items-center gap-2.5 px-4 py-2.5 rounded-lg font-bold text-sm transition-all duration-150 shadow-md whitespace-nowrap shrink-0 cursor-pointer active:scale-95 ${
@@ -279,7 +279,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 canOrder
                   ? 'Open Cart'
                   : isLocationEnabled
-                  ? `Delivery only within ${maxRadiusKm} km`
+                  ? 'Delivery available at ₹7/km from Alair'
                   : 'Turn on location to open cart'
               }
               className={`min-h-[34px] relative flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-bold text-[11px] transition-all shadow-xs shrink-0 cursor-pointer active:scale-95 ${
