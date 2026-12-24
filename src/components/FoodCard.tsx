@@ -187,11 +187,7 @@ export const FoodCard: React.FC<FoodCardProps> = ({ item }) => {
             <button
               type="button"
               onClick={handleAddToCartWithFly}
-              className={`min-h-[34px] sm:min-h-[38px] px-3 sm:px-4 py-1.5 sm:py-2 font-bold text-[11px] sm:text-xs rounded-lg sm:rounded-xl transition-all shadow-xs flex items-center justify-center whitespace-nowrap shrink-0 cursor-pointer active:scale-95 ${
-                canOrder
-                  ? 'bg-[#C8792C] hover:bg-[#B46A21] text-white'
-                  : 'bg-[#C8792C]/90 hover:bg-[#C8792C] text-white'
-              }`}
+              className="min-h-[42px] sm:min-h-[46px] px-4 sm:px-6 py-2 sm:py-2.5 font-bold text-[13px] sm:text-sm rounded-xl transition-all shadow-sm flex items-center justify-center whitespace-nowrap shrink-0 cursor-pointer active:scale-95 bg-[#C8792C] hover:bg-[#B46A21] text-white"
               title={
                 canOrder
                   ? `Order ${item.name}`

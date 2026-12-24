@@ -52,7 +52,15 @@ import {
   Bookmark,
   Trash2,
   Plus,
+  Coins,
 } from 'lucide-react';
+import {
+  COINS_FOR_REWARD_COUPON,
+  COINS_PER_ORDER,
+  REWARD_COUPON_DISCOUNT,
+  buildCoinsSummaryFromOrders,
+  buildCustomerCoinKey,
+} from '../utils/rewardCoins';
 
 interface CustomerAccountModalProps {
   recentPlacedOrder?: Order | null;
@@ -78,6 +86,8 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     openAccountModal,
     openAuthModal,
     birthdayOffer,
+    coinsSummary,
+    refreshCoinsSummary,
     updateCustomerProfile,
     logout,
   } = useCustomerAuth();
@@ -103,6 +113,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   const CUSTOMER_ORDERS_PAGE_SIZE = 15;
   const [orderError, setOrderError] = useState<string | null>(null);
   const [copiedCoupon, setCopiedCoupon] = useState(false);
+  const [copiedCoinCouponCode, setCopiedCoinCouponCode] = useState<string | null>(null);
   const [reorderedId, setReorderedId] = useState<string | null>(null);
 
   // Tracking-page food review prompt state
@@ -136,6 +147,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   useEffect(() => {
     if (isAccountModalOpen) {
       setSavedAddresses(loadSavedAddresses(addressScope));
+      refreshCoinsSummary().catch(() => {});
     }
   }, [isAccountModalOpen, addressScope]);
 
@@ -573,6 +585,18 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     }
   };
 
+  const effectiveCoinKey = buildCustomerCoinKey({
+    id: customer?.id,
+    email: customer?.email,
+    phone: customer?.phone || customer?.whatsapp_number,
+  });
+  const effectiveCoinsSummary = useMemo(() => {
+    if (coinsSummary && coinsSummary.total_coins_earned >= 0) {
+      return coinsSummary;
+    }
+    return buildCoinsSummaryFromOrders(effectiveCoinKey, displayedOrders);
+  }, [coinsSummary, effectiveCoinKey, displayedOrders]);
+
   if (!isAccountModalOpen || !customer) return null;
 
   const bdayStatus = birthdayOffer?.birthday_status;
@@ -586,6 +610,27 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
       o.order_status === 'preparing' ||
       o.order_status === 'out_for_delivery'
   );
+
+  const coinBalance = effectiveCoinsSummary.coins_balance;
+  const totalCoinsEarned = effectiveCoinsSummary.total_coins_earned;
+  const coinProgressPct = Math.min(
+    100,
+    Math.round(((coinBalance % COINS_FOR_REWARD_COUPON) / COINS_FOR_REWARD_COUPON) * 100)
+  );
+  const ordersToNextCoupon = Math.max(
+    1,
+    Math.ceil(effectiveCoinsSummary.coins_to_next_reward / COINS_PER_ORDER)
+  );
+
+  const handleCopyCoinCoupon = (code: string) => {
+    try {
+      navigator.clipboard.writeText(code);
+    } catch {}
+    setCopiedCoinCouponCode(code);
+    setTimeout(() => {
+      setCopiedCoinCouponCode((prev) => (prev === code ? null : prev));
+    }, 2500);
+  };
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto flex justify-center items-start sm:items-center p-2.5 sm:p-4 py-4 sm:py-8 bg-stone-900/80 backdrop-blur-sm animate-fade-in overscroll-contain">
@@ -806,7 +851,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                 </div>
 
                 {/* Lifetime Metrics */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="p-3.5 bg-amber-50/60 rounded-xl border border-amber-200/80">
                     <span className="text-[11px] text-amber-800 font-medium block">Total Orders</span>
                     <span className="text-xl font-bold font-serif text-amber-950 mt-0.5 block">
@@ -821,12 +866,149 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                     </span>
                   </div>
 
-                  <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200 col-span-2 sm:col-span-1">
+                  <div className="p-3.5 bg-gradient-to-br from-amber-100/90 to-yellow-50 rounded-xl border border-amber-300/90 shadow-2xs">
+                    <span className="text-[11px] text-amber-900 font-semibold flex items-center gap-1">
+                      <Coins className="w-3.5 h-3.5 text-amber-600" />
+                      Total Coins
+                    </span>
+                    <span className="text-xl font-bold font-serif text-amber-950 mt-0.5 block tabular-nums">
+                      {coinBalance}
+                      <span className="text-xs font-sans font-semibold text-amber-700 ml-1">
+                        / {COINS_FOR_REWARD_COUPON}
+                      </span>
+                    </span>
+                  </div>
+
+                  <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200">
                     <span className="text-[11px] text-stone-500 font-medium block">Session Status</span>
                     <span className="text-xs font-semibold text-emerald-700 mt-1 block">
                       Signed In Permanently
                     </span>
                   </div>
+                </div>
+
+                {/* Reward Coins & Auto ₹100 Discount Coupon Section */}
+                <div className="rounded-2xl border border-amber-300/80 bg-gradient-to-br from-[#FFFBEB] via-[#FEF3C7]/45 to-[#FAF7F2] p-4 sm:p-5 space-y-4 shadow-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/50 flex items-center justify-center shrink-0">
+                        <Coins className="w-5 h-5 text-amber-700" />
+                      </div>
+                      <div>
+                        <h4 className="font-serif text-base font-bold text-[#3D2D1F]">
+                          Reward Coins &amp; ₹{REWARD_COUPON_DISCOUNT} Discount
+                        </h4>
+                        <p className="text-xs text-[#6B5038] mt-0.5">
+                          Earn <strong>+{COINS_PER_ORDER} coins</strong> on every food order. Complete{' '}
+                          <strong>{COINS_FOR_REWARD_COUPON} coins</strong> to automatically unlock a{' '}
+                          <strong>₹{REWARD_COUPON_DISCOUNT} OFF coupon</strong>!
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0">
+                      <span className="text-[10px] uppercase tracking-wider font-bold text-amber-800 block">
+                        Lifetime Earned
+                      </span>
+                      <span className="text-lg font-extrabold text-[#C8792C] font-serif tabular-nums">
+                        {totalCoinsEarned} coins
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Progress to next ₹100 Coupon */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#5B4632]">
+                      <span className="tabular-nums">
+                        {coinBalance} / {COINS_FOR_REWARD_COUPON} coins toward ₹{REWARD_COUPON_DISCOUNT} OFF
+                      </span>
+                      <span className="text-amber-800">
+                        {ordersToNextCoupon} more order{ordersToNextCoupon === 1 ? '' : 's'} to go
+                      </span>
+                    </div>
+                    <div className="h-2.5 w-full rounded-full bg-amber-200/70 overflow-hidden border border-amber-300/60">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-[#C8792C] to-amber-500 transition-all duration-500"
+                        style={{ width: `${coinProgressPct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Active ₹100 Coin Reward Coupons */}
+                  {effectiveCoinsSummary.active_coupons.length > 0 && (
+                    <div className="space-y-2 pt-1">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800 flex items-center gap-1.5">
+                        <Gift className="w-3.5 h-3.5 text-emerald-600" />
+                        Your Unlocked ₹{REWARD_COUPON_DISCOUNT} OFF Coupon
+                        {effectiveCoinsSummary.active_coupons.length > 1 ? 's' : ''}
+                      </span>
+                      <div className="grid grid-cols-1 gap-2">
+                        {effectiveCoinsSummary.active_coupons.map((cpn) => (
+                          <div
+                            key={cpn.id}
+                            className="p-3 rounded-xl bg-white border border-emerald-300 shadow-2xs flex flex-wrap items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-sm font-extrabold tracking-wider text-[#3D2D1F]">
+                                  {cpn.code}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold border border-emerald-300">
+                                  ₹{cpn.discount_amount} OFF
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-stone-600 mt-0.5">
+                                100 coins completed • Apply this coupon at checkout for ₹{cpn.discount_amount} discount.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyCoinCoupon(cpn.code)}
+                              className="px-3.5 py-2 bg-[#C8792C] hover:bg-[#B46A21] text-white text-xs font-bold rounded-lg shadow-xs transition flex items-center gap-1.5 cursor-pointer shrink-0"
+                            >
+                              {copiedCoinCouponCode === cpn.code ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>Copied!</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>Copy Code</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Recent Coin Activity */}
+                  {effectiveCoinsSummary.history.length > 0 && (
+                    <div className="pt-2 border-t border-amber-200/80 space-y-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-900/80 block">
+                        Recent Coin Activity
+                      </span>
+                      <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                        {effectiveCoinsSummary.history.slice(0, 6).map((tx) => (
+                          <div
+                            key={tx.id}
+                            className="flex items-center justify-between gap-2 text-[11px] bg-white/75 rounded-lg px-2.5 py-1.5 border border-amber-200/60"
+                          >
+                            <span className="text-[#4B3929] truncate">{tx.description}</span>
+                            <span
+                              className={`font-mono font-bold shrink-0 ${
+                                tx.coins_delta >= 0 ? 'text-emerald-700' : 'text-amber-800'
+                              }`}
+                            >
+                              {tx.coins_delta >= 0 ? `+${tx.coins_delta}` : tx.coins_delta} coins
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Live Active Order Tracking inside My Profile */}

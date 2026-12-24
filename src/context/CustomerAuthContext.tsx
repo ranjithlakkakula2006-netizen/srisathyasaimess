@@ -1,6 +1,18 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import type { Session } from '@supabase/supabase-js';
-import { CustomerProfile, BirthdayCoupon, BirthdayOfferConfig } from '../types/restaurant';
+import {
+  CustomerProfile,
+  BirthdayCoupon,
+  BirthdayOfferConfig,
+  CustomerCoinsSummary,
+  CoinRewardCoupon,
+} from '../types/restaurant';
+import {
+  buildCustomerCoinKey,
+  createEmptyCoinsSummary,
+  loadCoinsSummaryCache,
+  saveCoinsSummaryCache,
+} from '../utils/rewardCoins';
 import {
   getCustomerSupabaseClient,
   getSupabaseConfigError,
@@ -134,6 +146,17 @@ interface CustomerAuthContextType {
   saveCustomerDob: (dob: string, phone?: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
   refreshBirthdayOffer: () => Promise<void>;
+  coinsSummary: CustomerCoinsSummary | null;
+  refreshCoinsSummary: () => Promise<CustomerCoinsSummary | null>;
+  awardCoinsForOrder: (
+    orderNumber: string,
+    createdAt?: string
+  ) => Promise<{
+    awarded: boolean;
+    coins_added: number;
+    newly_issued_coupons: CoinRewardCoupon[];
+    summary: CustomerCoinsSummary | null;
+  }>;
   refreshCustomerProfile: () => Promise<void>;
   getCustomerAuthHeaders: (extra?: Record<string, string>) => Record<string, string>;
 }
@@ -598,6 +621,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const [isLoading, setIsLoading] = useState(true);
   const [welcomeBackMessage, setWelcomeBackMessage] = useState<string | null>(null);
   const [birthdayOffer, setBirthdayOffer] = useState<BirthdayOfferData | null>(null);
+  const [coinsSummary, setCoinsSummary] = useState<CustomerCoinsSummary | null>(null);
   const [isBirthdayBannerDismissed, setIsBirthdayBannerDismissed] = useState(false);
 
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -740,6 +764,130 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
     setBirthdayOffer(computeBirthdayOfferForCustomer(activeCust, config));
   }, [customer]);
+
+  const refreshCoinsSummary = useCallback(
+    async (custOverride?: CustomerProfile | null): Promise<CustomerCoinsSummary | null> => {
+      const activeCust = custOverride || customer;
+      if (!activeCust) {
+        setCoinsSummary(null);
+        return null;
+      }
+      const coinKey = buildCustomerCoinKey({
+        id: activeCust.id,
+        email: activeCust.email,
+        phone: activeCust.phone || activeCust.whatsapp_number,
+      });
+      const cached = loadCoinsSummaryCache(coinKey);
+      if (cached) {
+        setCoinsSummary((prev) => prev || cached);
+      }
+
+      try {
+        const res = await fetch('/api/customer/coins', {
+          method: 'GET',
+          headers: getCustomerAuthHeaders(),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = await res.json();
+          if (data && typeof data.coins_balance === 'number') {
+            const summary: CustomerCoinsSummary = {
+              customer_key: data.customer_key || coinKey,
+              coins_balance: Number(data.coins_balance || 0),
+              total_coins_earned: Number(data.total_coins_earned || 0),
+              total_orders_awarded: Number(data.total_orders_awarded || 0),
+              coins_per_order: Number(data.coins_per_order || 10),
+              coins_target: Number(data.coins_target || 100),
+              reward_discount_amount: Number(data.reward_discount_amount || 100),
+              coins_to_next_reward: Number(data.coins_to_next_reward ?? 100),
+              active_coupons: Array.isArray(data.active_coupons) ? data.active_coupons : [],
+              redeemed_coupons: Array.isArray(data.redeemed_coupons) ? data.redeemed_coupons : [],
+              history: Array.isArray(data.history) ? data.history : [],
+            };
+            saveCoinsSummaryCache(summary);
+            setCoinsSummary(summary);
+            return summary;
+          }
+        }
+      } catch {
+        // Keep cached summary if server unreachable
+      }
+
+      const fallback = cached || createEmptyCoinsSummary(coinKey);
+      setCoinsSummary((prev) => prev || fallback);
+      return fallback;
+    },
+    [customer, getCustomerAuthHeaders]
+  );
+
+  const awardCoinsForOrder = useCallback(
+    async (
+      orderNumber: string,
+      createdAt?: string
+    ): Promise<{
+      awarded: boolean;
+      coins_added: number;
+      newly_issued_coupons: CoinRewardCoupon[];
+      summary: CustomerCoinsSummary | null;
+    }> => {
+      if (!customer || !orderNumber) {
+        return { awarded: false, coins_added: 0, newly_issued_coupons: [], summary: coinsSummary };
+      }
+      try {
+        const res = await fetch('/api/customer/coins/award', {
+          method: 'POST',
+          headers: getCustomerAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ order_number: orderNumber, created_at: createdAt }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = await res.json();
+          const summary: CustomerCoinsSummary = {
+            customer_key:
+              data.customer_key ||
+              buildCustomerCoinKey({
+                id: customer.id,
+                email: customer.email,
+                phone: customer.phone || customer.whatsapp_number,
+              }),
+            coins_balance: Number(data.coins_balance || 0),
+            total_coins_earned: Number(data.total_coins_earned || 0),
+            total_orders_awarded: Number(data.total_orders_awarded || 0),
+            coins_per_order: Number(data.coins_per_order || 10),
+            coins_target: Number(data.coins_target || 100),
+            reward_discount_amount: Number(data.reward_discount_amount || 100),
+            coins_to_next_reward: Number(data.coins_to_next_reward ?? 100),
+            active_coupons: Array.isArray(data.active_coupons) ? data.active_coupons : [],
+            redeemed_coupons: Array.isArray(data.redeemed_coupons) ? data.redeemed_coupons : [],
+            history: Array.isArray(data.history) ? data.history : [],
+          };
+          saveCoinsSummaryCache(summary);
+          setCoinsSummary(summary);
+          return {
+            awarded: Boolean(data.awarded),
+            coins_added: Number(data.coins_added || 0),
+            newly_issued_coupons: Array.isArray(data.newly_issued_coupons)
+              ? data.newly_issued_coupons
+              : [],
+            summary,
+          };
+        }
+      } catch {
+        // Ignore network failure and return current state
+      }
+      return { awarded: false, coins_added: 0, newly_issued_coupons: [], summary: coinsSummary };
+    },
+    [customer, coinsSummary, getCustomerAuthHeaders]
+  );
+
+  // Auto-load reward coins summary whenever customer signs in or changes
+  useEffect(() => {
+    if (customer?.id) {
+      refreshCoinsSummary(customer).catch(() => {});
+    } else {
+      setCoinsSummary(null);
+    }
+  }, [customer?.id, token, supabaseAccessToken]);
 
   const syncSupabaseSession = useCallback(
     async (session: Session, isNewLogin: boolean = false) => {
@@ -2167,6 +2315,9 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         updateCustomerProfile,
         logout,
         refreshBirthdayOffer: () => refreshBirthdayOffer(customer),
+        coinsSummary,
+        refreshCoinsSummary: () => refreshCoinsSummary(customer),
+        awardCoinsForOrder,
         refreshCustomerProfile,
         getCustomerAuthHeaders,
       }}

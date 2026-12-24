@@ -57,7 +57,7 @@ export interface LocationCalculationSummary {
 
 export interface AppliedCouponInfo {
   code: string;
-  coupon_kind: 'promo' | 'birthday';
+  coupon_kind: 'promo' | 'birthday' | 'coins';
   offer_type: 'percentage' | 'fixed' | 'free_item' | string;
   discount_value: number;
   min_order_value: number;
@@ -1089,7 +1089,12 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (resp.ok && data?.valid) {
           const nextCoupon: AppliedCouponInfo = {
             code: String(data.code || cleanCode).toUpperCase(),
-            coupon_kind: data.coupon_kind === 'birthday' ? 'birthday' : 'promo',
+            coupon_kind:
+              data.coupon_kind === 'birthday'
+                ? 'birthday'
+                : data.coupon_kind === 'coins'
+                ? 'coins'
+                : 'promo',
             offer_type: data.offer_type || 'percentage',
             discount_value: Number(data.discount_value || 0),
             min_order_value: Number(data.min_order_value || 0),
@@ -1164,6 +1169,41 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setAppliedCoupon(info);
           setCouponError(null);
           return true;
+        }
+        // Static host fallback for COINS100-* reward coupons
+        if (cleanCode.startsWith('COINS100-')) {
+          const { data: coinRow } = await client
+            .from('customer_coin_coupons')
+            .select('code, discount_amount, min_order_value, status, description')
+            .eq('code', cleanCode)
+            .maybeSingle();
+          if (coinRow) {
+            if (coinRow.status !== 'active') {
+              if (!options?.silent) setCouponError(`Coin coupon "${cleanCode}" has already been ${coinRow.status}.`);
+              setAppliedCoupon(null);
+              return false;
+            }
+            const minOrder = Number(coinRow.min_order_value || 0);
+            if (subtotal < minOrder) {
+              if (!options?.silent) setCouponError(`Minimum food order of ₹${minOrder} required for "${cleanCode}".`);
+              setAppliedCoupon(null);
+              return false;
+            }
+            const cVal = Number(coinRow.discount_amount || 100);
+            const info: AppliedCouponInfo = {
+              code: String(coinRow.code).toUpperCase(),
+              coupon_kind: 'coins',
+              offer_type: 'fixed',
+              discount_value: cVal,
+              min_order_value: minOrder,
+              max_discount_cap: cVal,
+              discount_amount: Math.min(subtotal, Math.round(cVal)),
+              description: coinRow.description || `₹${cVal} OFF Loyalty Coin Reward`,
+            };
+            setAppliedCoupon(info);
+            setCouponError(null);
+            return true;
+          }
         }
       }
 

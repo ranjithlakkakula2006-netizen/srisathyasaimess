@@ -20,6 +20,7 @@ import {
   Briefcase,
   Bookmark,
   Trash2,
+  Coins,
 } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
@@ -271,7 +272,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     longitude: number;
     accuracy: number;
   } | null>(null);
-  const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
+  const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, coinsSummary, awardCoinsForOrder, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
   const { isClosedToday } = useRestaurantStatus();
 
   // Helper to read initial customer values from auth profile, localStorage, or previous order searches
@@ -1144,7 +1145,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
         // Mark coupon redeemed/used in Supabase & backend if applied
         if (isCouponEligibleForOrder && appliedCoupon?.code) {
-          if (appliedCoupon.coupon_kind === 'promo') {
+          if (appliedCoupon.coupon_kind === 'promo' || appliedCoupon.coupon_kind === 'coins') {
             fetch('/api/coupons/record-use', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -1155,6 +1156,21 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 discount_amount: effectiveOrderDiscount,
               }),
             }).catch(() => {});
+            if (appliedCoupon.coupon_kind === 'coins') {
+              try {
+                const client = (await getCustomerSupabaseClient()) || supabase;
+                if (client) {
+                  await client
+                    .from('customer_coin_coupons')
+                    .update({
+                      status: 'redeemed',
+                      redeemed_at: new Date().toISOString(),
+                      redeemed_order_number: createdOrder.order_number,
+                    })
+                    .eq('code', appliedCoupon.code);
+                }
+              } catch {}
+            }
           } else {
             try {
               const client = (await getCustomerSupabaseClient()) || supabase;
@@ -1167,6 +1183,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             } catch {}
           }
         }
+
+        // Award +10 reward coins on every order (auto-creates ₹100 OFF coupon at 100 coins)
+        try {
+          await awardCoinsForOrder(createdOrder.order_number, createdOrder.created_at);
+        } catch {}
 
         if (!completedSubmissionKeysRef.current.has(clientGeneratedIdempotencyKey)) {
           completedSubmissionKeysRef.current.add(clientGeneratedIdempotencyKey);
@@ -1980,12 +2001,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <div className="p-3.5 bg-emerald-50/95 rounded-xl border border-emerald-300 flex items-center justify-between gap-2 text-xs shadow-xs">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span className="text-xl shrink-0">
-                      {appliedCoupon.coupon_kind === 'birthday' ? '🎂' : '🎟️'}
+                      {appliedCoupon.coupon_kind === 'birthday'
+                        ? '🎂'
+                        : appliedCoupon.coupon_kind === 'coins'
+                        ? '🪙'
+                        : '🎟️'}
                     </span>
                     <div className="min-w-0">
                       <span className="font-bold text-emerald-950 block text-xs">
                         {appliedCoupon.coupon_kind === 'birthday'
                           ? 'Birthday Offer Applied:'
+                          : appliedCoupon.coupon_kind === 'coins'
+                          ? 'Coin Reward Coupon Applied:'
                           : 'Coupon Offer Applied:'}
                       </span>
                       <span className="text-emerald-800 text-[11px] font-medium block truncate">
@@ -2014,34 +2041,59 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="p-3 bg-[#FAF7F2] rounded-xl border border-[#DFCFC0] space-y-2">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={couponCode}
-                      onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleApplyCoupon();
-                        }
-                      }}
-                      placeholder="Enter coupon code (e.g. SAIMESS20)"
-                      className="flex-1 min-w-0 px-3 py-2 text-xs font-mono uppercase bg-white border border-[#DFCFC0] rounded-lg text-[#3D2D1F] placeholder-stone-400 focus:outline-hidden focus:border-[#C8792C]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleApplyCoupon()}
-                      disabled={validatingCoupon || !couponCode.trim()}
-                      className="px-4 py-2 bg-[#5B4632] hover:bg-[#3F3021] text-[#F4D9A0] text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5 shrink-0"
-                    >
-                      {validatingCoupon ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
-                      <span>Apply</span>
-                    </button>
-                  </div>
-                  {couponError && (
-                    <p className="text-[11px] text-red-600 font-medium leading-snug">{couponError}</p>
+                <div className="space-y-2">
+                  {coinsSummary && coinsSummary.active_coupons.length > 0 && (
+                    <div className="p-3 bg-gradient-to-r from-amber-50 via-yellow-50 to-amber-50 rounded-xl border border-amber-300 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Coins className="w-4 h-4 text-amber-600 shrink-0" />
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold text-[#3D2D1F] block">
+                            ₹{coinsSummary.active_coupons[0].discount_amount} Coin Reward Coupon Unlocked!
+                          </span>
+                          <span className="text-[11px] font-mono font-semibold text-amber-800">
+                            {coinsSummary.active_coupons[0].code}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleApplyCoupon(coinsSummary.active_coupons[0].code)}
+                        className="px-3 py-1.5 bg-[#C8792C] hover:bg-[#B46A21] text-white text-xs font-bold rounded-lg shadow-xs cursor-pointer shrink-0"
+                      >
+                        Apply ₹{coinsSummary.active_coupons[0].discount_amount} OFF
+                      </button>
+                    </div>
                   )}
+
+                  <div className="p-3 bg-[#FAF7F2] rounded-xl border border-[#DFCFC0] space-y-2">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={couponCode}
+                        onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleApplyCoupon();
+                          }
+                        }}
+                        placeholder="Enter coupon code (e.g. COINS100-...)"
+                        className="flex-1 min-w-0 px-3 py-2 text-xs font-mono uppercase bg-white border border-[#DFCFC0] rounded-lg text-[#3D2D1F] placeholder-stone-400 focus:outline-hidden focus:border-[#C8792C]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleApplyCoupon()}
+                        disabled={validatingCoupon || !couponCode.trim()}
+                        className="px-4 py-2 bg-[#5B4632] hover:bg-[#3F3021] text-[#F4D9A0] text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5 shrink-0"
+                      >
+                        {validatingCoupon ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                        <span>Apply</span>
+                      </button>
+                    </div>
+                    {couponError && (
+                      <p className="text-[11px] text-red-600 font-medium leading-snug">{couponError}</p>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -2082,14 +2134,28 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <span className="flex items-center gap-1">
                     {appliedCoupon.coupon_kind === 'birthday' ? (
                       <Gift className="w-3 h-3" />
+                    ) : appliedCoupon.coupon_kind === 'coins' ? (
+                      <Coins className="w-3 h-3" />
                     ) : (
                       <Tag className="w-3 h-3" />
                     )}
-                    {appliedCoupon.coupon_kind === 'birthday' ? 'Birthday Discount' : 'Coupon Discount'} ({appliedCoupon.code})
+                    {appliedCoupon.coupon_kind === 'birthday'
+                      ? 'Birthday Discount'
+                      : appliedCoupon.coupon_kind === 'coins'
+                      ? 'Coin Reward Discount'
+                      : 'Coupon Discount'}{' '}
+                    ({appliedCoupon.code})
                   </span>
                   <span className="tabular-nums">-₹{discountAmount}</span>
                 </div>
               )}
+              <div className="flex justify-between text-amber-800 bg-amber-50/80 border border-amber-200/80 rounded-lg px-2.5 py-1.5 font-semibold">
+                <span className="flex items-center gap-1.5">
+                  <Coins className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Reward Coins Earned</span>
+                </span>
+                <span>+10 Coins</span>
+              </div>
               {appliedCoupon?.free_item_name && (
                 <div className="flex justify-between text-emerald-700 font-semibold">
                   <span className="flex items-center gap-1">

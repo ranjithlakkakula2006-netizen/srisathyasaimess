@@ -21,6 +21,9 @@ import type {
   DeliveryPricingConfig,
   WhatsAppNotificationStatus,
   PromoCoupon,
+  CoinRewardCoupon,
+  CoinTransaction,
+  CustomerCoinsSummary,
 } from './src/types/restaurant.ts';
 
 dotenv.config();
@@ -3729,6 +3732,535 @@ function loadPersistedPromoCoupons(): void {
 function savePersistedPromoCoupons(): void {
   if (IS_VERCEL) return;
   scheduleCoalescedDiskWrite(PROMO_COUPONS_FILE, () => memoryPromoCoupons, 250, false);
+}
+
+// ==============================================================================
+// CUSTOMER REWARD COINS & AUTO ₹100 DISCOUNT COUPONS (10 coins/order → 100 = ₹100)
+// ==============================================================================
+const COINS_PER_ORDER = 10;
+const COINS_FOR_REWARD_COUPON = 100;
+const REWARD_COUPON_DISCOUNT = 100;
+const REWARD_COUPON_PREFIX = 'COINS100-';
+const CUSTOMER_COINS_FILE = path.resolve(__dirname, '.customer-coins.json');
+
+interface PersistedCoinsStore {
+  transactions: CoinTransaction[];
+  coupons: CoinRewardCoupon[];
+}
+
+let memoryCoinTransactions: CoinTransaction[] = [];
+let memoryCoinCoupons: CoinRewardCoupon[] = [];
+let coinStoreLoaded = false;
+
+function buildServerCustomerCoinKey(input: {
+  id?: string | null;
+  email?: string | null;
+  phone?: string | null;
+}): string {
+  const email = String(input.email || '').trim().toLowerCase();
+  if (email && !email.endsWith('@phone.local') && !email.endsWith('@saisaimess.local')) {
+    return `email:${email}`;
+  }
+  const phone = String(input.phone || '').replace(/\D/g, '').slice(-10);
+  if (phone.length === 10) {
+    return `phone:${phone}`;
+  }
+  const id = String(input.id || '').trim();
+  if (id) {
+    return `id:${id}`;
+  }
+  return 'guest';
+}
+
+function loadPersistedCoinStore(): void {
+  if (coinStoreLoaded) return;
+  coinStoreLoaded = true;
+  if (IS_VERCEL) return;
+  try {
+    if (fs.existsSync(CUSTOMER_COINS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CUSTOMER_COINS_FILE, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        if (Array.isArray(parsed.transactions)) memoryCoinTransactions = parsed.transactions;
+        if (Array.isArray(parsed.coupons)) memoryCoinCoupons = parsed.coupons;
+      }
+    }
+  } catch (err) {
+    console.warn('[COINS] Could not load persisted coin store from disk:', err);
+  }
+}
+
+function savePersistedCoinStore(): void {
+  if (IS_VERCEL) return;
+  scheduleCoalescedDiskWrite(
+    CUSTOMER_COINS_FILE,
+    () => ({
+      transactions: memoryCoinTransactions,
+      coupons: memoryCoinCoupons,
+    }) as PersistedCoinsStore,
+    250,
+    false
+  );
+}
+
+function generateUniqueCoinCouponCode(): string {
+  for (let i = 0; i < 12; i++) {
+    const token = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const candidate = `${REWARD_COUPON_PREFIX}${token}`;
+    if (!memoryCoinCoupons.some((c) => c.code.toUpperCase() === candidate)) {
+      return candidate;
+    }
+  }
+  return `${REWARD_COUPON_PREFIX}${Date.now().toString(36).toUpperCase().slice(-6)}`;
+}
+
+async function refreshCustomerCoinsFromSupabase(customerKey: string): Promise<void> {
+  const client = getSupabaseWriteClient() || supabase;
+  if (!client || !isSupabaseConfigured || !customerKey || customerKey === 'guest') return;
+  loadPersistedCoinStore();
+  try {
+    const [{ data: txRows }, { data: couponRows }] = await Promise.all([
+      client
+        .from('customer_coin_transactions')
+        .select('id, customer_key, customer_id, customer_email, customer_phone, order_number, tx_type, coins_delta, description, created_at')
+        .eq('customer_key', customerKey)
+        .order('created_at', { ascending: false })
+        .limit(200),
+      client
+        .from('customer_coin_coupons')
+        .select('id, code, customer_key, customer_id, customer_email, customer_phone, discount_amount, min_order_value, status, description, issued_at, redeemed_at, redeemed_order_number')
+        .eq('customer_key', customerKey)
+        .order('issued_at', { ascending: false })
+        .limit(100),
+    ]);
+
+    if (Array.isArray(txRows)) {
+      const txById = new Map<string, CoinTransaction>();
+      for (const t of memoryCoinTransactions) {
+        if (t.customer_key !== customerKey) txById.set(t.id, t);
+        else txById.set(t.id, t);
+      }
+      for (const r of txRows) {
+        txById.set(String(r.id), {
+          id: String(r.id),
+          customer_key: String(r.customer_key),
+          customer_id: r.customer_id || undefined,
+          customer_email: r.customer_email || undefined,
+          customer_phone: r.customer_phone || undefined,
+          order_number: r.order_number || undefined,
+          tx_type: r.tx_type === 'coupon_converted' ? 'coupon_converted' : 'order_earned',
+          coins_delta: Number(r.coins_delta || 0),
+          description: String(r.description || ''),
+          created_at: String(r.created_at || new Date().toISOString()),
+        });
+      }
+      memoryCoinTransactions = Array.from(txById.values());
+    }
+
+    if (Array.isArray(couponRows)) {
+      const couponByCode = new Map<string, CoinRewardCoupon>();
+      for (const c of memoryCoinCoupons) {
+        couponByCode.set(c.code.toUpperCase(), c);
+      }
+      for (const r of couponRows) {
+        const code = String(r.code || '').toUpperCase();
+        couponByCode.set(code, {
+          id: String(r.id),
+          code,
+          customer_key: String(r.customer_key),
+          customer_id: r.customer_id || undefined,
+          customer_email: r.customer_email || undefined,
+          customer_phone: r.customer_phone || undefined,
+          discount_amount: Number(r.discount_amount || REWARD_COUPON_DISCOUNT),
+          min_order_value: Number(r.min_order_value || 0),
+          status:
+            r.status === 'redeemed' ? 'redeemed' : r.status === 'expired' ? 'expired' : 'active',
+          description:
+            String(r.description || `₹${REWARD_COUPON_DISCOUNT} OFF Loyalty Coin Reward (100 Coins)`),
+          issued_at: String(r.issued_at || new Date().toISOString()),
+          redeemed_at: r.redeemed_at || undefined,
+          redeemed_order_number: r.redeemed_order_number || undefined,
+        });
+      }
+      memoryCoinCoupons = Array.from(couponByCode.values());
+    }
+    savePersistedCoinStore();
+  } catch {
+    // Table may not exist yet before migration is executed; silently keep local coin ledger
+  }
+}
+
+async function syncCoinBalanceToCustomerRow(
+  customerId: string | undefined,
+  balance: number,
+  totalEarned: number
+): Promise<void> {
+  const writeClient = getSupabaseWriteClient();
+  if (!writeClient || !isSupabaseConfigured || !customerId) return;
+  try {
+    await writeClient
+      .from('customers')
+      .update({
+        reward_coins: balance,
+        total_coins_earned: totalEarned,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', customerId);
+  } catch {
+    // Optional column may not exist until migration is run
+  }
+}
+
+function buildCustomerCoinsSummary(customerKey: string): CustomerCoinsSummary {
+  loadPersistedCoinStore();
+  const txs = memoryCoinTransactions
+    .filter((t) => t.customer_key === customerKey)
+    .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
+
+  const coupons = memoryCoinCoupons
+    .filter((c) => c.customer_key === customerKey)
+    .sort((a, b) => (Date.parse(b.issued_at) || 0) - (Date.parse(a.issued_at) || 0));
+
+  const totalEarned = txs
+    .filter((t) => t.tx_type === 'order_earned' && t.coins_delta > 0)
+    .reduce((sum, t) => sum + t.coins_delta, 0);
+  const totalOrdersAwarded = txs.filter((t) => t.tx_type === 'order_earned' && t.coins_delta > 0).length;
+  const converted = txs
+    .filter((t) => t.tx_type === 'coupon_converted')
+    .reduce((sum, t) => sum + Math.abs(t.coins_delta), 0);
+  const balance = Math.max(0, totalEarned - converted);
+
+  return {
+    customer_key: customerKey,
+    coins_balance: balance,
+    total_coins_earned: totalEarned,
+    total_orders_awarded: totalOrdersAwarded,
+    coins_per_order: COINS_PER_ORDER,
+    coins_target: COINS_FOR_REWARD_COUPON,
+    reward_discount_amount: REWARD_COUPON_DISCOUNT,
+    coins_to_next_reward: Math.max(0, COINS_FOR_REWARD_COUPON - (balance % COINS_FOR_REWARD_COUPON)),
+    active_coupons: coupons.filter((c) => c.status === 'active'),
+    redeemed_coupons: coupons.filter((c) => c.status === 'redeemed'),
+    history: txs.slice(0, 30),
+  };
+}
+
+async function awardCoinsForOrder(input: {
+  customer_id?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  customer_name?: string;
+  order_number: string;
+  created_at?: string;
+}): Promise<{
+  awarded: boolean;
+  newlyIssuedCoupons: CoinRewardCoupon[];
+  summary: CustomerCoinsSummary;
+}> {
+  loadPersistedCoinStore();
+  const orderNumber = String(input.order_number || '').trim().toUpperCase().replace(/^#/, '');
+  const customerKey = buildServerCustomerCoinKey({
+    id: input.customer_id,
+    email: input.customer_email,
+    phone: input.customer_phone,
+  });
+  if (!orderNumber || customerKey === 'guest') {
+    return {
+      awarded: false,
+      newlyIssuedCoupons: [],
+      summary: buildCustomerCoinsSummary(customerKey),
+    };
+  }
+
+  await refreshCustomerCoinsFromSupabase(customerKey);
+
+  // Idempotent guard: never award coins twice for the same order number
+  const alreadyAwarded = memoryCoinTransactions.some(
+    (t) =>
+      t.tx_type === 'order_earned' &&
+      String(t.order_number || '').trim().toUpperCase().replace(/^#/, '') === orderNumber
+  );
+
+  const writeClient = getSupabaseWriteClient() || supabase;
+  let awarded = false;
+  if (!alreadyAwarded) {
+    const tx: CoinTransaction = {
+      id: `ctx-ord-${orderNumber}-${crypto.randomBytes(2).toString('hex')}`,
+      customer_key: customerKey,
+      customer_id: input.customer_id || undefined,
+      customer_email: input.customer_email ? String(input.customer_email).toLowerCase() : undefined,
+      customer_phone: input.customer_phone
+        ? String(input.customer_phone).replace(/\D/g, '').slice(-10) || undefined
+        : undefined,
+      order_number: orderNumber,
+      tx_type: 'order_earned',
+      coins_delta: COINS_PER_ORDER,
+      description: `Earned +${COINS_PER_ORDER} coins for Order #${orderNumber}`,
+      created_at: input.created_at || new Date().toISOString(),
+    };
+    memoryCoinTransactions.unshift(tx);
+    awarded = true;
+
+    if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+      try {
+        await writeClient.from('customer_coin_transactions').upsert([tx], { onConflict: 'id' });
+      } catch {
+        // Ignore if migration hasn't run yet
+      }
+    }
+  }
+
+  // Auto-create ₹100 OFF coupon every time coins balance reaches 100
+  const newlyIssuedCoupons: CoinRewardCoupon[] = [];
+  let summary = buildCustomerCoinsSummary(customerKey);
+
+  while (summary.coins_balance >= COINS_FOR_REWARD_COUPON) {
+    const code = generateUniqueCoinCouponCode();
+    const nowIso = new Date().toISOString();
+    const newCoupon: CoinRewardCoupon = {
+      id: `ccpn-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      code,
+      customer_key: customerKey,
+      customer_id: input.customer_id || undefined,
+      customer_email: input.customer_email ? String(input.customer_email).toLowerCase() : undefined,
+      customer_phone: input.customer_phone
+        ? String(input.customer_phone).replace(/\D/g, '').slice(-10) || undefined
+        : undefined,
+      discount_amount: REWARD_COUPON_DISCOUNT,
+      min_order_value: 0,
+      status: 'active',
+      description: `₹${REWARD_COUPON_DISCOUNT} OFF Reward Coupon (100 Coins Completed)`,
+      issued_at: nowIso,
+    };
+
+    const convertTx: CoinTransaction = {
+      id: `ctx-cvn-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      customer_key: customerKey,
+      customer_id: input.customer_id || undefined,
+      customer_email: input.customer_email ? String(input.customer_email).toLowerCase() : undefined,
+      customer_phone: input.customer_phone
+        ? String(input.customer_phone).replace(/\D/g, '').slice(-10) || undefined
+        : undefined,
+      order_number: orderNumber,
+      tx_type: 'coupon_converted',
+      coins_delta: -COINS_FOR_REWARD_COUPON,
+      description: `Converted 100 coins into ₹${REWARD_COUPON_DISCOUNT} OFF coupon ${code}`,
+      created_at: nowIso,
+    };
+
+    memoryCoinCoupons.unshift(newCoupon);
+    memoryCoinTransactions.unshift(convertTx);
+    newlyIssuedCoupons.push(newCoupon);
+
+    if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+      try {
+        await writeClient.from('customer_coin_coupons').upsert([newCoupon], { onConflict: 'code' });
+        await writeClient.from('customer_coin_transactions').upsert([convertTx], { onConflict: 'id' });
+      } catch {
+        // Ignore if migration hasn't run yet
+      }
+    }
+
+    createAdminNotification({
+      type: 'coupon_redeemed',
+      title: `🪙 ₹100 Coin Coupon Unlocked: ${code}`,
+      message: `${input.customer_name || 'Customer'} reached 100 coins and unlocked a ₹${REWARD_COUPON_DISCOUNT} OFF coupon (${code}).`,
+      customer_name: input.customer_name || undefined,
+      customer_phone: input.customer_phone || undefined,
+      coupon_code: code,
+      order_number: orderNumber,
+    });
+
+    summary = buildCustomerCoinsSummary(customerKey);
+  }
+
+  savePersistedCoinStore();
+  if (awarded || newlyIssuedCoupons.length > 0) {
+    syncCoinBalanceToCustomerRow(input.customer_id, summary.coins_balance, summary.total_coins_earned).catch(
+      () => {}
+    );
+  }
+
+  return { awarded, newlyIssuedCoupons, summary };
+}
+
+async function reconcileCustomerCoinsForCustomer(customer: CustomerRecord): Promise<CustomerCoinsSummary> {
+  loadPersistedCoinStore();
+  const customerKey = buildServerCustomerCoinKey({
+    id: customer.id,
+    email: customer.email,
+    phone: customer.phone || customer.whatsapp_number,
+  });
+  await refreshCustomerCoinsFromSupabase(customerKey);
+
+  const emailLower = String(customer.email || '').trim().toLowerCase();
+  const phone10 = String(customer.phone || customer.whatsapp_number || '').replace(/\D/g, '').slice(-10);
+
+  const matchingOrders: Array<{ order_number: string; created_at: string }> = [];
+  const seen = new Set<string>();
+  const addOrder = (ord: any) => {
+    if (!ord) return;
+    if (String(ord.order_status || '').toLowerCase() === 'cancelled') return;
+    const num = String(ord.order_number || '').trim().toUpperCase().replace(/^#/, '');
+    if (!num || seen.has(num)) return;
+    seen.add(num);
+    matchingOrders.push({
+      order_number: num,
+      created_at: ord.created_at || new Date().toISOString(),
+    });
+  };
+
+  for (const ord of memoryOrders) {
+    const oEmail = String(ord.customer_email || '').trim().toLowerCase();
+    const oPhone = String(ord.customer_phone || '').replace(/\D/g, '').slice(-10);
+    if (
+      ord.customer_id === customer.id ||
+      (emailLower && !emailLower.endsWith('@phone.local') && oEmail === emailLower) ||
+      (phone10.length === 10 && oPhone === phone10)
+    ) {
+      addOrder(ord);
+    }
+  }
+
+  const readClient = getSupabaseWriteClient() || supabase;
+  if (readClient && isSupabaseConfigured) {
+    try {
+      const filters: string[] = [];
+      if (customer.id) filters.push(`customer_id.eq.${customer.id}`);
+      if (emailLower && !emailLower.endsWith('@phone.local')) filters.push(`customer_email.ilike.${emailLower}`);
+      if (phone10.length === 10) filters.push(`customer_phone.ilike.%${phone10}%`);
+      if (filters.length > 0) {
+        const { data: rows } = await readClient
+          .from('orders')
+          .select('order_number, order_status, created_at')
+          .or(filters.join(','))
+          .order('created_at', { ascending: true })
+          .limit(300);
+        if (Array.isArray(rows)) {
+          for (const r of rows) addOrder(r);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  matchingOrders.sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0));
+  for (const ord of matchingOrders) {
+    const exists = memoryCoinTransactions.some(
+      (t) =>
+        t.tx_type === 'order_earned' &&
+        String(t.order_number || '').trim().toUpperCase().replace(/^#/, '') === ord.order_number
+    );
+    if (!exists) {
+      await awardCoinsForOrder({
+        customer_id: customer.id,
+        customer_email: customer.email,
+        customer_phone: customer.phone || customer.whatsapp_number,
+        customer_name: customer.full_name,
+        order_number: ord.order_number,
+        created_at: ord.created_at,
+      });
+    }
+  }
+
+  return buildCustomerCoinsSummary(customerKey);
+}
+
+async function findCoinCouponByCode(rawCode: string): Promise<CoinRewardCoupon | null> {
+  loadPersistedCoinStore();
+  const cleanCode = String(rawCode || '').trim().toUpperCase();
+  if (!cleanCode) return null;
+
+  const localHit = memoryCoinCoupons.find((c) => c.code.toUpperCase() === cleanCode);
+  if (localHit) return localHit;
+
+  const client = getSupabaseWriteClient() || supabase;
+  if (client && isSupabaseConfigured && cleanCode.startsWith(REWARD_COUPON_PREFIX)) {
+    try {
+      const { data } = await client
+        .from('customer_coin_coupons')
+        .select('id, code, customer_key, customer_id, customer_email, customer_phone, discount_amount, min_order_value, status, description, issued_at, redeemed_at, redeemed_order_number')
+        .eq('code', cleanCode)
+        .maybeSingle();
+      if (data) {
+        const mapped: CoinRewardCoupon = {
+          id: String(data.id),
+          code: String(data.code).toUpperCase(),
+          customer_key: String(data.customer_key),
+          customer_id: data.customer_id || undefined,
+          customer_email: data.customer_email || undefined,
+          customer_phone: data.customer_phone || undefined,
+          discount_amount: Number(data.discount_amount || REWARD_COUPON_DISCOUNT),
+          min_order_value: Number(data.min_order_value || 0),
+          status:
+            data.status === 'redeemed'
+              ? 'redeemed'
+              : data.status === 'expired'
+              ? 'expired'
+              : 'active',
+          description:
+            String(data.description || `₹${REWARD_COUPON_DISCOUNT} OFF Loyalty Coin Reward (100 Coins)`),
+          issued_at: String(data.issued_at || new Date().toISOString()),
+          redeemed_at: data.redeemed_at || undefined,
+          redeemed_order_number: data.redeemed_order_number || undefined,
+        };
+        memoryCoinCoupons.unshift(mapped);
+        savePersistedCoinStore();
+        return mapped;
+      }
+    } catch {
+      // Ignore if migration hasn't run yet
+    }
+  }
+  return null;
+}
+
+async function redeemCoinCouponByCode(
+  rawCode: string,
+  orderNumber?: string,
+  customerName?: string
+): Promise<CoinRewardCoupon | null> {
+  loadPersistedCoinStore();
+  const cleanCode = String(rawCode || '').trim().toUpperCase();
+  const coupon = await findCoinCouponByCode(cleanCode);
+  if (!coupon || coupon.status !== 'active') return null;
+
+  coupon.status = 'redeemed';
+  coupon.redeemed_at = new Date().toISOString();
+  if (orderNumber) coupon.redeemed_order_number = orderNumber;
+  savePersistedCoinStore();
+
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      await writeClient.rpc('redeem_coin_coupon', {
+        p_code: cleanCode,
+        p_order_number: orderNumber || null,
+      });
+    } catch {
+      try {
+        await writeClient
+          .from('customer_coin_coupons')
+          .update({
+            status: 'redeemed',
+            redeemed_at: coupon.redeemed_at,
+            redeemed_order_number: orderNumber || null,
+          })
+          .eq('code', cleanCode);
+      } catch {}
+    }
+  }
+
+  createAdminNotification({
+    type: 'coupon_redeemed',
+    title: `🪙 Coin Coupon Redeemed: ${coupon.code}`,
+    message: `${customerName || 'Customer'} redeemed ₹${coupon.discount_amount} coin reward coupon ${coupon.code}${orderNumber ? ` on Order #${orderNumber}` : ''}.`,
+    customer_name: customerName || undefined,
+    coupon_code: coupon.code,
+    order_number: orderNumber || undefined,
+  });
+
+  return coupon;
 }
 
 interface SupabaseCouponSyncResult {
@@ -8012,7 +8544,40 @@ app.post('/api/coupons/validate', async (req: Request, res: Response): Promise<v
     return;
   }
 
-  // 2. Fallback: Check Birthday Coupons
+  // 2. Check Coin Reward Coupons (COINS100-*)
+  const coinCoupon = await findCoinCouponByCode(cleanCode);
+  if (coinCoupon) {
+    if (coinCoupon.status !== 'active') {
+      res.status(400).json({
+        valid: false,
+        error: `Coin reward coupon "${cleanCode}" has already been ${coinCoupon.status}.`,
+      });
+      return;
+    }
+    const minVal = Number(coinCoupon.min_order_value || 0);
+    if (orderSubtotal < minVal) {
+      res.status(400).json({
+        valid: false,
+        error: `Minimum food order of ₹${minVal} required for "${cleanCode}".`,
+      });
+      return;
+    }
+    const cDiscount = Math.min(orderSubtotal, Math.round(Number(coinCoupon.discount_amount || REWARD_COUPON_DISCOUNT)));
+    res.json({
+      valid: true,
+      coupon_kind: 'coins',
+      code: coinCoupon.code,
+      offer_type: 'fixed',
+      discount_value: Number(coinCoupon.discount_amount || REWARD_COUPON_DISCOUNT),
+      min_order_value: minVal,
+      max_discount_cap: Number(coinCoupon.discount_amount || REWARD_COUPON_DISCOUNT),
+      discount_amount: cDiscount,
+      description: coinCoupon.description || `₹${REWARD_COUPON_DISCOUNT} OFF Loyalty Coin Reward`,
+    });
+    return;
+  }
+
+  // 3. Fallback: Check Birthday Coupons
   let bdayCoupon: any = memoryBirthdayCoupons.find((c) => c.code.toUpperCase() === cleanCode);
   if (!bdayCoupon && supabase && isSupabaseConfigured) {
     try {
@@ -8113,6 +8678,12 @@ app.post('/api/coupons/record-use', async (req: Request, res: Response): Promise
     }
   }
 
+  if (cleanCode.startsWith(REWARD_COUPON_PREFIX)) {
+    await redeemCoinCouponByCode(cleanCode, order_number, customer_name);
+    res.json({ ok: true });
+    return;
+  }
+
   if (updatedPromo) {
     createAdminNotification({
       type: 'coupon_redeemed',
@@ -8124,6 +8695,53 @@ app.post('/api/coupons/record-use', async (req: Request, res: Response): Promise
     });
   }
   res.json({ ok: true });
+});
+
+// Customer Reward Coins Endpoints (10 coins per order → 100 coins = ₹100 OFF coupon)
+app.get('/api/customer/coins', async (req: Request, res: Response): Promise<void> => {
+  const customer = await resolveAuthenticatedCustomer(req);
+  if (!customer) {
+    res.status(401).json({ error: 'Please sign in to view your reward coins.' });
+    return;
+  }
+  try {
+    const summary = await reconcileCustomerCoinsForCustomer(customer);
+    res.json({ success: true, ...summary });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Unable to load reward coins.' });
+  }
+});
+
+app.post('/api/customer/coins/award', async (req: Request, res: Response): Promise<void> => {
+  const customer = await resolveAuthenticatedCustomer(req);
+  if (!customer) {
+    res.status(401).json({ error: 'Please sign in to earn reward coins.' });
+    return;
+  }
+  const orderNumber = String(req.body?.order_number || '').trim().toUpperCase().replace(/^#/, '');
+  if (!orderNumber) {
+    res.status(400).json({ error: 'order_number is required.' });
+    return;
+  }
+  try {
+    const result = await awardCoinsForOrder({
+      customer_id: customer.id,
+      customer_email: customer.email,
+      customer_phone: customer.phone || customer.whatsapp_number,
+      customer_name: customer.full_name,
+      order_number: orderNumber,
+      created_at: typeof req.body?.created_at === 'string' ? req.body.created_at : undefined,
+    });
+    res.json({
+      success: true,
+      awarded: result.awarded,
+      coins_added: result.awarded ? COINS_PER_ORDER : 0,
+      newly_issued_coupons: result.newlyIssuedCoupons,
+      ...result.summary,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Unable to award reward coins.' });
+  }
 });
 
 // Admin Notifications List (Persisted on disk + synced with Supabase customer_notifications)
@@ -11213,10 +11831,10 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
       });
     }
 
-    // Check and validate coupon (owner promo coupon or birthday coupon) if supplied
+    // Check and validate coupon (owner promo coupon, coin reward coupon, or birthday coupon) if supplied
     let discountAmount = 0;
     let appliedCoupon: any = null;
-    let appliedCouponKind: 'promo' | 'birthday' | null = null;
+    let appliedCouponKind: 'promo' | 'birthday' | 'coins' | null = null;
     if (coupon_code && typeof coupon_code === 'string') {
       const cleanCode = coupon_code.trim().toUpperCase();
       const promoResult = await computeAuthoritativeCouponDiscount(cleanCode, calculatedSubtotal);
@@ -11389,6 +12007,8 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
           coupon_code: appliedCoupon.code,
           order_number: newOrder.order_number,
         });
+      } else if (appliedCouponKind === 'coins') {
+        await redeemCoinCouponByCode(appliedCoupon.code, newOrder.order_number, newOrder.customer_name);
       } else {
         appliedCoupon.status = 'redeemed';
         appliedCoupon.redeemed_at = new Date().toISOString();
@@ -11406,6 +12026,26 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
         });
       }
     }
+
+    // Award +10 Reward Coins for every food order (auto-issues ₹100 OFF coupon at 100 coins)
+    let coinRewardResult: {
+      awarded: boolean;
+      newlyIssuedCoupons: CoinRewardCoupon[];
+      summary: CustomerCoinsSummary;
+    } | null = null;
+    try {
+      coinRewardResult = await awardCoinsForOrder({
+        customer_id: newOrder.customer_id,
+        customer_email: newOrder.customer_email,
+        customer_phone: newOrder.customer_phone,
+        customer_name: newOrder.customer_name,
+        order_number: newOrder.order_number,
+        created_at: newOrder.created_at,
+      });
+    } catch {
+      // Never block order creation if coin ledger sync hits an optional error
+    }
+    void coinRewardResult;
 
     // New Order notification
     createAdminNotification({
@@ -12345,7 +12985,7 @@ async function resolveAuthoritativeFoodItemsMap(items: any[]): Promise<Map<strin
 async function computeAuthoritativeCouponDiscount(couponCode: unknown, subtotal: number): Promise<{
   discountAmount: number;
   appliedCoupon: any | null;
-  couponKind: 'promo' | 'birthday' | null;
+  couponKind: 'promo' | 'birthday' | 'coins' | null;
 }> {
   if (!couponCode || typeof couponCode !== 'string') {
     return { discountAmount: 0, appliedCoupon: null, couponKind: null };
@@ -12419,7 +13059,22 @@ async function computeAuthoritativeCouponDiscount(couponCode: unknown, subtotal:
     return { discountAmount: 0, appliedCoupon: null, couponKind: null };
   }
 
-  // 2. Check Birthday Coupons
+  // 2. Check Coin Reward Coupons (COINS100-*)
+  const coinCoupon = await findCoinCouponByCode(cleanCode);
+  if (coinCoupon) {
+    const minVal = Number(coinCoupon.min_order_value || 0);
+    if (coinCoupon.status === 'active' && subtotal > 0 && subtotal >= minVal) {
+      const amt = Math.min(subtotal, Math.round(Number(coinCoupon.discount_amount || REWARD_COUPON_DISCOUNT)));
+      return {
+        discountAmount: amt,
+        appliedCoupon: coinCoupon,
+        couponKind: 'coins',
+      };
+    }
+    return { discountAmount: 0, appliedCoupon: null, couponKind: null };
+  }
+
+  // 3. Check Birthday Coupons
   let coupon: any = memoryBirthdayCoupons.find(
     (c) => c.code.toUpperCase() === cleanCode && c.status === 'active'
   );

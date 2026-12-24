@@ -202,6 +202,51 @@ export interface CustomerProfile {
   created_at: string;
   updated_at?: string;
   last_login_at?: string;
+  reward_coins?: number;
+  total_coins_earned?: number;
+}
+
+export interface CoinRewardCoupon {
+  id: string;
+  code: string;
+  customer_key: string;
+  customer_id?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  discount_amount: number;
+  min_order_value: number;
+  status: 'active' | 'redeemed' | 'expired';
+  description: string;
+  issued_at: string;
+  redeemed_at?: string;
+  redeemed_order_number?: string;
+}
+
+export interface CoinTransaction {
+  id: string;
+  customer_key: string;
+  customer_id?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  order_number?: string;
+  tx_type: 'order_earned' | 'coupon_converted';
+  coins_delta: number;
+  description: string;
+  created_at: string;
+}
+
+export interface CustomerCoinsSummary {
+  customer_key: string;
+  coins_balance: number;
+  total_coins_earned: number;
+  total_orders_awarded: number;
+  coins_per_order: number;
+  coins_target: number;
+  reward_discount_amount: number;
+  coins_to_next_reward: number;
+  active_coupons: CoinRewardCoupon[];
+  redeemed_coupons: CoinRewardCoupon[];
+  history: CoinTransaction[];
 }
 
 export interface Customer {
