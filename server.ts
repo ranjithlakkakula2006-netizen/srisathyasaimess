@@ -12368,10 +12368,17 @@ function buildOwnerWhatsAppMessage(order: Order): string {
     order.google_maps_url ||
     (hasCoords ? `https://www.google.com/maps?q=${order.customer_latitude},${order.customer_longitude}` : '');
 
+  const accuracyNum =
+    typeof order.gps_accuracy === 'number' && Number.isFinite(order.gps_accuracy)
+      ? Math.round(order.gps_accuracy)
+      : null;
+
   const mapsLinkLine =
     order.location_share_consent === false
       ? 'Customer opted out of GPS coordinate sharing'
-      : mapsLink || 'Not captured';
+      : mapsLink
+      ? `${mapsLink}${accuracyNum ? ` (±${accuracyNum}m accuracy)` : ''}`
+      : 'Not captured';
 
   const orderTimeFormatted = new Date(order.created_at || Date.now()).toLocaleString('en-IN', {
     timeZone: 'Asia/Kolkata',
@@ -12391,6 +12398,9 @@ function buildOwnerWhatsAppMessage(order: Order): string {
       ? 'ONLINE PAYMENT (RAZORPAY / UPI)'
       : 'CASH ON DELIVERY';
 
+  const paymentStatusLabel =
+    order.payment_status === 'paid' ? 'PAID (Verified)' : 'PENDING (Pay on Delivery)';
+
   const cleanNotes = String(order.notes || '')
     .replace(/\s*\|\s*Distance:\s*[\d.]+\s*KM(?:\s*\([^)]*\))?/gi, '')
     .replace(/^Distance:\s*[\d.]+\s*KM(?:\s*\([^)]*\))?\s*\|?\s*/i, '')
@@ -12405,8 +12415,26 @@ function buildOwnerWhatsAppMessage(order: Order): string {
   }
   const notesLine = noteParts.length > 0 ? `*Order Notes:* ${noteParts.join(' | ')}\n` : '';
 
+  const cityPinParts = [order.city, order.pincode ? `PIN ${order.pincode}` : ''].filter(Boolean);
+  const fullAddressLine =
+    cityPinParts.length > 0
+      ? `${order.delivery_address} (${cityPinParts.join(', ')})`
+      : order.delivery_address;
+
+  const emailClean = String(order.customer_email || '').trim();
+  const showEmail =
+    emailClean && !emailClean.endsWith('@phone.local') && !emailClean.endsWith('@saisaimess.local');
+  const emailLine = showEmail ? `*Customer Email:* ${emailClean}\n` : '';
+
   const deliveryFeeNum = Number(order.delivery_charge ?? order.delivery_fee ?? 0);
   const grandTotalNum = Number(order.total_amount ?? order.final_total ?? 0);
+  const distanceLine =
+    distKmNum !== null && distKmNum > 0
+      ? `*Delivery Distance:* ${distKmNum.toFixed(1)} km (₹7/km)\n`
+      : '';
+  const coordsLine = hasCoords
+    ? `*GPS Coordinates:* ${Number(order.customer_latitude).toFixed(6)}, ${Number(order.customer_longitude).toFixed(6)}\n`
+    : '';
   const deliveryLine = `*Delivery charge:* ₹${deliveryFeeNum}`;
 
   return `🍽️ *Sri Sathya Sai Mess – New Order*
@@ -12414,9 +12442,9 @@ function buildOwnerWhatsAppMessage(order: Order): string {
 *Order ID:* #${order.order_number}
 *Customer Name:* ${order.customer_name}
 *Customer Mobile:* ${order.customer_phone}
-*Delivery Address:* ${order.delivery_address}
-*Google Maps Location Link:* ${mapsLinkLine}
-----------------------------------------
+${emailLine}*Delivery Address:* ${fullAddressLine}
+${coordsLine}*Google Maps Location Link:* ${mapsLinkLine}
+${distanceLine}----------------------------------------
 *Ordered Items & Quantities:*
 ${itemSummary}
 ----------------------------------------
@@ -12424,6 +12452,7 @@ ${itemSummary}
 ${deliveryLine}
 ${order.discount_amount ? `*Discount${order.coupon_code ? ` (${order.coupon_code})` : ''}:* -₹${order.discount_amount}\n` : ''}*Grand total:* ₹${grandTotalNum}
 *Payment Method:* ${paymentMethodLabel}
+*Payment Status:* ${paymentStatusLabel}
 ${order.razorpay_payment_id ? `*Payment ID:* ${order.razorpay_payment_id}\n` : ''}*Order Date & Time:* ${orderTimeFormatted}
 ${notesLine}----------------------------------------`;
 }
@@ -12527,8 +12556,98 @@ async function sendWhatsAppNotification(
 
 // WhatsApp notification endpoint for explicit trigger or status/fallback URL retrieval (idempotent)
 app.post('/api/notifications/whatsapp', async (req: Request, res: Response): Promise<void> => {
-  const { order_id, force_retry } = req.body;
-  const order = memoryOrders.find((o) => o.id === order_id || o.order_number === order_id);
+  const { order_id, order_number, force_retry, order: bodyOrder } = req.body || {};
+  const lookupKey = String(order_number || order_id || '').trim();
+  const cleanNumber = lookupKey.replace(/^#/, '');
+
+  let order = memoryOrders.find(
+    (o) =>
+      o.id === order_id ||
+      o.order_number === order_id ||
+      (cleanNumber && (o.order_number === cleanNumber || o.id === cleanNumber))
+  );
+
+  // If the order was created directly in Supabase (client COD flow), fetch it from Supabase
+  if (!order && cleanNumber && supabase && isSupabaseConfigured) {
+    try {
+      const { data: dbOrder } = await supabase
+        .from('orders')
+        .select('*, order_items(*)')
+        .or(`order_number.eq.${cleanNumber},id.eq.${cleanNumber}`)
+        .limit(1)
+        .maybeSingle();
+
+      if (dbOrder) {
+        const mappedItems = Array.isArray(dbOrder.order_items)
+          ? dbOrder.order_items.map((it: any) => ({
+              food_item_id: String(it.food_item_id || ''),
+              item_name: String(it.item_name || ''),
+              category_name: it.category_name || undefined,
+              quantity: Number(it.quantity || 1),
+              unit_price: Number(it.unit_price || 0),
+              total_price: Number(it.total_price ?? Number(it.unit_price || 0) * Number(it.quantity || 1)),
+            }))
+          : Array.isArray(bodyOrder?.items)
+          ? bodyOrder.items
+          : [];
+
+        order = {
+          ...(bodyOrder && typeof bodyOrder === 'object' ? bodyOrder : {}),
+          ...dbOrder,
+          id: String(dbOrder.id),
+          order_number: String(dbOrder.order_number),
+          items: mappedItems,
+          delivery_fee: Number(dbOrder.delivery_fee ?? dbOrder.delivery_charge ?? bodyOrder?.delivery_fee ?? 0),
+          delivery_charge: Number(dbOrder.delivery_charge ?? dbOrder.delivery_fee ?? bodyOrder?.delivery_charge ?? 0),
+          final_total: Number(dbOrder.final_total ?? dbOrder.total_amount ?? bodyOrder?.final_total ?? 0),
+          total_amount: Number(dbOrder.total_amount ?? dbOrder.final_total ?? bodyOrder?.total_amount ?? 0),
+          customer_latitude: dbOrder.customer_latitude ?? bodyOrder?.customer_latitude,
+          customer_longitude: dbOrder.customer_longitude ?? bodyOrder?.customer_longitude,
+          city: dbOrder.city || bodyOrder?.city || undefined,
+          pincode: dbOrder.pincode || bodyOrder?.pincode || undefined,
+          customer_email: dbOrder.customer_email || bodyOrder?.customer_email || undefined,
+          gps_accuracy: dbOrder.gps_accuracy ?? bodyOrder?.gps_accuracy ?? undefined,
+          distance_km: dbOrder.distance_km ?? bodyOrder?.distance_km ?? undefined,
+        } as Order;
+      }
+    } catch {
+      // Fall through to sanitized request order snapshot below
+    }
+  }
+
+  // Safe fallback snapshot so WhatsApp link/API still fires even if memoryOrders hasn't synced yet
+  if (!order && bodyOrder && typeof bodyOrder === 'object' && bodyOrder.order_number && bodyOrder.customer_name) {
+    order = {
+      id: String(bodyOrder.id || `ord-wa-${Date.now()}`),
+      order_number: String(bodyOrder.order_number).replace(/^#/, ''),
+      customer_name: String(bodyOrder.customer_name).trim(),
+      customer_phone: String(bodyOrder.customer_phone || '').trim(),
+      customer_email: bodyOrder.customer_email ? String(bodyOrder.customer_email).trim() : undefined,
+      delivery_address: String(bodyOrder.delivery_address || '').trim(),
+      city: bodyOrder.city ? String(bodyOrder.city).trim() : undefined,
+      pincode: bodyOrder.pincode ? String(bodyOrder.pincode).trim() : undefined,
+      customer_latitude: Number.isFinite(Number(bodyOrder.customer_latitude)) ? Number(bodyOrder.customer_latitude) : undefined,
+      customer_longitude: Number.isFinite(Number(bodyOrder.customer_longitude)) ? Number(bodyOrder.customer_longitude) : undefined,
+      gps_accuracy: Number.isFinite(Number(bodyOrder.gps_accuracy)) ? Number(bodyOrder.gps_accuracy) : undefined,
+      google_maps_url: bodyOrder.google_maps_url ? String(bodyOrder.google_maps_url) : undefined,
+      distance_km: Number.isFinite(Number(bodyOrder.distance_km)) ? Number(bodyOrder.distance_km) : undefined,
+      location_share_consent: bodyOrder.location_share_consent !== false,
+      subtotal: Number(bodyOrder.subtotal || 0),
+      discount_amount: Number(bodyOrder.discount_amount || 0),
+      coupon_code: bodyOrder.coupon_code ? String(bodyOrder.coupon_code) : undefined,
+      delivery_charge: Number(bodyOrder.delivery_charge ?? bodyOrder.delivery_fee ?? 0),
+      delivery_fee: Number(bodyOrder.delivery_fee ?? bodyOrder.delivery_charge ?? 0),
+      total_amount: Number(bodyOrder.total_amount ?? bodyOrder.final_total ?? 0),
+      final_total: Number(bodyOrder.final_total ?? bodyOrder.total_amount ?? 0),
+      payment_method: bodyOrder.payment_method === 'razorpay_online' ? 'razorpay_online' : 'cash_on_delivery',
+      payment_status: bodyOrder.payment_status === 'paid' ? 'paid' : 'pending',
+      order_status: bodyOrder.order_status || 'new',
+      notes: bodyOrder.notes ? String(bodyOrder.notes) : undefined,
+      items: Array.isArray(bodyOrder.items) ? bodyOrder.items : [],
+      created_at: bodyOrder.created_at || new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    } as Order;
+  }
 
   if (!order) {
     res.status(404).json({ error: 'Order not found' });
@@ -12536,6 +12655,24 @@ app.post('/api/notifications/whatsapp', async (req: Request, res: Response): Pro
   }
 
   const result = await sendWhatsAppNotification(order, { forceRetry: Boolean(force_retry) });
+
+  if (supabase && isSupabaseConfigured && order.order_number) {
+    try {
+      await supabase
+        .from('orders')
+        .update({
+          whatsapp_status: order.whatsapp_status,
+          whatsapp_error: order.whatsapp_error || null,
+          whatsapp_sent_at: order.whatsapp_sent_at || null,
+          whatsapp_message_id: order.whatsapp_message_id || null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('order_number', order.order_number);
+    } catch {
+      // Optional columns may not exist in older schemas
+    }
+  }
+
   res.json({
     status: result.success ? 'sent_via_api' : 'fallback_manual',
     whatsapp_status: result.status,

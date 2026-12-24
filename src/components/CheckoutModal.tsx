@@ -28,7 +28,7 @@ import { useCustomerAuth } from '../context/CustomerAuthContext';
 import { useRestaurantStatus } from '../context/RestaurantStatusContext';
 import { CustomerLocation, Order, PaymentMethod } from '../types/restaurant';
 import { requestCentralLocation, getOrCreateLocationDeviceId, LocationError, LocationErrorCode, GeolocationDiagnostics } from '../utils/locationService';
-import { openOwnerWhatsAppForOrder } from '../utils/whatsappOrder';
+import { openOwnerWhatsAppForOrder, triggerOwnerWhatsAppAutoSend } from '../utils/whatsappOrder';
 import { isSyntheticPhoneEmail } from '../utils/validation';
 import { LocationErrorGuide, LocationErrorGuideMode } from './LocationErrorGuide';
 import { LocationEnableBanner } from './LocationEnableBanner';
@@ -1208,6 +1208,51 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           }
         }
 
+        const enrichedOrder = {
+          ...createdOrder,
+          customer_email: createdOrder.customer_email || orderPayload.customer_email,
+          city: (createdOrder as any).city || customerCity || undefined,
+          pincode: (createdOrder as any).pincode || customerPincode || undefined,
+          customer_latitude: createdOrder.customer_latitude ?? activeCoords.latitude,
+          customer_longitude: createdOrder.customer_longitude ?? activeCoords.longitude,
+          gps_accuracy: createdOrder.gps_accuracy ?? activeCoords.accuracy ?? undefined,
+          google_maps_url:
+            createdOrder.google_maps_url ||
+            `https://www.google.com/maps?q=${activeCoords.latitude},${activeCoords.longitude}`,
+          distance_km: createdOrder.distance_km ?? verifiedDistanceKm ?? undefined,
+          delivery_charge: Number((createdOrder as any).delivery_charge ?? createdOrder.delivery_fee ?? verifiedDeliveryFee),
+          delivery_fee: Number(createdOrder.delivery_fee ?? (createdOrder as any).delivery_charge ?? verifiedDeliveryFee),
+          discount_amount: Number(createdOrder.discount_amount ?? totalOrderDiscount),
+          coupon_code: createdOrder.coupon_code || effectiveOrderCouponCode,
+          total_amount: Number((createdOrder as any).total_amount ?? createdOrder.final_total ?? verifiedPayableTotal),
+          final_total: Number(createdOrder.final_total ?? (createdOrder as any).total_amount ?? verifiedPayableTotal),
+          items: Array.isArray(createdOrder.items) && createdOrder.items.length > 0
+            ? createdOrder.items
+            : orderPayload.items.map((item) => ({
+                food_item_id: item.food_item_id,
+                item_name: item.item_name,
+                category_name: item.category_name,
+                quantity: item.quantity,
+                unit_price: item.unit_price,
+                total_price: item.unit_price * item.quantity,
+              })),
+        };
+
+        // Immediately send all order details to the owner's WhatsApp (server Cloud API + auto-open fallback)
+        if (!completedSubmissionKeysRef.current.has(clientGeneratedIdempotencyKey)) {
+          completedSubmissionKeysRef.current.add(clientGeneratedIdempotencyKey);
+          try {
+            const waResult = await triggerOwnerWhatsAppAutoSend(enrichedOrder, activeCoords);
+            enrichedOrder.whatsapp_status = waResult.whatsapp_status;
+            enrichedOrder.whatsapp_manual_url = waResult.manual_url;
+            if (!waResult.sent_via_api) {
+              openOwnerWhatsAppForOrder(enrichedOrder, activeCoords);
+            }
+          } catch {
+            openOwnerWhatsAppForOrder(enrichedOrder, activeCoords);
+          }
+        }
+
         // Deduct 100 coins if customer redeemed them for Rs. 100 off (extra coins remain in balance)
         let redeemedCoinsCount = 0;
         if (effectiveCoinDiscount > 0) {
@@ -1228,13 +1273,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         } catch {}
         setUseRewardCoins(false);
 
-        if (!completedSubmissionKeysRef.current.has(clientGeneratedIdempotencyKey)) {
-          completedSubmissionKeysRef.current.add(clientGeneratedIdempotencyKey);
-          openOwnerWhatsAppForOrder(createdOrder, activeCoords);
-        }
         saveCustomerAddress(
           {
-            address: createdOrder.delivery_address,
+            address: enrichedOrder.delivery_address,
             latitude: activeCoords.latitude,
             longitude: activeCoords.longitude,
             city: customerCity || undefined,
@@ -1242,11 +1283,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           },
           addressScope
         );
-        saveLastOrderSummary(createdOrder, addressScope);
+        saveLastOrderSummary(enrichedOrder, addressScope);
         clearCart();
         setIsSubmitting(false);
         onClose();
-        onOrderSuccess(createdOrder);
+        onOrderSuccess(enrichedOrder);
         return;
       }
 

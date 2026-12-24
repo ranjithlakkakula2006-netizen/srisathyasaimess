@@ -12,6 +12,10 @@ import {
 import { Order } from '../types/restaurant';
 import { useCustomerAuth } from '../context/CustomerAuthContext';
 import { COINS_FOR_REWARD_COUPON, getCoinMessages } from '../utils/rewardCoins';
+import {
+  buildOwnerWhatsAppOrderUrl,
+  getOwnerWhatsAppDisplayNumber,
+} from '../utils/whatsappOrder';
 
 interface OrderSuccessModalProps {
   order: Order | null;
@@ -29,6 +33,8 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
   if (!order) return null;
 
   const effectiveWaStatus = order.whatsapp_status || 'pending';
+  const ownerWhatsappUrl = order.whatsapp_manual_url || buildOwnerWhatsAppOrderUrl(order);
+  const ownerWhatsappDisplay = getOwnerWhatsAppDisplayNumber();
   const matchesFeedback =
     lastCoinFeedback && lastCoinFeedback.order_number === order.order_number
       ? lastCoinFeedback
@@ -286,35 +292,52 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
             </div>
           </div>
 
-          {/* Owner WhatsApp Notification Status */}
+          {/* Owner WhatsApp Notification Status & 1-Tap Guarantee */}
           <div
-            className={`p-3 rounded-xl border text-[11px] flex items-center gap-2 ${
+            className={`p-3.5 rounded-xl border text-[11px] space-y-2.5 ${
               effectiveWaStatus === 'sent'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                 : effectiveWaStatus === 'skipped_no_consent'
                 ? 'bg-stone-50 border-stone-200 text-stone-700'
-                : 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
             }`}
           >
             <div className="flex items-start gap-2">
-              <MessageCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <MessageCircle className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
               <div>
                 <span className="font-bold block">
                   {effectiveWaStatus === 'sent'
-                    ? 'Owner Notified via WhatsApp'
+                    ? `All Order Details Sent Automatically to Owner (${ownerWhatsappDisplay})`
                     : effectiveWaStatus === 'skipped_no_consent'
                     ? 'GPS Location Sharing Not Consented'
-                    : 'Kitchen Notified in Dashboard'}
+                    : `Send All Order Details to Owner WhatsApp (${ownerWhatsappDisplay})`}
                 </span>
-                <span className="text-[10px] opacity-85">
+                <span className="text-[10px] opacity-85 block mt-0.5">
                   {effectiveWaStatus === 'sent'
-                    ? 'Your order details and delivery GPS pin were sent to the restaurant owner.'
+                    ? 'Your name, mobile, full address, GPS pin, items, and bill total were sent automatically via WhatsApp Cloud API.'
                     : effectiveWaStatus === 'skipped_no_consent'
                     ? 'Your order is saved in our kitchen system.'
-                    : 'WhatsApp opened for the owner with your order details & live GPS location.'}
+                    : 'We opened WhatsApp with all your order details pre-filled. If it did not open automatically, tap the button below to send it instantly.'}
                 </span>
               </div>
             </div>
+
+            {effectiveWaStatus !== 'skipped_no_consent' && (
+              <a
+                href={ownerWhatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full py-2.5 px-4 bg-[#25D366] hover:bg-[#1EBE5D] text-white font-bold text-xs rounded-lg shadow-xs transition-colors flex items-center justify-center gap-2"
+              >
+                <MessageCircle className="w-4 h-4" />
+                <span>
+                  {effectiveWaStatus === 'sent'
+                    ? 'Open Chat with Owner on WhatsApp'
+                    : 'Send All Details on WhatsApp Now'}
+                </span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
           </div>
 
           {/* Action CTAs */}

@@ -43,10 +43,19 @@ export function buildOwnerWhatsAppMessage(
     order.google_maps_url ||
     (hasCoords ? `https://www.google.com/maps?q=${lat},${lng}` : '');
 
+  const accuracyNum =
+    typeof order.gps_accuracy === 'number' && Number.isFinite(order.gps_accuracy)
+      ? Math.round(order.gps_accuracy)
+      : typeof fallbackCoords?.accuracy === 'number' && Number.isFinite(fallbackCoords.accuracy)
+      ? Math.round(fallbackCoords.accuracy)
+      : null;
+
   const mapsLinkLine =
     order.location_share_consent === false
       ? 'Customer opted out of GPS sharing'
-      : mapsLink || 'Not captured';
+      : mapsLink
+      ? `${mapsLink}${accuracyNum ? ` (±${accuracyNum}m accuracy)` : ''}`
+      : 'Not captured';
 
   const itemsText = (order.items || [])
     .map((item) => `• ${item.item_name} × ${item.quantity} @ ₹${item.unit_price} = ₹${item.total_price}`)
@@ -63,6 +72,9 @@ export function buildOwnerWhatsAppMessage(
     order.payment_method === 'razorpay_online'
       ? 'ONLINE PAYMENT (RAZORPAY / UPI)'
       : 'CASH ON DELIVERY';
+
+  const paymentStatusLabel =
+    order.payment_status === 'paid' ? 'PAID (Verified)' : 'PENDING (Pay on Delivery)';
 
   const orderTimeFormatted = new Date(order.created_at || Date.now()).toLocaleString('en-IN', {
     timeZone: 'Asia/Kolkata',
@@ -84,25 +96,45 @@ export function buildOwnerWhatsAppMessage(
   }
   const notesLine = noteParts.length > 0 ? `*Order Notes:* ${noteParts.join(' | ')}\n` : '';
 
+  const cityPinParts = [order.city, order.pincode ? `PIN ${order.pincode}` : ''].filter(Boolean);
+  const fullAddressLine =
+    cityPinParts.length > 0
+      ? `${order.delivery_address} (${cityPinParts.join(', ')})`
+      : order.delivery_address;
+
+  const emailClean = String(order.customer_email || '').trim();
+  const showEmail =
+    emailClean && !emailClean.endsWith('@phone.local') && !emailClean.endsWith('@saisaimess.local');
+  const emailLine = showEmail ? `*Customer Email:* ${emailClean}\n` : '';
+
   const deliveryFeeNum = Number(order.delivery_charge ?? order.delivery_fee ?? 0);
   const grandTotalNum = Number(order.total_amount ?? order.final_total ?? 0);
+  const distanceLine =
+    distKmNum !== null && distKmNum > 0
+      ? `*Delivery Distance:* ${distKmNum.toFixed(1)} km (₹7/km)\n`
+      : '';
   const deliveryLine = `*Delivery charge:* ₹${deliveryFeeNum}`;
+  const discountLine = order.discount_amount
+    ? `*Discount${order.coupon_code ? ` (${order.coupon_code})` : ''}:* -₹${order.discount_amount}\n`
+    : '';
+  const coordsLine = hasCoords ? `*GPS Coordinates:* ${lat.toFixed(6)}, ${lng.toFixed(6)}\n` : '';
 
   return `🍽️ *Sri Sathya Sai Mess – New Order*
 ----------------------------------------
 *Order ID:* #${order.order_number}
 *Customer Name:* ${order.customer_name}
 *Customer Mobile:* ${order.customer_phone}
-*Delivery Address:* ${order.delivery_address}
-*Google Maps Location Link:* ${mapsLinkLine}
-----------------------------------------
+${emailLine}*Delivery Address:* ${fullAddressLine}
+${coordsLine}*Google Maps Location Link:* ${mapsLinkLine}
+${distanceLine}----------------------------------------
 *Ordered Items & Quantities:*
 ${itemsText}
 ----------------------------------------
 *Item total (subtotal):* ₹${order.subtotal}
 ${deliveryLine}
-${order.discount_amount ? `*Discount:* -₹${order.discount_amount}\n` : ''}*Grand total:* ₹${grandTotalNum}
+${discountLine}*Grand total:* ₹${grandTotalNum}
 *Payment Method:* ${paymentMethodLabel}
+*Payment Status:* ${paymentStatusLabel}
 ${order.razorpay_payment_id ? `*Payment ID:* ${order.razorpay_payment_id}\n` : ''}*Order Date & Time:* ${orderTimeFormatted}
 ${notesLine}----------------------------------------`;
 }
@@ -131,6 +163,70 @@ export function buildOwnerWhatsAppOrderUrl(
  * order details and the customer's live GPS Google Maps link, using a DOM
  * anchor click (without calling window.open or window.alert).
  */
+export function getOwnerWhatsAppDisplayNumber(ownerPhone?: string | null): string {
+  const envOwner =
+    typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_OWNER_WHATSAPP
+      ? String((import.meta as any).env.VITE_OWNER_WHATSAPP)
+      : null;
+  const digits = normalizeWhatsAppDigits(ownerPhone || envOwner || DEFAULT_OWNER_WHATSAPP);
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return `+91 ${digits.slice(2, 7)} ${digits.slice(7)}`;
+  }
+  return `+${digits}`;
+}
+
+export async function triggerOwnerWhatsAppAutoSend(
+  order: Order,
+  fallbackCoords?: { latitude: number; longitude: number; accuracy?: number | null } | null
+): Promise<{
+  sent_via_api: boolean;
+  whatsapp_status: Order['whatsapp_status'];
+  manual_url: string;
+  owner_phone: string;
+  error?: string | null;
+}> {
+  const fallbackManualUrl = buildOwnerWhatsAppOrderUrl(order, fallbackCoords);
+  try {
+    const res = await fetch('/api/notifications/whatsapp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        order_id: order.id || order.order_number,
+        order_number: order.order_number,
+        order: {
+          ...order,
+          customer_latitude: order.customer_latitude ?? fallbackCoords?.latitude,
+          customer_longitude: order.customer_longitude ?? fallbackCoords?.longitude,
+          gps_accuracy: order.gps_accuracy ?? fallbackCoords?.accuracy ?? undefined,
+        },
+      }),
+      keepalive: true,
+    });
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
+      const data = await res.json();
+      const sentViaApi = data?.status === 'sent_via_api' || data?.whatsapp_status === 'sent';
+      return {
+        sent_via_api: sentViaApi,
+        whatsapp_status: data?.whatsapp_status || (sentViaApi ? 'sent' : 'failed'),
+        manual_url: data?.manual_url || fallbackManualUrl,
+        owner_phone: data?.owner_phone || DEFAULT_OWNER_WHATSAPP,
+        error: data?.whatsapp_error || null,
+      };
+    }
+  } catch {
+    // Fall back to direct WhatsApp link below
+  }
+
+  return {
+    sent_via_api: false,
+    whatsapp_status: 'pending',
+    manual_url: fallbackManualUrl,
+    owner_phone: DEFAULT_OWNER_WHATSAPP,
+    error: null,
+  };
+}
+
 export function openOwnerWhatsAppForOrder(
   order: Order,
   fallbackCoords?: { latitude: number; longitude: number; accuracy?: number | null } | null
