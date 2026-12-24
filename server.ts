@@ -3910,6 +3910,21 @@ async function syncCoinBalanceToCustomerRow(
   }
 }
 
+function getISTDateString(dateInput?: string | Date | number): string {
+  try {
+    const dt = dateInput ? new Date(dateInput) : new Date();
+    const validDt = isNaN(dt.getTime()) ? new Date() : dt;
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(validDt);
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
 function buildCustomerCoinsSummary(customerKey: string): CustomerCoinsSummary {
   loadPersistedCoinStore();
   const txs = memoryCoinTransactions
@@ -3920,14 +3935,32 @@ function buildCustomerCoinsSummary(customerKey: string): CustomerCoinsSummary {
     .filter((c) => c.customer_key === customerKey)
     .sort((a, b) => (Date.parse(b.issued_at) || 0) - (Date.parse(a.issued_at) || 0));
 
-  const totalEarned = txs
-    .filter((t) => t.tx_type === 'order_earned' && t.coins_delta > 0)
-    .reduce((sum, t) => sum + t.coins_delta, 0);
-  const totalOrdersAwarded = txs.filter((t) => t.tx_type === 'order_earned' && t.coins_delta > 0).length;
-  const converted = txs
-    .filter((t) => t.tx_type === 'coupon_converted')
-    .reduce((sum, t) => sum + Math.abs(t.coins_delta), 0);
-  const balance = Math.max(0, totalEarned - converted);
+  const reversedOrderNumbers = new Set(
+    txs
+      .filter((t) => t.tx_type === 'cancelled_reversal' && t.order_number)
+      .map((t) => String(t.order_number).trim().toUpperCase().replace(/^#/, ''))
+  );
+
+  const earnedTxs = txs.filter(
+    (t) => (t.tx_type === 'earned' || t.tx_type === 'order_earned') && t.coins_delta > 0
+  );
+  const activeEarnedTxs = earnedTxs.filter((t) => {
+    const ord = String(t.order_number || '').trim().toUpperCase().replace(/^#/, '');
+    return !ord || !reversedOrderNumbers.has(ord);
+  });
+
+  const totalEarned = activeEarnedTxs.reduce((sum, t) => sum + t.coins_delta, 0);
+  const totalOrdersAwarded = activeEarnedTxs.length;
+  const rawBalance = txs.reduce((sum, t) => sum + Number(t.coins_delta || 0), 0);
+  const balance = Math.max(0, rawBalance);
+
+  const todayIST = getISTDateString();
+  const earnedToday = activeEarnedTxs.some((t) => {
+    const d = t.earned_date_ist || getISTDateString(t.created_at);
+    return d === todayIST;
+  });
+
+  const orderDaysRemaining = Math.ceil(Math.max(0, COINS_FOR_REWARD_COUPON - balance) / COINS_PER_ORDER);
 
   return {
     customer_key: customerKey,
@@ -3937,10 +3970,14 @@ function buildCustomerCoinsSummary(customerKey: string): CustomerCoinsSummary {
     coins_per_order: COINS_PER_ORDER,
     coins_target: COINS_FOR_REWARD_COUPON,
     reward_discount_amount: REWARD_COUPON_DISCOUNT,
-    coins_to_next_reward: Math.max(0, COINS_FOR_REWARD_COUPON - (balance % COINS_FOR_REWARD_COUPON)),
+    coins_to_next_reward: Math.max(0, COINS_FOR_REWARD_COUPON - balance),
+    order_days_remaining: orderDaysRemaining,
+    earned_today: earnedToday,
+    today_date_ist: todayIST,
+    can_redeem_100: balance >= COINS_FOR_REWARD_COUPON,
     active_coupons: coupons.filter((c) => c.status === 'active'),
     redeemed_coupons: coupons.filter((c) => c.status === 'redeemed'),
-    history: txs.slice(0, 30),
+    history: txs.slice(0, 40),
   };
 }
 
@@ -3949,10 +3986,12 @@ async function awardCoinsForOrder(input: {
   customer_email?: string;
   customer_phone?: string;
   customer_name?: string;
+  order_id?: string;
   order_number: string;
   created_at?: string;
 }): Promise<{
   awarded: boolean;
+  reason: 'earned_today' | 'already_earned_order' | 'already_earned_today' | 'guest';
   newlyIssuedCoupons: CoinRewardCoupon[];
   summary: CustomerCoinsSummary;
 }> {
@@ -3966,6 +4005,7 @@ async function awardCoinsForOrder(input: {
   if (!orderNumber || customerKey === 'guest') {
     return {
       awarded: false,
+      reason: 'guest',
       newlyIssuedCoupons: [],
       summary: buildCustomerCoinsSummary(customerKey),
     };
@@ -3973,114 +4013,249 @@ async function awardCoinsForOrder(input: {
 
   await refreshCustomerCoinsFromSupabase(customerKey);
 
-  // Idempotent guard: never award coins twice for the same order number
-  const alreadyAwarded = memoryCoinTransactions.some(
+  const earnedDateIST = getISTDateString(input.created_at);
+
+  // Guard 1: same order must NEVER earn coins twice
+  const alreadyAwardedOrder = memoryCoinTransactions.some(
     (t) =>
-      t.tx_type === 'order_earned' &&
+      (t.tx_type === 'earned' || t.tx_type === 'order_earned') &&
       String(t.order_number || '').trim().toUpperCase().replace(/^#/, '') === orderNumber
   );
+  if (alreadyAwardedOrder) {
+    return {
+      awarded: false,
+      reason: 'already_earned_order',
+      newlyIssuedCoupons: [],
+      summary: buildCustomerCoinsSummary(customerKey),
+    };
+  }
+
+  // Guard 2: only the FIRST non-cancelled order of each IST day earns 10 coins
+  const reversedOrders = new Set(
+    memoryCoinTransactions
+      .filter((t) => t.customer_key === customerKey && t.tx_type === 'cancelled_reversal' && t.order_number)
+      .map((t) => String(t.order_number).trim().toUpperCase().replace(/^#/, ''))
+  );
+  const alreadyAwardedToday = memoryCoinTransactions.some((t) => {
+    if (t.customer_key !== customerKey) return false;
+    if (t.tx_type !== 'earned' && t.tx_type !== 'order_earned') return false;
+    const ordNum = String(t.order_number || '').trim().toUpperCase().replace(/^#/, '');
+    if (ordNum && reversedOrders.has(ordNum)) return false;
+    const txDate = t.earned_date_ist || getISTDateString(t.created_at);
+    return txDate === earnedDateIST;
+  });
+
+  if (alreadyAwardedToday) {
+    return {
+      awarded: false,
+      reason: 'already_earned_today',
+      newlyIssuedCoupons: [],
+      summary: buildCustomerCoinsSummary(customerKey),
+    };
+  }
+
+  const tx: CoinTransaction = {
+    id: `ctx-ord-${orderNumber}-${crypto.randomBytes(2).toString('hex')}`,
+    customer_key: customerKey,
+    customer_id: input.customer_id || undefined,
+    customer_email: input.customer_email ? String(input.customer_email).toLowerCase() : undefined,
+    customer_phone: input.customer_phone
+      ? String(input.customer_phone).replace(/\D/g, '').slice(-10) || undefined
+      : undefined,
+    order_id: input.order_id || undefined,
+    order_number: orderNumber,
+    tx_type: 'earned',
+    coins_delta: COINS_PER_ORDER,
+    earned_date_ist: earnedDateIST,
+    description: `Earned +${COINS_PER_ORDER} coins for Order #${orderNumber} (${earnedDateIST})`,
+    created_at: input.created_at || new Date().toISOString(),
+  };
+
+  memoryCoinTransactions.unshift(tx);
+  savePersistedCoinStore();
 
   const writeClient = getSupabaseWriteClient() || supabase;
-  let awarded = false;
-  if (!alreadyAwarded) {
-    const tx: CoinTransaction = {
-      id: `ctx-ord-${orderNumber}-${crypto.randomBytes(2).toString('hex')}`,
-      customer_key: customerKey,
-      customer_id: input.customer_id || undefined,
-      customer_email: input.customer_email ? String(input.customer_email).toLowerCase() : undefined,
-      customer_phone: input.customer_phone
-        ? String(input.customer_phone).replace(/\D/g, '').slice(-10) || undefined
-        : undefined,
-      order_number: orderNumber,
-      tx_type: 'order_earned',
-      coins_delta: COINS_PER_ORDER,
-      description: `Earned +${COINS_PER_ORDER} coins for Order #${orderNumber}`,
-      created_at: input.created_at || new Date().toISOString(),
-    };
-    memoryCoinTransactions.unshift(tx);
-    awarded = true;
-
-    if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
-      try {
-        await writeClient.from('customer_coin_transactions').upsert([tx], { onConflict: 'id' });
-      } catch {
-        // Ignore if migration hasn't run yet
-      }
+  if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      await writeClient.from('customer_coin_transactions').upsert([tx], { onConflict: 'id' });
+    } catch {
+      // Ignore if migration hasn't run yet
     }
   }
 
-  // Auto-create ₹100 OFF coupon every time coins balance reaches 100
-  const newlyIssuedCoupons: CoinRewardCoupon[] = [];
-  let summary = buildCustomerCoinsSummary(customerKey);
+  const summary = buildCustomerCoinsSummary(customerKey);
+  syncCoinBalanceToCustomerRow(input.customer_id, summary.coins_balance, summary.total_coins_earned).catch(
+    () => {}
+  );
 
-  while (summary.coins_balance >= COINS_FOR_REWARD_COUPON) {
-    const code = generateUniqueCoinCouponCode();
-    const nowIso = new Date().toISOString();
-    const newCoupon: CoinRewardCoupon = {
-      id: `ccpn-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-      code,
-      customer_key: customerKey,
-      customer_id: input.customer_id || undefined,
-      customer_email: input.customer_email ? String(input.customer_email).toLowerCase() : undefined,
-      customer_phone: input.customer_phone
-        ? String(input.customer_phone).replace(/\D/g, '').slice(-10) || undefined
-        : undefined,
-      discount_amount: REWARD_COUPON_DISCOUNT,
-      min_order_value: 0,
-      status: 'active',
-      description: `₹${REWARD_COUPON_DISCOUNT} OFF Reward Coupon (100 Coins Completed)`,
-      issued_at: nowIso,
-    };
+  return { awarded: true, reason: 'earned_today', newlyIssuedCoupons: [], summary };
+}
 
-    const convertTx: CoinTransaction = {
-      id: `ctx-cvn-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-      customer_key: customerKey,
-      customer_id: input.customer_id || undefined,
-      customer_email: input.customer_email ? String(input.customer_email).toLowerCase() : undefined,
-      customer_phone: input.customer_phone
-        ? String(input.customer_phone).replace(/\D/g, '').slice(-10) || undefined
-        : undefined,
-      order_number: orderNumber,
-      tx_type: 'coupon_converted',
-      coins_delta: -COINS_FOR_REWARD_COUPON,
-      description: `Converted 100 coins into ₹${REWARD_COUPON_DISCOUNT} OFF coupon ${code}`,
-      created_at: nowIso,
-    };
+async function reverseCoinsForCancelledOrder(input: {
+  order_number?: string;
+  order_id?: string;
+  customer_name?: string;
+}): Promise<boolean> {
+  loadPersistedCoinStore();
+  const cleanOrderNum = String(input.order_number || '').trim().toUpperCase().replace(/^#/, '');
+  if (!cleanOrderNum) return false;
 
-    memoryCoinCoupons.unshift(newCoupon);
-    memoryCoinTransactions.unshift(convertTx);
-    newlyIssuedCoupons.push(newCoupon);
+  const alreadyReversed = memoryCoinTransactions.some(
+    (t) =>
+      t.tx_type === 'cancelled_reversal' &&
+      String(t.order_number || '').trim().toUpperCase().replace(/^#/, '') === cleanOrderNum
+  );
+  if (alreadyReversed) return false;
 
-    if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
-      try {
-        await writeClient.from('customer_coin_coupons').upsert([newCoupon], { onConflict: 'code' });
-        await writeClient.from('customer_coin_transactions').upsert([convertTx], { onConflict: 'id' });
-      } catch {
-        // Ignore if migration hasn't run yet
-      }
-    }
+  const earnedTx = memoryCoinTransactions.find(
+    (t) =>
+      (t.tx_type === 'earned' || t.tx_type === 'order_earned') &&
+      String(t.order_number || '').trim().toUpperCase().replace(/^#/, '') === cleanOrderNum
+  );
+  if (!earnedTx) return false;
 
-    createAdminNotification({
-      type: 'coupon_redeemed',
-      title: `🪙 ₹100 Coin Coupon Unlocked: ${code}`,
-      message: `${input.customer_name || 'Customer'} reached 100 coins and unlocked a ₹${REWARD_COUPON_DISCOUNT} OFF coupon (${code}).`,
-      customer_name: input.customer_name || undefined,
-      customer_phone: input.customer_phone || undefined,
-      coupon_code: code,
-      order_number: orderNumber,
-    });
+  const revTx: CoinTransaction = {
+    id: `ctx-rev-${cleanOrderNum}-${crypto.randomBytes(2).toString('hex')}`,
+    customer_key: earnedTx.customer_key,
+    customer_id: earnedTx.customer_id,
+    customer_email: earnedTx.customer_email,
+    customer_phone: earnedTx.customer_phone,
+    order_id: input.order_id || earnedTx.order_id,
+    order_number: cleanOrderNum,
+    tx_type: 'cancelled_reversal',
+    coins_delta: -Math.abs(earnedTx.coins_delta || COINS_PER_ORDER),
+    earned_date_ist: earnedTx.earned_date_ist || getISTDateString(earnedTx.created_at),
+    description: `Reversed -${Math.abs(earnedTx.coins_delta || COINS_PER_ORDER)} coins (Order #${cleanOrderNum} cancelled)`,
+    created_at: new Date().toISOString(),
+  };
 
-    summary = buildCustomerCoinsSummary(customerKey);
-  }
-
+  memoryCoinTransactions.unshift(revTx);
   savePersistedCoinStore();
-  if (awarded || newlyIssuedCoupons.length > 0) {
-    syncCoinBalanceToCustomerRow(input.customer_id, summary.coins_balance, summary.total_coins_earned).catch(
-      () => {}
-    );
+
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      await writeClient.from('customer_coin_transactions').upsert([revTx], { onConflict: 'id' });
+    } catch {
+      // Ignore if migration hasn't run yet
+    }
   }
 
-  return { awarded, newlyIssuedCoupons, summary };
+  const summary = buildCustomerCoinsSummary(earnedTx.customer_key);
+  syncCoinBalanceToCustomerRow(earnedTx.customer_id, summary.coins_balance, summary.total_coins_earned).catch(
+    () => {}
+  );
+  return true;
+}
+
+async function redeemCoinsForOrder(input: {
+  customer_id?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  customer_name?: string;
+  order_number: string;
+  coins_to_redeem?: number;
+}): Promise<{
+  ok: boolean;
+  redeemed_coins: number;
+  summary: CustomerCoinsSummary;
+  error?: string;
+}> {
+  loadPersistedCoinStore();
+  const orderNumber = String(input.order_number || '').trim().toUpperCase().replace(/^#/, '');
+  const amount = Math.max(COINS_FOR_REWARD_COUPON, Math.round(Number(input.coins_to_redeem || COINS_FOR_REWARD_COUPON)));
+  const customerKey = buildServerCustomerCoinKey({
+    id: input.customer_id,
+    email: input.customer_email,
+    phone: input.customer_phone,
+  });
+
+  if (!orderNumber || customerKey === 'guest') {
+    return {
+      ok: false,
+      redeemed_coins: 0,
+      summary: buildCustomerCoinsSummary(customerKey),
+      error: 'Please sign in to redeem coins.',
+    };
+  }
+
+  await refreshCustomerCoinsFromSupabase(customerKey);
+
+  // Idempotent guard: never deduct twice for the same order
+  const existingRedeem = memoryCoinTransactions.find(
+    (t) =>
+      t.customer_key === customerKey &&
+      t.tx_type === 'redeemed' &&
+      String(t.order_number || '').trim().toUpperCase().replace(/^#/, '') === orderNumber
+  );
+  if (existingRedeem) {
+    return {
+      ok: true,
+      redeemed_coins: Math.abs(existingRedeem.coins_delta),
+      summary: buildCustomerCoinsSummary(customerKey),
+    };
+  }
+
+  const before = buildCustomerCoinsSummary(customerKey);
+  if (before.coins_balance < amount) {
+    return {
+      ok: false,
+      redeemed_coins: 0,
+      summary: before,
+      error: `At least ${amount} coins are required to get Rs. ${amount} off.`,
+    };
+  }
+
+  const redeemTx: CoinTransaction = {
+    id: `ctx-rdm-${orderNumber}-${crypto.randomBytes(2).toString('hex')}`,
+    customer_key: customerKey,
+    customer_id: input.customer_id || undefined,
+    customer_email: input.customer_email ? String(input.customer_email).toLowerCase() : undefined,
+    customer_phone: input.customer_phone
+      ? String(input.customer_phone).replace(/\D/g, '').slice(-10) || undefined
+      : undefined,
+    order_number: orderNumber,
+    tx_type: 'redeemed',
+    coins_delta: -amount,
+    earned_date_ist: getISTDateString(),
+    description: `Redeemed ${amount} coins for Rs. ${amount} off Order #${orderNumber}`,
+    created_at: new Date().toISOString(),
+  };
+
+  memoryCoinTransactions.unshift(redeemTx);
+  savePersistedCoinStore();
+
+  const writeClient = getSupabaseWriteClient() || supabase;
+  if (writeClient && isSupabaseConfigured && SUPABASE_SERVICE_ROLE_KEY) {
+    try {
+      await writeClient.rpc('redeem_loyalty_coins', {
+        p_customer_key: customerKey,
+        p_order_number: orderNumber,
+        p_customer_id: input.customer_id || null,
+        p_coins_to_redeem: amount,
+      });
+    } catch {
+      try {
+        await writeClient.from('customer_coin_transactions').upsert([redeemTx], { onConflict: 'id' });
+      } catch {}
+    }
+  }
+
+  const summary = buildCustomerCoinsSummary(customerKey);
+  syncCoinBalanceToCustomerRow(input.customer_id, summary.coins_balance, summary.total_coins_earned).catch(
+    () => {}
+  );
+
+  createAdminNotification({
+    type: 'coupon_redeemed',
+    title: `🪙 ${amount} Coins Redeemed (₹${amount} OFF)`,
+    message: `${input.customer_name || 'Customer'} redeemed ${amount} loyalty coins on Order #${orderNumber}. Remaining balance: ${summary.coins_balance} coins.`,
+    customer_name: input.customer_name || undefined,
+    customer_phone: input.customer_phone || undefined,
+    order_number: orderNumber,
+  });
+
+  return { ok: true, redeemed_coins: amount, summary };
 }
 
 async function reconcileCustomerCoinsForCustomer(customer: CustomerRecord): Promise<CustomerCoinsSummary> {
@@ -4095,16 +4270,17 @@ async function reconcileCustomerCoinsForCustomer(customer: CustomerRecord): Prom
   const emailLower = String(customer.email || '').trim().toLowerCase();
   const phone10 = String(customer.phone || customer.whatsapp_number || '').replace(/\D/g, '').slice(-10);
 
-  const matchingOrders: Array<{ order_number: string; created_at: string }> = [];
+  const matchingOrders: Array<{ id?: string; order_number: string; order_status: string; created_at: string }> = [];
   const seen = new Set<string>();
   const addOrder = (ord: any) => {
     if (!ord) return;
-    if (String(ord.order_status || '').toLowerCase() === 'cancelled') return;
     const num = String(ord.order_number || '').trim().toUpperCase().replace(/^#/, '');
     if (!num || seen.has(num)) return;
     seen.add(num);
     matchingOrders.push({
+      id: ord.id,
       order_number: num,
+      order_status: String(ord.order_status || 'new').toLowerCase(),
       created_at: ord.created_at || new Date().toISOString(),
     });
   };
@@ -4131,7 +4307,7 @@ async function reconcileCustomerCoinsForCustomer(customer: CustomerRecord): Prom
       if (filters.length > 0) {
         const { data: rows } = await readClient
           .from('orders')
-          .select('order_number, order_status, created_at')
+          .select('id, order_number, order_status, created_at')
           .or(filters.join(','))
           .order('created_at', { ascending: true })
           .limit(300);
@@ -4146,21 +4322,23 @@ async function reconcileCustomerCoinsForCustomer(customer: CustomerRecord): Prom
 
   matchingOrders.sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0));
   for (const ord of matchingOrders) {
-    const exists = memoryCoinTransactions.some(
-      (t) =>
-        t.tx_type === 'order_earned' &&
-        String(t.order_number || '').trim().toUpperCase().replace(/^#/, '') === ord.order_number
-    );
-    if (!exists) {
-      await awardCoinsForOrder({
-        customer_id: customer.id,
-        customer_email: customer.email,
-        customer_phone: customer.phone || customer.whatsapp_number,
-        customer_name: customer.full_name,
+    if (ord.order_status === 'cancelled') {
+      await reverseCoinsForCancelledOrder({
         order_number: ord.order_number,
-        created_at: ord.created_at,
+        order_id: ord.id,
+        customer_name: customer.full_name,
       });
+      continue;
     }
+    await awardCoinsForOrder({
+      customer_id: customer.id,
+      customer_email: customer.email,
+      customer_phone: customer.phone || customer.whatsapp_number,
+      customer_name: customer.full_name,
+      order_id: ord.id,
+      order_number: ord.order_number,
+      created_at: ord.created_at,
+    });
   }
 
   return buildCustomerCoinsSummary(customerKey);
@@ -8729,18 +8907,54 @@ app.post('/api/customer/coins/award', async (req: Request, res: Response): Promi
       customer_email: customer.email,
       customer_phone: customer.phone || customer.whatsapp_number,
       customer_name: customer.full_name,
+      order_id: typeof req.body?.order_id === 'string' ? req.body.order_id : undefined,
       order_number: orderNumber,
       created_at: typeof req.body?.created_at === 'string' ? req.body.created_at : undefined,
     });
     res.json({
       success: true,
       awarded: result.awarded,
+      reason: result.reason,
       coins_added: result.awarded ? COINS_PER_ORDER : 0,
       newly_issued_coupons: result.newlyIssuedCoupons,
       ...result.summary,
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Unable to award reward coins.' });
+  }
+});
+
+app.post('/api/customer/coins/redeem', async (req: Request, res: Response): Promise<void> => {
+  const customer = await resolveAuthenticatedCustomer(req);
+  if (!customer) {
+    res.status(401).json({ error: 'Please sign in to redeem loyalty coins.' });
+    return;
+  }
+  const orderNumber = String(req.body?.order_number || '').trim().toUpperCase().replace(/^#/, '');
+  if (!orderNumber) {
+    res.status(400).json({ error: 'order_number is required.' });
+    return;
+  }
+  try {
+    const result = await redeemCoinsForOrder({
+      customer_id: customer.id,
+      customer_email: customer.email,
+      customer_phone: customer.phone || customer.whatsapp_number,
+      customer_name: customer.full_name,
+      order_number: orderNumber,
+      coins_to_redeem: COINS_FOR_REWARD_COUPON,
+    });
+    if (!result.ok) {
+      res.status(400).json({ success: false, error: result.error, ...result.summary });
+      return;
+    }
+    res.json({
+      success: true,
+      redeemed_coins: result.redeemed_coins,
+      ...result.summary,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Unable to redeem loyalty coins.' });
   }
 });
 
@@ -11890,13 +12104,38 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
 
     const distanceKm = verifiedDelivery.haversineKm;
     const deliveryFee = verifiedDelivery.deliveryFee;
-    const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + deliveryFee;
+
+    // Optional server-side loyalty coins redemption (100 coins = Rs. 100 off, total never below 0)
+    const sessionCustomer = authCustomer;
+    let coinRedeemDiscount = 0;
+    let shouldRedeemCoins = false;
+    if (req.body.redeem_coins === true) {
+      const coinKey = buildServerCustomerCoinKey({
+        id: sessionCustomer.id,
+        email: sessionCustomer.email || customer_email?.trim(),
+        phone: customer_phone?.trim() || sessionCustomer.phone,
+      });
+      const currentCoinSummary = buildCustomerCoinsSummary(coinKey);
+      if (currentCoinSummary.coins_balance < COINS_FOR_REWARD_COUPON) {
+        res.status(400).json({
+          error: `At least ${COINS_FOR_REWARD_COUPON} loyalty coins are required for Rs. ${REWARD_COUPON_DISCOUNT} off. You have ${currentCoinSummary.coins_balance} coins.`,
+        });
+        return;
+      }
+      coinRedeemDiscount = Math.min(
+        REWARD_COUPON_DISCOUNT,
+        Math.max(0, calculatedSubtotal - discountAmount)
+      );
+      shouldRedeemCoins = coinRedeemDiscount > 0;
+    }
+
+    const totalDiscountAmount = discountAmount + coinRedeemDiscount;
+    const finalTotal = Math.max(0, calculatedSubtotal - totalDiscountAmount) + deliveryFee;
 
     const orderNumber = generateUniqueServerOrderNumber();
 
     const googleMapsUrl = verifiedDelivery.google_maps_url;
 
-    const sessionCustomer = authCustomer;
     const finalCustomerId = sessionCustomer.id;
     const finalAuthUserId = sessionCustomer.auth_user_id;
     const finalCustomerEmail = sessionCustomer.email || customer_email?.trim() || undefined;
@@ -11967,7 +12206,7 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
       location_share_consent: locationShareConsent,
       whatsapp_status: locationShareConsent ? 'pending' : 'skipped_no_consent',
       subtotal: calculatedSubtotal,
-      discount_amount: discountAmount > 0 ? discountAmount : undefined,
+      discount_amount: totalDiscountAmount > 0 ? totalDiscountAmount : undefined,
       coupon_code: appliedCoupon ? appliedCoupon.code : undefined,
       delivery_charge: deliveryFee,
       delivery_fee: deliveryFee,
@@ -11977,7 +12216,12 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
       payment_status: 'pending',
       order_status: 'new',
       order_status_history: [initialHistoryItem],
-      notes: notes ? notes.trim() : undefined,
+      notes: [
+        notes ? notes.trim() : '',
+        shouldRedeemCoins ? `Loyalty Coins Used: ${COINS_FOR_REWARD_COUPON} (-₹${coinRedeemDiscount})` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ') || undefined,
       items: orderItemsValidated,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -12027,7 +12271,23 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    // Award +10 Reward Coins for every food order (auto-issues ₹100 OFF coupon at 100 coins)
+    // Deduct 100 coins if customer redeemed them on this order (extra coins remain in balance)
+    if (shouldRedeemCoins) {
+      try {
+        await redeemCoinsForOrder({
+          customer_id: newOrder.customer_id,
+          customer_email: newOrder.customer_email,
+          customer_phone: newOrder.customer_phone,
+          customer_name: newOrder.customer_name,
+          order_number: newOrder.order_number,
+          coins_to_redeem: COINS_FOR_REWARD_COUPON,
+        });
+      } catch {
+        // Non-blocking safeguard
+      }
+    }
+
+    // Award +10 daily loyalty coins on the FIRST non-cancelled order of each IST day
     let coinRewardResult: {
       awarded: boolean;
       newlyIssuedCoupons: CoinRewardCoupon[];
@@ -12040,6 +12300,7 @@ app.post('/api/orders', async (req: Request, res: Response): Promise<void> => {
         customer_phone: newOrder.customer_phone,
         customer_name: newOrder.customer_name,
         order_number: newOrder.order_number,
+        order_id: newOrder.id,
         created_at: newOrder.created_at,
       });
     } catch {
@@ -12674,6 +12935,14 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req: Request, res: Resp
     } catch (e) {
       console.warn('Supabase status update note:', e);
     }
+  }
+
+  if (order_status === 'cancelled') {
+    await reverseCoinsForCancelledOrder({
+      order_number: updatedOrder?.order_number || cleanOrderNum || cleanId,
+      order_id: updatedOrder?.id || cleanId,
+      customer_name: updatedOrder?.customer_name,
+    }).catch(() => {});
   }
 
   if (updatedOrder) {

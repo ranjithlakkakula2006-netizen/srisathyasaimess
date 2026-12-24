@@ -228,9 +228,11 @@ export interface CoinTransaction {
   customer_id?: string;
   customer_email?: string;
   customer_phone?: string;
+  order_id?: string;
   order_number?: string;
-  tx_type: 'order_earned' | 'coupon_converted';
+  tx_type: 'earned' | 'redeemed' | 'cancelled_reversal' | 'order_earned' | 'coupon_converted';
   coins_delta: number;
+  earned_date_ist?: string;
   description: string;
   created_at: string;
 }
@@ -244,9 +246,24 @@ export interface CustomerCoinsSummary {
   coins_target: number;
   reward_discount_amount: number;
   coins_to_next_reward: number;
+  order_days_remaining: number;
+  earned_today: boolean;
+  today_date_ist: string;
+  can_redeem_100: boolean;
   active_coupons: CoinRewardCoupon[];
   redeemed_coupons: CoinRewardCoupon[];
   history: CoinTransaction[];
+}
+
+export interface CoinOrderFeedback {
+  order_number: string;
+  status: 'earned' | 'already_earned_today' | 'ready_to_redeem';
+  coins_added: number;
+  coins_balance: number;
+  redeemed_coins: number;
+  order_days_remaining: number;
+  message_en: string;
+  message_te: string;
 }
 
 export interface Customer {

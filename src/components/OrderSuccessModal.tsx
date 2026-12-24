@@ -6,8 +6,12 @@ import {
   ExternalLink,
   Clock,
   ChevronRight,
+  Coins,
+  Sparkles,
 } from 'lucide-react';
 import { Order } from '../types/restaurant';
+import { useCustomerAuth } from '../context/CustomerAuthContext';
+import { COINS_FOR_REWARD_COUPON, getCoinMessages } from '../utils/rewardCoins';
 
 interface OrderSuccessModalProps {
   order: Order | null;
@@ -20,9 +24,31 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
   onClose,
   onTrackOrder,
 }) => {
+  const { customer, coinsSummary, lastCoinFeedback } = useCustomerAuth();
+
   if (!order) return null;
 
   const effectiveWaStatus = order.whatsapp_status || 'pending';
+  const matchesFeedback =
+    lastCoinFeedback && lastCoinFeedback.order_number === order.order_number
+      ? lastCoinFeedback
+      : null;
+  const coinBalance = Math.max(
+    0,
+    Math.floor(Number(matchesFeedback?.coins_balance ?? coinsSummary?.coins_balance ?? 0))
+  );
+  const coinProgressPct = Math.min(
+    100,
+    Math.round((coinBalance / COINS_FOR_REWARD_COUPON) * 100)
+  );
+  const fallbackCoinMsg = customer
+    ? getCoinMessages({
+        balance: coinBalance,
+        earnedToday: Boolean(coinsSummary?.earned_today),
+      })
+    : null;
+  const coinMessageEn = matchesFeedback?.message_en || fallbackCoinMsg?.en || '';
+  const coinMessageTe = matchesFeedback?.message_te || fallbackCoinMsg?.te || '';
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-stone-950/80 backdrop-blur-xs flex justify-center items-start sm:items-center p-2.5 sm:p-4 py-4 sm:py-8 overscroll-contain">
@@ -108,6 +134,62 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Daily Loyalty Coins Feedback (English & Telugu) */}
+          {customer && coinMessageEn && (
+            <div
+              className={`rounded-xl p-3.5 border space-y-2 ${
+                coinBalance >= COINS_FOR_REWARD_COUPON
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                  : 'bg-gradient-to-br from-amber-50 via-yellow-50/70 to-[#FAF7F2] border-amber-300 text-[#3D2D1F]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-xs flex items-center gap-1.5">
+                  <Coins
+                    className={`w-4 h-4 shrink-0 ${
+                      coinBalance >= COINS_FOR_REWARD_COUPON ? 'text-emerald-600' : 'text-amber-600'
+                    }`}
+                  />
+                  <span>Loyalty Coins Update</span>
+                </span>
+                <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-full bg-white/80 border border-amber-300/70 text-[#5B4632] tabular-nums">
+                  Balance: {coinBalance} coins
+                </span>
+              </div>
+
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold flex items-start gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                  <span>{coinMessageEn}</span>
+                </p>
+                <p className="text-[11px] font-medium opacity-90 pl-5">{coinMessageTe}</p>
+              </div>
+
+              {Number(matchesFeedback?.redeemed_coins || 0) > 0 && (
+                <p className="text-[11px] font-semibold text-emerald-800 bg-emerald-100/70 border border-emerald-200 rounded-lg px-2.5 py-1">
+                  {matchesFeedback?.redeemed_coins} coins redeemed (-₹{matchesFeedback?.redeemed_coins} applied on this order)
+                </p>
+              )}
+
+              <div className="space-y-1 pt-0.5">
+                <div className="h-2 w-full rounded-full bg-amber-200/70 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      coinBalance >= COINS_FOR_REWARD_COUPON
+                        ? 'bg-emerald-600'
+                        : 'bg-[#C8792C]'
+                    }`}
+                    style={{ width: `${coinProgressPct}%` }}
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] font-semibold opacity-80 tabular-nums">
+                  <span>{coinBalance} / {COINS_FOR_REWARD_COUPON} coins</span>
+                  <span>1 coin = ₹1</span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Delivery & Coordinates */}
           <div className="space-y-1.5 p-3 bg-stone-50 rounded-xl border border-stone-200/80">

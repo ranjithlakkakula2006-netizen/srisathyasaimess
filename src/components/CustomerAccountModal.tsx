@@ -36,7 +36,6 @@ import {
   Copy,
   Sparkles,
   ShoppingBag,
-  LogOut,
   MapPin,
   AlertCircle,
   Save,
@@ -60,6 +59,8 @@ import {
   REWARD_COUPON_DISCOUNT,
   buildCoinsSummaryFromOrders,
   buildCustomerCoinKey,
+  getCoinMessages,
+  getOrderDaysRemaining,
 } from '../utils/rewardCoins';
 
 interface CustomerAccountModalProps {
@@ -84,12 +85,10 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     accountModalTab,
     closeAccountModal,
     openAccountModal,
-    openAuthModal,
     birthdayOffer,
     coinsSummary,
     refreshCoinsSummary,
     updateCustomerProfile,
-    logout,
   } = useCustomerAuth();
 
   const { reorderItems } = useCart();
@@ -615,12 +614,16 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   const totalCoinsEarned = effectiveCoinsSummary.total_coins_earned;
   const coinProgressPct = Math.min(
     100,
-    Math.round(((coinBalance % COINS_FOR_REWARD_COUPON) / COINS_FOR_REWARD_COUPON) * 100)
+    Math.round((Math.max(0, coinBalance) / COINS_FOR_REWARD_COUPON) * 100)
   );
-  const ordersToNextCoupon = Math.max(
-    1,
-    Math.ceil(effectiveCoinsSummary.coins_to_next_reward / COINS_PER_ORDER)
+  const daysToNextReward = Math.max(
+    0,
+    effectiveCoinsSummary.order_days_remaining ?? getOrderDaysRemaining(coinBalance)
   );
+  const coinStatusMessages = getCoinMessages({
+    balance: coinBalance,
+    earnedToday: effectiveCoinsSummary.earned_today,
+  });
 
   const handleCopyCoinCoupon = (code: string) => {
     try {
@@ -695,17 +698,6 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              onClick={async () => {
-                await logout();
-                openAuthModal('login');
-              }}
-              className="px-3 py-1.5 text-xs text-[#F4D9A0] hover:text-white bg-white/10 hover:bg-white/20 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
-              title="Sign Out"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Logout</span>
-            </button>
             <button
               onClick={closeAccountModal}
               className="text-stone-300 hover:text-white p-1.5 rounded-lg hover:bg-white/10 transition-colors"
@@ -887,7 +879,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                   </div>
                 </div>
 
-                {/* Reward Coins & Auto ₹100 Discount Coupon Section */}
+                {/* Daily Loyalty Coins & ₹100 Discount Section */}
                 <div className="rounded-2xl border border-amber-300/80 bg-gradient-to-br from-[#FFFBEB] via-[#FEF3C7]/45 to-[#FAF7F2] p-4 sm:p-5 space-y-4 shadow-xs">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="flex items-start gap-3">
@@ -895,51 +887,88 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                         <Coins className="w-5 h-5 text-amber-700" />
                       </div>
                       <div>
-                        <h4 className="font-serif text-base font-bold text-[#3D2D1F]">
-                          Reward Coins &amp; ₹{REWARD_COUPON_DISCOUNT} Discount
-                        </h4>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="font-serif text-base font-bold text-[#3D2D1F]">
+                            Loyalty Coins &amp; Rs. {REWARD_COUPON_DISCOUNT} Off
+                          </h4>
+                          <span className="px-2 py-0.5 rounded-full bg-amber-200/70 text-amber-950 text-[10px] font-bold border border-amber-300">
+                            1 coin = ₹1
+                          </span>
+                        </div>
                         <p className="text-xs text-[#6B5038] mt-0.5">
-                          Earn <strong>+{COINS_PER_ORDER} coins</strong> on every food order. Complete{' '}
-                          <strong>{COINS_FOR_REWARD_COUPON} coins</strong> to automatically unlock a{' '}
-                          <strong>₹{REWARD_COUPON_DISCOUNT} OFF coupon</strong>!
+                          Earn <strong>+{COINS_PER_ORDER} coins</strong> on your first order each day (IST). At{' '}
+                          <strong>{COINS_FOR_REWARD_COUPON} coins</strong>, use them at checkout for{' '}
+                          <strong>Rs. {REWARD_COUPON_DISCOUNT} off</strong>. Extra coins stay in your balance.
                         </p>
                       </div>
                     </div>
 
                     <div className="text-right shrink-0">
                       <span className="text-[10px] uppercase tracking-wider font-bold text-amber-800 block">
-                        Lifetime Earned
+                        Available Balance
                       </span>
                       <span className="text-lg font-extrabold text-[#C8792C] font-serif tabular-nums">
-                        {totalCoinsEarned} coins
+                        {coinBalance} coins
+                      </span>
+                      <span className="text-[10px] text-amber-900/70 block tabular-nums">
+                        Lifetime earned: {totalCoinsEarned}
                       </span>
                     </div>
                   </div>
 
-                  {/* Progress to next ₹100 Coupon */}
+                  {/* Bilingual English & Telugu Status Message */}
+                  <div
+                    className={`rounded-xl p-3 border text-xs space-y-1 ${
+                      coinStatusMessages.tone === 'ready'
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                        : coinStatusMessages.tone === 'today_done'
+                        ? 'bg-amber-50 border-amber-300 text-amber-950'
+                        : 'bg-white/80 border-amber-200 text-[#4B3929]'
+                    }`}
+                  >
+                    <p className="font-bold flex items-center gap-1.5">
+                      <Sparkles
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          coinStatusMessages.tone === 'ready' ? 'text-emerald-600' : 'text-amber-600'
+                        }`}
+                      />
+                      <span>{coinStatusMessages.en}</span>
+                    </p>
+                    <p className="text-[11px] font-medium opacity-90 pl-5">
+                      {coinStatusMessages.te}
+                    </p>
+                  </div>
+
+                  {/* Progress to 100 Coins */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs font-semibold text-[#5B4632]">
                       <span className="tabular-nums">
-                        {coinBalance} / {COINS_FOR_REWARD_COUPON} coins toward ₹{REWARD_COUPON_DISCOUNT} OFF
+                        {coinBalance} / {COINS_FOR_REWARD_COUPON} coins toward Rs. {REWARD_COUPON_DISCOUNT} off
                       </span>
-                      <span className="text-amber-800">
-                        {ordersToNextCoupon} more order{ordersToNextCoupon === 1 ? '' : 's'} to go
+                      <span className={coinBalance >= COINS_FOR_REWARD_COUPON ? 'text-emerald-700 font-bold' : 'text-amber-800'}>
+                        {coinBalance >= COINS_FOR_REWARD_COUPON
+                          ? 'Eligible for Rs. 100 off at checkout!'
+                          : `${daysToNextReward} more order ${daysToNextReward === 1 ? 'day' : 'days'} to go`}
                       </span>
                     </div>
                     <div className="h-2.5 w-full rounded-full bg-amber-200/70 overflow-hidden border border-amber-300/60">
                       <div
-                        className="h-full rounded-full bg-gradient-to-r from-[#C8792C] to-amber-500 transition-all duration-500"
+                        className={`h-full rounded-full transition-all duration-500 ${
+                          coinBalance >= COINS_FOR_REWARD_COUPON
+                            ? 'bg-gradient-to-r from-emerald-600 to-emerald-500'
+                            : 'bg-gradient-to-r from-[#C8792C] to-amber-500'
+                        }`}
                         style={{ width: `${coinProgressPct}%` }}
                       />
                     </div>
                   </div>
 
-                  {/* Active ₹100 Coin Reward Coupons */}
+                  {/* Legacy Active Coin Coupons (only if issued earlier) */}
                   {effectiveCoinsSummary.active_coupons.length > 0 && (
                     <div className="space-y-2 pt-1">
                       <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800 flex items-center gap-1.5">
                         <Gift className="w-3.5 h-3.5 text-emerald-600" />
-                        Your Unlocked ₹{REWARD_COUPON_DISCOUNT} OFF Coupon
+                        Saved ₹{REWARD_COUPON_DISCOUNT} Reward Coupon
                         {effectiveCoinsSummary.active_coupons.length > 1 ? 's' : ''}
                       </span>
                       <div className="grid grid-cols-1 gap-2">
@@ -958,7 +987,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                                 </span>
                               </div>
                               <p className="text-[11px] text-stone-600 mt-0.5">
-                                100 coins completed • Apply this coupon at checkout for ₹{cpn.discount_amount} discount.
+                                Apply this coupon at checkout for ₹{cpn.discount_amount} discount.
                               </p>
                             </div>
                             <button
@@ -984,31 +1013,76 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                     </div>
                   )}
 
-                  {/* Recent Coin Activity */}
-                  {effectiveCoinsSummary.history.length > 0 && (
-                    <div className="pt-2 border-t border-amber-200/80 space-y-1.5">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-900/80 block">
-                        Recent Coin Activity
-                      </span>
-                      <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
-                        {effectiveCoinsSummary.history.slice(0, 6).map((tx) => (
-                          <div
-                            key={tx.id}
-                            className="flex items-center justify-between gap-2 text-[11px] bg-white/75 rounded-lg px-2.5 py-1.5 border border-amber-200/60"
-                          >
-                            <span className="text-[#4B3929] truncate">{tx.description}</span>
-                            <span
-                              className={`font-mono font-bold shrink-0 ${
-                                tx.coins_delta >= 0 ? 'text-emerald-700' : 'text-amber-800'
-                              }`}
+                  {/* Coin History */}
+                  <div className="pt-2 border-t border-amber-200/80 space-y-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-900/80 block">
+                      Coin History
+                    </span>
+                    {effectiveCoinsSummary.history.length > 0 ? (
+                      <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                        {effectiveCoinsSummary.history.slice(0, 20).map((tx) => {
+                          const isEarned = tx.tx_type === 'earned' || tx.tx_type === 'order_earned';
+                          const isReversal = tx.tx_type === 'cancelled_reversal';
+                          const badgeLabel = isEarned
+                            ? 'Earned'
+                            : isReversal
+                            ? 'Cancelled Reversal'
+                            : 'Redeemed';
+                          const badgeClass = isEarned
+                            ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                            : isReversal
+                            ? 'bg-red-100 text-red-800 border-red-200'
+                            : 'bg-amber-100 text-amber-900 border-amber-300';
+                          const displayDate =
+                            tx.earned_date_ist ||
+                            (tx.created_at ? new Date(tx.created_at).toLocaleDateString('en-IN') : '');
+
+                          return (
+                            <div
+                              key={tx.id}
+                              className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-white/85 rounded-lg px-2.5 py-2 border border-amber-200/70"
                             >
-                              {tx.coins_delta >= 0 ? `+${tx.coins_delta}` : tx.coins_delta} coins
-                            </span>
-                          </div>
-                        ))}
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide border ${badgeClass}`}
+                                  >
+                                    {badgeLabel}
+                                  </span>
+                                  {tx.order_number && (
+                                    <span className="font-mono text-[10px] font-semibold text-[#5B4632]">
+                                      #{tx.order_number}
+                                    </span>
+                                  )}
+                                  {displayDate && (
+                                    <span className="text-[10px] text-stone-500">
+                                      {displayDate}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[#4B3929] truncate">{tx.description}</p>
+                              </div>
+                              <span
+                                className={`font-mono font-bold shrink-0 tabular-nums ${
+                                  tx.coins_delta >= 0
+                                    ? 'text-emerald-700'
+                                    : isReversal
+                                    ? 'text-red-700'
+                                    : 'text-amber-800'
+                                }`}
+                              >
+                                {tx.coins_delta >= 0 ? `+${tx.coins_delta}` : tx.coins_delta} coins
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
-                    </div>
-                  )}
+                    ) : (
+                      <p className="text-[11px] text-[#6B5038]/80 italic bg-white/60 rounded-lg px-3 py-2 border border-amber-200/50">
+                        No coin transactions yet. Place your first order today to earn +10 coins!
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 {/* Live Active Order Tracking inside My Profile */}

@@ -6,10 +6,14 @@ import {
   BirthdayOfferConfig,
   CustomerCoinsSummary,
   CoinRewardCoupon,
+  CoinOrderFeedback,
 } from '../types/restaurant';
 import {
   buildCustomerCoinKey,
+  buildOrderCoinFeedback,
   createEmptyCoinsSummary,
+  getDateIST,
+  getOrderDaysRemaining,
   loadCoinsSummaryCache,
   saveCoinsSummaryCache,
 } from '../utils/rewardCoins';
@@ -147,14 +151,28 @@ interface CustomerAuthContextType {
   logout: () => Promise<void>;
   refreshBirthdayOffer: () => Promise<void>;
   coinsSummary: CustomerCoinsSummary | null;
+  lastCoinFeedback: CoinOrderFeedback | null;
+  clearLastCoinFeedback: () => void;
   refreshCoinsSummary: () => Promise<CustomerCoinsSummary | null>;
   awardCoinsForOrder: (
     orderNumber: string,
-    createdAt?: string
+    createdAt?: string,
+    options?: { redeemedCoins?: number; orderId?: string }
   ) => Promise<{
     awarded: boolean;
     coins_added: number;
+    reason?: string;
     newly_issued_coupons: CoinRewardCoupon[];
+    feedback: CoinOrderFeedback | null;
+    summary: CustomerCoinsSummary | null;
+  }>;
+  redeemCoinsForOrder: (
+    orderNumber: string,
+    orderId?: string
+  ) => Promise<{
+    ok: boolean;
+    redeemed_coins: number;
+    error?: string;
     summary: CustomerCoinsSummary | null;
   }>;
   refreshCustomerProfile: () => Promise<void>;
@@ -622,6 +640,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const [welcomeBackMessage, setWelcomeBackMessage] = useState<string | null>(null);
   const [birthdayOffer, setBirthdayOffer] = useState<BirthdayOfferData | null>(null);
   const [coinsSummary, setCoinsSummary] = useState<CustomerCoinsSummary | null>(null);
+  const [lastCoinFeedback, setLastCoinFeedback] = useState<CoinOrderFeedback | null>(null);
   const [isBirthdayBannerDismissed, setIsBirthdayBannerDismissed] = useState(false);
 
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -765,6 +784,35 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     setBirthdayOffer(computeBirthdayOfferForCustomer(activeCust, config));
   }, [customer]);
 
+  const clearLastCoinFeedback = useCallback(() => {
+    setLastCoinFeedback(null);
+  }, []);
+
+  const parseCoinsSummaryPayload = useCallback(
+    (data: any, fallbackKey: string): CustomerCoinsSummary => {
+      const balance = Math.max(0, Math.floor(Number(data?.coins_balance || 0)));
+      const target = Number(data?.coins_target || 100);
+      return {
+        customer_key: data?.customer_key || fallbackKey,
+        coins_balance: balance,
+        total_coins_earned: Number(data?.total_coins_earned || 0),
+        total_orders_awarded: Number(data?.total_orders_awarded || 0),
+        coins_per_order: Number(data?.coins_per_order || 10),
+        coins_target: target,
+        reward_discount_amount: Number(data?.reward_discount_amount || 100),
+        coins_to_next_reward: Number(data?.coins_to_next_reward ?? Math.max(0, target - balance)),
+        order_days_remaining: Number(data?.order_days_remaining ?? getOrderDaysRemaining(balance)),
+        earned_today: Boolean(data?.earned_today),
+        today_date_ist: String(data?.today_date_ist || getDateIST()),
+        can_redeem_100: Boolean(data?.can_redeem_100 ?? balance >= target),
+        active_coupons: Array.isArray(data?.active_coupons) ? data.active_coupons : [],
+        redeemed_coupons: Array.isArray(data?.redeemed_coupons) ? data.redeemed_coupons : [],
+        history: Array.isArray(data?.history) ? data.history : [],
+      };
+    },
+    []
+  );
+
   const refreshCoinsSummary = useCallback(
     async (custOverride?: CustomerProfile | null): Promise<CustomerCoinsSummary | null> => {
       const activeCust = custOverride || customer;
@@ -791,19 +839,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         if (res.ok && ct.includes('application/json')) {
           const data = await res.json();
           if (data && typeof data.coins_balance === 'number') {
-            const summary: CustomerCoinsSummary = {
-              customer_key: data.customer_key || coinKey,
-              coins_balance: Number(data.coins_balance || 0),
-              total_coins_earned: Number(data.total_coins_earned || 0),
-              total_orders_awarded: Number(data.total_orders_awarded || 0),
-              coins_per_order: Number(data.coins_per_order || 10),
-              coins_target: Number(data.coins_target || 100),
-              reward_discount_amount: Number(data.reward_discount_amount || 100),
-              coins_to_next_reward: Number(data.coins_to_next_reward ?? 100),
-              active_coupons: Array.isArray(data.active_coupons) ? data.active_coupons : [],
-              redeemed_coupons: Array.isArray(data.redeemed_coupons) ? data.redeemed_coupons : [],
-              history: Array.isArray(data.history) ? data.history : [],
-            };
+            const summary = parseCoinsSummaryPayload(data, coinKey);
             saveCoinsSummaryCache(summary);
             setCoinsSummary(summary);
             return summary;
@@ -817,67 +853,154 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       setCoinsSummary((prev) => prev || fallback);
       return fallback;
     },
-    [customer, getCustomerAuthHeaders]
+    [customer, getCustomerAuthHeaders, parseCoinsSummaryPayload]
   );
 
   const awardCoinsForOrder = useCallback(
     async (
       orderNumber: string,
-      createdAt?: string
+      createdAt?: string,
+      options?: { redeemedCoins?: number; orderId?: string }
     ): Promise<{
       awarded: boolean;
       coins_added: number;
+      reason?: string;
       newly_issued_coupons: CoinRewardCoupon[];
+      feedback: CoinOrderFeedback | null;
       summary: CustomerCoinsSummary | null;
     }> => {
       if (!customer || !orderNumber) {
-        return { awarded: false, coins_added: 0, newly_issued_coupons: [], summary: coinsSummary };
+        return {
+          awarded: false,
+          coins_added: 0,
+          newly_issued_coupons: [],
+          feedback: null,
+          summary: coinsSummary,
+        };
       }
+      const fallbackKey = buildCustomerCoinKey({
+        id: customer.id,
+        email: customer.email,
+        phone: customer.phone || customer.whatsapp_number,
+      });
       try {
         const res = await fetch('/api/customer/coins/award', {
           method: 'POST',
           headers: getCustomerAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ order_number: orderNumber, created_at: createdAt }),
+          body: JSON.stringify({
+            order_number: orderNumber,
+            order_id: options?.orderId,
+            created_at: createdAt,
+          }),
         });
         const ct = res.headers.get('content-type') || '';
         if (res.ok && ct.includes('application/json')) {
           const data = await res.json();
-          const summary: CustomerCoinsSummary = {
-            customer_key:
-              data.customer_key ||
-              buildCustomerCoinKey({
-                id: customer.id,
-                email: customer.email,
-                phone: customer.phone || customer.whatsapp_number,
-              }),
-            coins_balance: Number(data.coins_balance || 0),
-            total_coins_earned: Number(data.total_coins_earned || 0),
-            total_orders_awarded: Number(data.total_orders_awarded || 0),
-            coins_per_order: Number(data.coins_per_order || 10),
-            coins_target: Number(data.coins_target || 100),
-            reward_discount_amount: Number(data.reward_discount_amount || 100),
-            coins_to_next_reward: Number(data.coins_to_next_reward ?? 100),
-            active_coupons: Array.isArray(data.active_coupons) ? data.active_coupons : [],
-            redeemed_coupons: Array.isArray(data.redeemed_coupons) ? data.redeemed_coupons : [],
-            history: Array.isArray(data.history) ? data.history : [],
-          };
+          const summary = parseCoinsSummaryPayload(data, fallbackKey);
           saveCoinsSummaryCache(summary);
           setCoinsSummary(summary);
+          const feedback = buildOrderCoinFeedback({
+            orderNumber,
+            awarded: Boolean(data.awarded),
+            coinsAdded: Number(data.coins_added || 0),
+            coinsBalance: summary.coins_balance,
+            redeemedCoins: Number(options?.redeemedCoins || 0),
+          });
+          setLastCoinFeedback(feedback);
           return {
             awarded: Boolean(data.awarded),
             coins_added: Number(data.coins_added || 0),
+            reason: data.reason,
             newly_issued_coupons: Array.isArray(data.newly_issued_coupons)
               ? data.newly_issued_coupons
               : [],
+            feedback,
             summary,
           };
         }
       } catch {
         // Ignore network failure and return current state
       }
-      return { awarded: false, coins_added: 0, newly_issued_coupons: [], summary: coinsSummary };
+      return {
+        awarded: false,
+        coins_added: 0,
+        newly_issued_coupons: [],
+        feedback: null,
+        summary: coinsSummary,
+      };
     },
-    [customer, coinsSummary, getCustomerAuthHeaders]
+    [customer, coinsSummary, getCustomerAuthHeaders, parseCoinsSummaryPayload]
+  );
+
+  const redeemCoinsForOrder = useCallback(
+    async (
+      orderNumber: string,
+      orderId?: string
+    ): Promise<{
+      ok: boolean;
+      redeemed_coins: number;
+      error?: string;
+      summary: CustomerCoinsSummary | null;
+    }> => {
+      if (!customer || !orderNumber) {
+        return {
+          ok: false,
+          redeemed_coins: 0,
+          error: 'Please log in to redeem loyalty coins.',
+          summary: coinsSummary,
+        };
+      }
+      const fallbackKey = buildCustomerCoinKey({
+        id: customer.id,
+        email: customer.email,
+        phone: customer.phone || customer.whatsapp_number,
+      });
+      try {
+        const res = await fetch('/api/customer/coins/redeem', {
+          method: 'POST',
+          headers: getCustomerAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            order_number: orderNumber,
+            order_id: orderId,
+            coins_to_redeem: 100,
+          }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (ct.includes('application/json')) {
+          const data = await res.json();
+          if (res.ok && data?.ok !== false) {
+            const summary = parseCoinsSummaryPayload(data, fallbackKey);
+            saveCoinsSummaryCache(summary);
+            setCoinsSummary(summary);
+            return {
+              ok: true,
+              redeemed_coins: Number(data.redeemed_coins || 100),
+              summary,
+            };
+          }
+          return {
+            ok: false,
+            redeemed_coins: 0,
+            error: data?.error || 'Could not redeem loyalty coins.',
+            summary: coinsSummary,
+          };
+        }
+      } catch (err: any) {
+        return {
+          ok: false,
+          redeemed_coins: 0,
+          error: err?.message || 'Network error while redeeming coins.',
+          summary: coinsSummary,
+        };
+      }
+      return {
+        ok: false,
+        redeemed_coins: 0,
+        error: 'Could not redeem loyalty coins.',
+        summary: coinsSummary,
+      };
+    },
+    [customer, coinsSummary, getCustomerAuthHeaders, parseCoinsSummaryPayload]
   );
 
   // Auto-load reward coins summary whenever customer signs in or changes
@@ -886,6 +1009,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       refreshCoinsSummary(customer).catch(() => {});
     } else {
       setCoinsSummary(null);
+      setLastCoinFeedback(null);
     }
   }, [customer?.id, token, supabaseAccessToken]);
 
@@ -2262,6 +2386,8 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       setToken(null);
       setCustomer(null);
       setBirthdayOffer(null);
+      setCoinsSummary(null);
+      setLastCoinFeedback(null);
       setIsAccountModalOpen(false);
       setIsDobModalOpen(false);
       localStorage.removeItem('sai_mess_customer_token');
@@ -2316,8 +2442,11 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         logout,
         refreshBirthdayOffer: () => refreshBirthdayOffer(customer),
         coinsSummary,
+        lastCoinFeedback,
+        clearLastCoinFeedback,
         refreshCoinsSummary: () => refreshCoinsSummary(customer),
         awardCoinsForOrder,
+        redeemCoinsForOrder,
         refreshCustomerProfile,
         getCustomerAuthHeaders,
       }}

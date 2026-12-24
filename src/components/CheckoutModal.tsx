@@ -272,7 +272,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     longitude: number;
     accuracy: number;
   } | null>(null);
-  const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, coinsSummary, awardCoinsForOrder, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
+  const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, coinsSummary, awardCoinsForOrder, redeemCoinsForOrder, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
   const { isClosedToday } = useRestaurantStatus();
 
   // Helper to read initial customer values from auth profile, localStorage, or previous order searches
@@ -387,6 +387,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   // Coupon state (synced with CartContext)
   const [couponCode, setCouponCode] = useState(() => appliedCoupon?.code || '');
   const manualCouponInteractedRef = useRef<boolean>(false);
+  // Daily Loyalty Coins redemption toggle (100 coins = Rs. 100 off)
+  const [useRewardCoins, setUseRewardCoins] = useState(false);
+
+  const availableCoinBalance = Math.max(0, Math.floor(Number(coinsSummary?.coins_balance || 0)));
+  const isEligibleForCoinRedemption = Boolean(customer && availableCoinBalance >= 100);
+
+  useEffect(() => {
+    if (!isOpen || !isEligibleForCoinRedemption) {
+      setUseRewardCoins(false);
+    }
+  }, [isOpen, isEligibleForCoinRedemption]);
 
   // Input change handlers with instant local persistence so inputs are never lost
   const handleNameChange = (val: string) => {
@@ -769,7 +780,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setCouponCode('');
   };
 
-  const payableTotal = Math.max(0, subtotal - discountAmount) + deliveryFee;
+  const activeCoinDiscount =
+    useRewardCoins && isEligibleForCoinRedemption
+      ? Math.min(100, Math.max(0, subtotal - discountAmount))
+      : 0;
+  const payableTotal = Math.max(0, subtotal - discountAmount - activeCoinDiscount) + deliveryFee;
 
   // Location state
   const [locationStatus, setLocationStatus] = useState<
@@ -1016,6 +1031,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         (discountAmount > 0 || Boolean(appliedCoupon.free_item_name))
     );
     const effectiveOrderDiscount = isCouponEligibleForOrder ? discountAmount : 0;
+    const effectiveCoinDiscount =
+      useRewardCoins && isEligibleForCoinRedemption
+        ? Math.min(100, Math.max(0, subtotal - effectiveOrderDiscount))
+        : 0;
+    const totalOrderDiscount = effectiveOrderDiscount + effectiveCoinDiscount;
     const effectiveOrderCouponCode = isCouponEligibleForOrder ? appliedCoupon?.code : undefined;
 
     // 1. Prepare Order Payload (Backend independently verifies Haversine radius, prices, flat delivery charge, and totals)
@@ -1045,6 +1065,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       notes: notes.trim() || undefined,
       customer_id: customer?.id || undefined,
       coupon_code: effectiveOrderCouponCode,
+      redeem_coins: effectiveCoinDiscount > 0,
       idempotency_key: clientGeneratedIdempotencyKey,
     };
 
@@ -1093,7 +1114,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           // Keep verified Haversine ₹7/km charge
         }
 
-        const verifiedPayableTotal = Math.max(0, subtotal - effectiveOrderDiscount) + verifiedDeliveryFee;
+        const verifiedPayableTotal = Math.max(0, subtotal - totalOrderDiscount) + verifiedDeliveryFee;
 
         const createdOrder = await createOrder(
           {
@@ -1116,7 +1137,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             subtotal,
             delivery_charge: verifiedDeliveryFee,
             delivery_fee: verifiedDeliveryFee,
-            discount_amount: effectiveOrderDiscount,
+            discount_amount: totalOrderDiscount,
             coupon_code: effectiveOrderCouponCode,
             idempotency_key: clientGeneratedIdempotencyKey,
             total_amount: verifiedPayableTotal,
@@ -1128,6 +1149,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               orderPayload.notes,
               isCouponEligibleForOrder && appliedCoupon
                 ? `Coupon Applied: ${appliedCoupon.code} (-₹${effectiveOrderDiscount})`
+                : '',
+              effectiveCoinDiscount > 0
+                ? `Loyalty Coins Used: 100 (-₹${effectiveCoinDiscount})`
                 : '',
             ]
               .filter(Boolean)
@@ -1184,10 +1208,25 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           }
         }
 
-        // Award +10 reward coins on every order (auto-creates ₹100 OFF coupon at 100 coins)
+        // Deduct 100 coins if customer redeemed them for Rs. 100 off (extra coins remain in balance)
+        let redeemedCoinsCount = 0;
+        if (effectiveCoinDiscount > 0) {
+          try {
+            const redeemRes = await redeemCoinsForOrder(createdOrder.order_number, createdOrder.id);
+            if (redeemRes.ok) {
+              redeemedCoinsCount = redeemRes.redeemed_coins || 100;
+            }
+          } catch {}
+        }
+
+        // Award +10 daily loyalty coins on the FIRST order of the day (Asia/Kolkata time)
         try {
-          await awardCoinsForOrder(createdOrder.order_number, createdOrder.created_at);
+          await awardCoinsForOrder(createdOrder.order_number, createdOrder.created_at, {
+            redeemedCoins: redeemedCoinsCount,
+            orderId: createdOrder.id,
+          });
         } catch {}
+        setUseRewardCoins(false);
 
         if (!completedSubmissionKeysRef.current.has(clientGeneratedIdempotencyKey)) {
           completedSubmissionKeysRef.current.add(clientGeneratedIdempotencyKey);
@@ -1994,8 +2033,57 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             <div className="space-y-2.5 pt-2 border-t border-[#EFE8DF]">
               <h3 className="text-xs font-bold text-[#5B4632] uppercase tracking-wider flex items-center gap-1.5">
                 <Tag className="w-3.5 h-3.5 text-[#C8792C]" />
-                <span>4. Apply Coupon Code</span>
+                <span>4. Loyalty Coins &amp; Coupon Code</span>
               </h3>
+
+              {/* Daily Loyalty Coins Redemption Button (100 coins = Rs. 100 off) */}
+              {isEligibleForCoinRedemption && (
+                <div
+                  className={`p-3.5 rounded-xl border transition-all flex flex-wrap items-center justify-between gap-3 ${
+                    useRewardCoins
+                      ? 'bg-emerald-50 border-emerald-400 shadow-xs'
+                      : 'bg-gradient-to-r from-amber-50 via-yellow-50 to-amber-50 border-amber-300'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Coins
+                      className={`w-5 h-5 shrink-0 mt-0.5 ${
+                        useRewardCoins ? 'text-emerald-600' : 'text-amber-600'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <span className="text-xs font-bold text-[#3D2D1F] block">
+                        You have {availableCoinBalance} coins. Use them for Rs. 100 off.
+                      </span>
+                      <span className="text-[11px] font-medium text-[#5B4632] block">
+                        మీ దగ్గర {availableCoinBalance} కాయిన్స్ ఉన్నాయి. రూ. 100 తగ్గింపు కోసం వాటిని ఉపయోగించండి.
+                      </span>
+                      <span className="text-[10px] text-amber-800 block mt-0.5">
+                        {useRewardCoins
+                          ? `Applied! Saving ₹${activeCoinDiscount} • Remaining balance after order: ${Math.max(
+                              0,
+                              availableCoinBalance - 100
+                            )} coins`
+                          : `1 coin = ₹1 • Extra ${Math.max(
+                              0,
+                              availableCoinBalance - 100
+                            )} coins stay in your balance`}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUseRewardCoins((prev) => !prev)}
+                    className={`px-3.5 py-2 rounded-lg text-xs font-bold shadow-xs transition cursor-pointer shrink-0 ${
+                      useRewardCoins
+                        ? 'bg-white border border-red-300 text-red-700 hover:bg-red-50'
+                        : 'bg-[#C8792C] hover:bg-[#B46A21] text-white'
+                    }`}
+                  >
+                    {useRewardCoins ? 'Remove ₹100 Coins' : 'Use 100 coins for Rs. 100 off'}
+                  </button>
+                </div>
+              )}
 
               {appliedCoupon && subtotal >= Number(appliedCoupon.min_order_value || 0) ? (
                 <div className="p-3.5 bg-emerald-50/95 rounded-xl border border-emerald-300 flex items-center justify-between gap-2 text-xs shadow-xs">
@@ -2149,13 +2237,26 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <span className="tabular-nums">-₹{discountAmount}</span>
                 </div>
               )}
-              <div className="flex justify-between text-amber-800 bg-amber-50/80 border border-amber-200/80 rounded-lg px-2.5 py-1.5 font-semibold">
-                <span className="flex items-center gap-1.5">
-                  <Coins className="w-3.5 h-3.5 text-amber-600" />
-                  <span>Reward Coins Earned</span>
-                </span>
-                <span>+10 Coins</span>
-              </div>
+              {activeCoinDiscount > 0 && (
+                <div className="flex justify-between text-emerald-700 font-semibold">
+                  <span className="flex items-center gap-1">
+                    <Coins className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Loyalty Coins Discount (100 coins)</span>
+                  </span>
+                  <span className="tabular-nums">-₹{activeCoinDiscount}</span>
+                </div>
+              )}
+              {customer && (
+                <div className="flex justify-between items-center text-amber-800 bg-amber-50/80 border border-amber-200/80 rounded-lg px-2.5 py-1.5 font-semibold">
+                  <span className="flex items-center gap-1.5">
+                    <Coins className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Daily Loyalty Coins</span>
+                  </span>
+                  <span>
+                    {coinsSummary?.earned_today ? 'Earned today (0 now)' : '+10 Coins (1st order today)'}
+                  </span>
+                </div>
+              )}
               {appliedCoupon?.free_item_name && (
                 <div className="flex justify-between text-emerald-700 font-semibold">
                   <span className="flex items-center gap-1">
