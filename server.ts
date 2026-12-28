@@ -110,7 +110,16 @@ app.use(compression({
   threshold: 1024, // Compress responses above 1KB with Gzip/Deflate
   level: 6,
 }));
-app.use(express.json({ limit: '10mb' }));
+app.use(
+  express.json({
+    limit: '10mb',
+    verify: (req: any, _res, buf) => {
+      if (buf && buf.length > 0 && req.originalUrl?.includes('/api/payments/razorpay-webhook')) {
+        req.rawBody = buf.toString('utf-8');
+      }
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Permanent Image Uploads Storage Directory (use /tmp on Vercel read-only FS; real uploads go to Supabase Storage)
@@ -13558,6 +13567,7 @@ async function handleCreateRazorpayOrder(req: Request, res: Response): Promise<v
     items,
     receipt,
     coupon_code,
+    redeem_coins,
     customer_latitude,
     customer_longitude,
     delivery_address,
@@ -13594,6 +13604,28 @@ async function handleCreateRazorpayOrder(req: Request, res: Response): Promise<v
   }
 
   const { discountAmount } = await computeAuthoritativeCouponDiscount(coupon_code, calculatedSubtotal);
+
+  // Optional server-side loyalty coins discount (100 coins = Rs. 100 off, clamped >= 0)
+  let coinRedeemDiscount = 0;
+  if (redeem_coins === true) {
+    const coinKey = buildServerCustomerCoinKey({
+      id: authCustomerPay.id,
+      email: authCustomerPay.email || req.body?.customer_email?.trim(),
+      phone: req.body?.customer_phone?.trim() || authCustomerPay.phone,
+    });
+    const currentCoinSummary = buildCustomerCoinsSummary(coinKey);
+    if (currentCoinSummary.coins_balance < COINS_FOR_REWARD_COUPON) {
+      res.status(400).json({
+        error: `At least ${COINS_FOR_REWARD_COUPON} loyalty coins are required for Rs. ${REWARD_COUPON_DISCOUNT} off. You have ${currentCoinSummary.coins_balance} coins.`,
+      });
+      return;
+    }
+    coinRedeemDiscount = Math.min(
+      REWARD_COUPON_DISCOUNT,
+      Math.max(0, calculatedSubtotal - discountAmount)
+    );
+  }
+  const totalDiscountAmount = discountAmount + coinRedeemDiscount;
 
   // Authoritative server-side delivery charge calculation using admin-configured distance slabs
   let verifiedDelivery: Awaited<ReturnType<typeof resolveAndVerifyDeliveryDetails>>;
@@ -13635,12 +13667,12 @@ async function handleCreateRazorpayOrder(req: Request, res: Response): Promise<v
 
   const calculatedDistanceKm = verifiedDelivery.distanceKm;
   const finalDeliveryFee = verifiedDelivery.deliveryFee;
-  const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + finalDeliveryFee;
+  const finalTotal = Math.max(0, calculatedSubtotal - totalDiscountAmount) + finalDeliveryFee;
   const amountInPaise = Math.round(finalTotal * 100);
-  if (amountInPaise <= 0) {
+  if (amountInPaise < 100) {
     res.status(400).json({
       success: false,
-      error: 'Payable total must be greater than zero for online payment.',
+      error: 'Online Razorpay payment requires a payable total of at least ₹1. Please select Cash on Delivery for ₹0 orders.',
     });
     return;
   }
@@ -13658,7 +13690,8 @@ async function handleCreateRazorpayOrder(req: Request, res: Response): Promise<v
           distance_km: `${calculatedDistanceKm.toFixed(1)} KM`,
           delivery_tier: verifiedDelivery.deliveryTierLabel,
           delivery_fee: String(finalDeliveryFee),
-          breakdown: `Food ₹${calculatedSubtotal} + ${calculatedDistanceKm.toFixed(1)} KM (${verifiedDelivery.deliveryTierLabel}) - Discount ₹${discountAmount} = Total ₹${finalTotal}`,
+          coins_redeemed: coinRedeemDiscount > 0 ? String(COINS_FOR_REWARD_COUPON) : '0',
+          breakdown: `Food ₹${calculatedSubtotal} + ${calculatedDistanceKm.toFixed(1)} KM (${verifiedDelivery.deliveryTierLabel}) - Discount ₹${totalDiscountAmount} = Total ₹${finalTotal}`,
         },
       });
 
@@ -13670,7 +13703,8 @@ async function handleCreateRazorpayOrder(req: Request, res: Response): Promise<v
         key_id: RAZORPAY_KEY_ID,
         calculated_total: finalTotal,
         subtotal: calculatedSubtotal,
-        discount_amount: discountAmount,
+        discount_amount: totalDiscountAmount,
+        coin_discount_amount: coinRedeemDiscount,
         distance_km: calculatedDistanceKm,
         delivery_fee: finalDeliveryFee,
         pricing_tier_label: verifiedDelivery.deliveryTierLabel,
@@ -13682,7 +13716,7 @@ async function handleCreateRazorpayOrder(req: Request, res: Response): Promise<v
       const razorpayErrMsg = err?.error?.description || err?.message || 'Razorpay order creation failed';
       res.status(502).json({
         success: false,
-        error: `Razorpay API Error: ${razorpayErrMsg}. Please verify your Razorpay API keys in Admin -> API Settings.`,
+        error: `Razorpay API Error: ${razorpayErrMsg}. Please verify your Razorpay API keys in Admin -> API Settings or environment variables.`,
       });
       return;
     }
@@ -13690,9 +13724,18 @@ async function handleCreateRazorpayOrder(req: Request, res: Response): Promise<v
 
   res.status(503).json({
     success: false,
-    error: 'Razorpay keys are not configured on the server. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.',
+    error: 'Razorpay keys are not configured on the server yet. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in server environment variables or Admin -> API Settings, or select Cash on Delivery.',
   });
 }
+
+// Public non-secret payment availability status endpoint
+app.get('/api/payments/config', (_req: Request, res: Response): void => {
+  res.json({
+    razorpay_configured: Boolean(isRazorpayConfigured && razorpay && RAZORPAY_KEY_ID),
+    is_test_mode: Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_ID.startsWith('rzp_test_')),
+    cash_on_delivery_enabled: true,
+  });
+});
 
 app.post('/api/payments/create-razorpay-order', handleCreateRazorpayOrder);
 app.post('/.netlify/functions/create-razorpay-order', handleCreateRazorpayOrder);
@@ -13744,10 +13787,12 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     return;
   }
 
-  // 2. Double-check with Razorpay API if live SDK is active
+  // 2. Double-check payment details directly with Razorpay API
+  let verifiedPaymentDetails: any = null;
   if (isRazorpayConfigured && razorpay) {
     try {
       const paymentDetails = await razorpay.payments.fetch(razorpay_payment_id);
+      verifiedPaymentDetails = paymentDetails;
       if (
         paymentDetails.status !== 'captured' &&
         paymentDetails.status !== 'authorized'
@@ -13755,6 +13800,13 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
         res.status(400).json({
           success: false,
           error: `Payment is not captured. Current status: ${paymentDetails.status}`,
+        });
+        return;
+      }
+      if (paymentDetails.order_id && paymentDetails.order_id !== razorpay_order_id) {
+        res.status(400).json({
+          success: false,
+          error: 'Payment verification failed: Order ID mismatch.',
         });
         return;
       }
@@ -13805,15 +13857,22 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
   for (const item of items) {
     const fid = String(item?.food_item_id || '').trim();
     const dbItem = foodItemMap.get(fid);
+    if (!dbItem) {
+      res.status(400).json({
+        success: false,
+        error: `Item ${item?.item_name || 'selected'} could not be verified in our menu.`,
+      });
+      return;
+    }
     const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
-    const unitPrice = dbItem ? dbItem.price : Math.max(0, Number(item.unit_price) || 0);
+    const unitPrice = dbItem.price;
     const total = Math.round(unitPrice * qty * 100) / 100;
     calculatedSubtotal += total;
     orderItemsValidated.push({
       id: `oi-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      food_item_id: dbItem ? dbItem.id : fid,
-      item_name: dbItem ? dbItem.name : String(item.item_name || 'Dish'),
-      category_name: dbItem ? dbItem.category_name : String(item.category_name || 'Special Dishes'),
+      food_item_id: dbItem.id,
+      item_name: dbItem.name,
+      category_name: dbItem.category_name || 'Special Dishes',
       quantity: qty,
       unit_price: unitPrice,
       total_price: total,
@@ -13852,13 +13911,6 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     return;
   }
 
-  const distanceKm = verifiedDeliveryRzp.haversineKm;
-  const deliveryFee = verifiedDeliveryRzp.deliveryFee;
-  const finalTotal = Math.max(0, calculatedSubtotal - discountAmount) + deliveryFee;
-
-  const orderNumber = generateUniqueServerOrderNumber();
-  const googleMapsUrl = verifiedDeliveryRzp.google_maps_url;
-
   // Associate authenticated customer if available; NEVER drop an HMAC-verified paid order
   const sessionCustomerRzp = await resolveCustomerForPayment(req, order_payload);
   const finalCustomerIdRzp =
@@ -13866,6 +13918,45 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     (typeof order_payload?.customer_id === 'string' && order_payload.customer_id.trim()
       ? order_payload.customer_id.trim()
       : undefined);
+
+  let coinRedeemDiscountRzp = 0;
+  let shouldRedeemCoinsRzp = false;
+  if ((order_payload as any)?.redeem_coins === true && finalCustomerIdRzp) {
+    const coinKeyRzp = buildServerCustomerCoinKey({
+      id: finalCustomerIdRzp,
+      email: sessionCustomerRzp?.email || customer_email,
+      phone: customer_phone || sessionCustomerRzp?.phone,
+    });
+    const currentCoinSummaryRzp = buildCustomerCoinsSummary(coinKeyRzp);
+    if (currentCoinSummaryRzp.coins_balance >= COINS_FOR_REWARD_COUPON) {
+      coinRedeemDiscountRzp = Math.min(
+        REWARD_COUPON_DISCOUNT,
+        Math.max(0, calculatedSubtotal - discountAmount)
+      );
+      shouldRedeemCoinsRzp = coinRedeemDiscountRzp > 0;
+    }
+  }
+
+  const totalDiscountRzp = discountAmount + coinRedeemDiscountRzp;
+  const distanceKm = verifiedDeliveryRzp.haversineKm;
+  const deliveryFee = verifiedDeliveryRzp.deliveryFee;
+  const finalTotal = Math.max(0, calculatedSubtotal - totalDiscountRzp) + deliveryFee;
+  const expectedAmountInPaise = Math.round(finalTotal * 100);
+
+  if (
+    verifiedPaymentDetails &&
+    typeof verifiedPaymentDetails.amount === 'number' &&
+    Math.abs(verifiedPaymentDetails.amount - expectedAmountInPaise) > 100
+  ) {
+    res.status(400).json({
+      success: false,
+      error: 'Payment verification failed: Paid amount does not match the order total.',
+    });
+    return;
+  }
+
+  const orderNumber = generateUniqueServerOrderNumber();
+  const googleMapsUrl = verifiedDeliveryRzp.google_maps_url;
   const finalAuthUserIdRzp = sessionCustomerRzp?.auth_user_id;
   const finalCustomerEmailRzp =
     (sessionCustomerRzp?.email || customer_email || (order_payload as any)?.customer_email)?.trim() ||
@@ -13940,7 +14031,7 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     location_share_consent: locationShareConsentRzp,
     whatsapp_status: locationShareConsentRzp ? 'pending' : 'skipped_no_consent',
     subtotal: calculatedSubtotal,
-    discount_amount: discountAmount > 0 ? discountAmount : undefined,
+    discount_amount: totalDiscountRzp > 0 ? totalDiscountRzp : undefined,
     coupon_code: appliedCoupon ? appliedCoupon.code : undefined,
     delivery_charge: deliveryFee,
     delivery_fee: deliveryFee,
@@ -13950,7 +14041,13 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
     payment_status: 'paid',
     order_status: 'new',
     order_status_history: [initialHistoryItem],
-    notes: notes ? notes.trim() : undefined,
+    notes:
+      [
+        notes ? notes.trim() : '',
+        shouldRedeemCoinsRzp ? `Loyalty Coins Used: ${COINS_FOR_REWARD_COUPON} (-₹${coinRedeemDiscountRzp})` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ') || undefined,
     items: orderItemsValidated,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -13966,12 +14063,45 @@ async function handleVerifyRazorpayPayment(req: Request, res: Response): Promise
       appliedCoupon.status = getEffectivePromoCouponStatus(appliedCoupon);
       savePersistedPromoCoupons();
       syncPromoCouponToSupabase(appliedCoupon).catch(() => {});
+    } else if (couponKind === 'coins') {
+      await redeemCoinCouponByCode(appliedCoupon.code, newOrder.order_number, newOrder.customer_name);
     } else {
       appliedCoupon.status = 'redeemed';
       appliedCoupon.redeemed_at = new Date().toISOString();
       appliedCoupon.redeemed_order_id = newOrder.id;
       appliedCoupon.redeemed_order_number = newOrder.order_number;
     }
+  }
+
+  // Deduct 100 coins if redeemed on this verified online order (extra coins remain in balance)
+  if (shouldRedeemCoinsRzp) {
+    try {
+      await redeemCoinsForOrder({
+        customer_id: newOrder.customer_id,
+        customer_email: newOrder.customer_email,
+        customer_phone: newOrder.customer_phone,
+        customer_name: newOrder.customer_name,
+        order_number: newOrder.order_number,
+        coins_to_redeem: COINS_FOR_REWARD_COUPON,
+      });
+    } catch {
+      // Non-blocking safeguard after payment verification
+    }
+  }
+
+  // Award +10 daily loyalty coins on the FIRST non-cancelled order of each IST day
+  try {
+    await awardCoinsForOrder({
+      customer_id: newOrder.customer_id,
+      customer_email: newOrder.customer_email,
+      customer_phone: newOrder.customer_phone,
+      customer_name: newOrder.customer_name,
+      order_number: newOrder.order_number,
+      order_id: newOrder.id,
+      created_at: newOrder.created_at,
+    });
+  } catch {
+    // Non-blocking safeguard after payment verification
   }
 
   memoryOrders.unshift(newOrder);
@@ -14027,14 +14157,21 @@ app.post('/api/payments/razorpay-webhook', async (req: Request, res: Response): 
     return;
   }
 
+  if (!RAZORPAY_WEBHOOK_SECRET) {
+    res.status(503).json({ error: 'Razorpay webhook secret is not configured on the server.' });
+    return;
+  }
+
   try {
-    const rawBody = JSON.stringify(req.body);
+    const rawBody = typeof (req as any).rawBody === 'string' ? (req as any).rawBody : JSON.stringify(req.body);
     const expectedSignature = crypto
       .createHmac('sha256', RAZORPAY_WEBHOOK_SECRET)
       .update(rawBody)
       .digest('hex');
 
-    if (expectedSignature !== signature) {
+    const sigBuf = Buffer.from(String(signature), 'utf-8');
+    const expBuf = Buffer.from(expectedSignature, 'utf-8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
       res.status(400).json({ error: 'Invalid webhook signature' });
       return;
     }

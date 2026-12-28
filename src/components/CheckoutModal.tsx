@@ -272,7 +272,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     longitude: number;
     accuracy: number;
   } | null>(null);
-  const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, coinsSummary, awardCoinsForOrder, redeemCoinsForOrder, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
+  const { customer, isAuthenticated, isProfileComplete, isLoading: isAuthLoading, openAuthModal, openRegistrationModal, birthdayOffer, coinsSummary, refreshCoinsSummary, awardCoinsForOrder, redeemCoinsForOrder, updateCustomerProfile, getCustomerAuthHeaders } = useCustomerAuth();
   const { isClosedToday } = useRestaurantStatus();
 
   // Helper to read initial customer values from auth profile, localStorage, or previous order searches
@@ -335,6 +335,34 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [deliveryAddress, setDeliveryAddress] = useState<string>(getStoredAddress);
   const [notes, setNotes] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash_on_delivery');
+  const [razorpayConfig, setRazorpayConfig] = useState<{
+    checked: boolean;
+    configured: boolean;
+    isTestMode: boolean;
+  }>({ checked: false, configured: false, isTestMode: false });
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    fetch('/api/payments/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        setRazorpayConfig({
+          checked: true,
+          configured: Boolean(data.razorpay_configured),
+          isTestMode: Boolean(data.is_test_mode),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRazorpayConfig({ checked: true, configured: false, isTestMode: false });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
 
   const addressScope =
     customer?.id || customer?.phone || customer?.whatsapp_number || customerPhone || 'guest';
@@ -1308,6 +1336,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           items: orderPayload.items,
           receipt: `rcpt_${Date.now()}`,
           coupon_code: effectiveOrderCouponCode,
+          redeem_coins: orderPayload.redeem_coins,
           customer_id: orderPayload.customer_id,
           customer_name: orderPayload.customer_name,
           customer_phone: orderPayload.customer_phone,
@@ -1349,12 +1378,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       const verifiedFee = rzpData.delivery_charge ?? rzpData.delivery_fee ?? flatDeliveryCharge;
       const verifiedTotal = rzpData.calculated_total ?? rzpData.total_amount ?? payableTotal;
 
+      const verifiedDiscount = Number(rzpData.discount_amount ?? totalOrderDiscount ?? 0);
+
       const options = {
         key: rzpData.key_id,
         amount: rzpData.amount,
         currency: rzpData.currency || 'INR',
         name: 'Sri Sathya Sai Mess (Alair)',
-        description: `Item total ₹${subtotal} + Delivery charge ₹${verifiedFee} = ₹${verifiedTotal}`,
+        description:
+          verifiedDiscount > 0
+            ? `Items ₹${subtotal} - Discount ₹${verifiedDiscount} + Delivery ₹${verifiedFee} = ₹${verifiedTotal}`
+            : `Item total ₹${subtotal} + Delivery charge ₹${verifiedFee} = ₹${verifiedTotal}`,
         order_id: rzpData.order_id,
         prefill: {
           name: customerName,
@@ -1387,14 +1421,48 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
             }
             if (verifyRes.ok && verifyData.success && verifyData.order) {
+              const verifiedOrder = {
+                ...verifyData.order,
+                customer_email: verifyData.order.customer_email || orderPayload.customer_email,
+                city: verifyData.order.city || customerCity || undefined,
+                pincode: verifyData.order.pincode || customerPincode || undefined,
+                customer_latitude: verifyData.order.customer_latitude ?? activeCoords.latitude,
+                customer_longitude: verifyData.order.customer_longitude ?? activeCoords.longitude,
+                gps_accuracy: verifyData.order.gps_accuracy ?? activeCoords.accuracy ?? undefined,
+                google_maps_url:
+                  verifyData.order.google_maps_url ||
+                  `https://www.google.com/maps?q=${activeCoords.latitude},${activeCoords.longitude}`,
+                distance_km: verifyData.order.distance_km ?? recheckedDistanceKm ?? undefined,
+              };
+
               const dedupeKey = response.razorpay_payment_id || clientGeneratedIdempotencyKey;
               if (!completedSubmissionKeysRef.current.has(dedupeKey)) {
                 completedSubmissionKeysRef.current.add(dedupeKey);
-                openOwnerWhatsAppForOrder(verifyData.order, activeCoords);
+                try {
+                  const waResult = await triggerOwnerWhatsAppAutoSend(verifiedOrder, activeCoords);
+                  verifiedOrder.whatsapp_status = waResult.whatsapp_status;
+                  verifiedOrder.whatsapp_manual_url = waResult.manual_url;
+                  if (!waResult.sent_via_api) {
+                    openOwnerWhatsAppForOrder(verifiedOrder, activeCoords);
+                  }
+                } catch {
+                  openOwnerWhatsAppForOrder(verifiedOrder, activeCoords);
+                }
               }
+
+              // Sync loyalty coins & live EN/TE feedback without reloading page
+              try {
+                await awardCoinsForOrder(verifiedOrder.order_number, verifiedOrder.created_at, {
+                  redeemedCoins: effectiveCoinDiscount > 0 ? 100 : 0,
+                  orderId: verifiedOrder.id,
+                });
+                await refreshCoinsSummary();
+              } catch {}
+              setUseRewardCoins(false);
+
               saveCustomerAddress(
                 {
-                  address: verifyData.order.delivery_address || orderPayload.delivery_address,
+                  address: verifiedOrder.delivery_address || orderPayload.delivery_address,
                   latitude: activeCoords.latitude,
                   longitude: activeCoords.longitude,
                   city: customerCity || undefined,
@@ -1402,12 +1470,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 },
                 addressScope
               );
-              saveLastOrderSummary(verifyData.order, addressScope);
+              saveLastOrderSummary(verifiedOrder, addressScope);
               clearCart();
               setIsSubmitting(false);
               setIsVerifyingPayment(false);
               onClose();
-              onOrderSuccess(verifyData.order);
+              onOrderSuccess(verifiedOrder);
             } else {
               throw new Error(verifyRes.error || verifyData.error || 'Payment verification failed on server.');
             }
@@ -2039,15 +2107,73 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
 
               <div className="grid grid-cols-1 gap-3">
-                {/* Cash on Delivery (COD Only — No online payment keys required) */}
-                <label className="p-4 rounded-xl border border-[#C8792C] bg-[#FAF7F2] ring-1 ring-[#C8792C] shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-all">
+                {/* Option 1: Pay Online via Razorpay */}
+                <label
+                  className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-all ${
+                    paymentMethod === 'razorpay_online'
+                      ? 'border-[#C8792C] bg-[#FAF7F2] ring-1 ring-[#C8792C] shadow-xs'
+                      : 'border-[#DFCFC0] bg-white hover:border-[#C8792C]/60'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <input
+                      type="radio"
+                      name="payment_method"
+                      value="razorpay_online"
+                      checked={paymentMethod === 'razorpay_online'}
+                      onChange={() => {
+                        setPaymentMethod('razorpay_online');
+                        setErrorMessage('');
+                      }}
+                      className="mt-1 text-[#C8792C] focus:ring-[#C8792C] cursor-pointer"
+                    />
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-[#5B4632] text-sm">
+                          Pay Online (Razorpay)
+                        </span>
+                        <span className="px-2 py-0.5 rounded text-[10px] font-extrabold bg-blue-100 text-blue-800 border border-blue-200">
+                          UPI • Cards • NetBanking
+                        </span>
+                        {razorpayConfig.checked && razorpayConfig.configured && razorpayConfig.isTestMode && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                            Test Mode
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#4B3929] mt-0.5">
+                        Pay securely with PhonePe, Google Pay, Paytm, Debit/Credit Cards, or NetBanking.
+                      </p>
+                      {razorpayConfig.checked && !razorpayConfig.configured && (
+                        <p className="text-[11px] text-amber-800 font-medium mt-1">
+                          Setup required: Add <code className="font-mono">RAZORPAY_KEY_ID</code> &amp;{' '}
+                          <code className="font-mono">RAZORPAY_KEY_SECRET</code> in server environment variables or Admin → API Settings.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <CreditCard className="w-5 h-5 text-[#C8792C] self-end sm:self-auto shrink-0" />
+                </label>
+
+                {/* Option 2: Cash on Delivery (COD) */}
+                <label
+                  className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-all ${
+                    paymentMethod === 'cash_on_delivery'
+                      ? 'border-[#C8792C] bg-[#FAF7F2] ring-1 ring-[#C8792C] shadow-xs'
+                      : 'border-[#DFCFC0] bg-white hover:border-[#C8792C]/60'
+                  }`}
+                >
                   <div className="flex items-start gap-3">
                     <input
                       type="radio"
                       name="payment_method"
                       value="cash_on_delivery"
-                      checked
-                      readOnly
+                      checked={paymentMethod === 'cash_on_delivery'}
+                      onChange={() => {
+                        setPaymentMethod('cash_on_delivery');
+                        setErrorMessage('');
+                      }}
                       className="mt-1 text-[#C8792C] focus:ring-[#C8792C] cursor-pointer"
                     />
                     <div>
@@ -2251,7 +2377,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               <div className="flex justify-between gap-2 text-[#4B3929]">
                 <span className="text-[#725941] shrink-0">Payment Method</span>
                 <span className="font-semibold text-[#3D2D1F] text-right">
-                  Cash on Delivery (COD)
+                  {paymentMethod === 'razorpay_online'
+                    ? 'Online Payment (Razorpay / UPI)'
+                    : 'Cash on Delivery (COD)'}
                 </span>
               </div>
               <div className="flex justify-between text-[#4B3929] pt-1.5 border-t border-[#DFCFC0]/70">
